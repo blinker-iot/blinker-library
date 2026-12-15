@@ -11,6 +11,7 @@ Debug/
 /tests/arduino/build-*/
 /tests/arduino/build/
 /tests/arduino/CompileSignedOta/LocalOtaPolicy.h
+/tests/arduino/CompileWiFiProductOta/LocalOtaPolicy.h
 /tests/golden/build-*/
 /tests/host/build-*/
 __pycache__/

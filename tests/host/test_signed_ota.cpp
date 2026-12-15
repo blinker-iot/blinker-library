@@ -1,4 +1,5 @@
 #include <BlinkerV2/arduino/ota/SignedReceiver.h>
+#include <BlinkerV2/arduino/ota/MaintenanceWindow.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -93,6 +94,77 @@ struct Fixture {
     }
 };
 
+struct Station {
+    static bool connected, waiting, listenerOk;
+    static size_t probes, opens, accepts, replies, clientCloses, serverCloses;
+    static Client group;
+    explicit Station(uint16_t port) { CHECK(port == 3233); }
+    bool online() { ++probes; return connected; }
+    bool listen() { ++opens; return listenerOk; }
+    bool accept() { ++accepts; return waiting; }
+    Client& client() { return group; }
+    void reply(bool staged) { CHECK(staged); ++replies; }
+    void closeClient() { ++clientCloses; }
+    void stop() { ++serverCloses; }
+};
+bool Station::connected = false, Station::waiting = false, Station::listenerOk = false;
+size_t Station::probes, Station::opens, Station::accepts, Station::replies;
+size_t Station::clientCloses, Station::serverCloses;
+Client Station::group;
+
+void wifiMaintenanceWindow() {
+    Fixture f;
+    ota::detail::MaintenanceWindow<Station,Receiver> window;
+    size_t normalBusiness = 0;
+    for (uint32_t i = 0; i < 100000; ++i) {
+        ++normalBusiness;
+        CHECK(window.poll(i) == State::Idle);
+    }
+    CHECK(normalBusiness == 100000 && !Station::probes && !Station::opens && !Station::accepts);
+    CHECK(!window.arm(ota::Policy{}, 0) && !Station::probes);
+    CHECK(!window.arm(f.policy, 0) && !Station::opens);
+    Station::connected = true;
+    CHECK(!window.arm(f.policy, 0) && !window.active());
+    Station::listenerOk = true;
+    CHECK(window.arm(f.policy, 0xfffffff0U));
+    CHECK(!window.arm(f.policy, 50000));
+    window.poll(59983);
+    CHECK(window.active() && Station::accepts == 1);
+    window.poll(59984);
+    CHECK(!window.active() && Station::serverCloses == 1 && !Station::clientCloses);
+
+    CHECK(window.arm(f.policy, 100));
+    Station::waiting = true;
+    Station::group.open = true;
+    for (uint32_t i = 0; i < 10000; ++i) {
+        ++normalBusiness;
+        CHECK(window.poll(100+i) == State::Manifest);
+    }
+    CHECK(Station::accepts == 2 && !Port::begins);
+    CHECK(window.poll(10100) == State::Timeout);
+    CHECK(!window.active() && !Station::replies && Station::clientCloses == 1);
+    CHECK(window.arm(f.policy, 20000));
+    Station::group = f.stream;
+    Station::group.chunk = 1024;
+    for (int i = 0; i < 4; ++i) window.poll(20001);
+    CHECK(Port::begins == 1 && !Port::commits);
+    Station::connected = false;
+    CHECK(window.poll(20002) == State::Cancelled);
+    CHECK(Port::aborts == 1 && Station::clientCloses == 2 && !Station::replies);
+    const size_t probes = Station::probes;
+    for (uint32_t i = 0; i < 10000; ++i) window.poll(20003+i);
+    CHECK(Station::probes == probes && !window.active() && Station::serverCloses == 3);
+
+    Station::connected = true;
+    Station::group = f.stream;
+    Station::group.chunk = 1024;
+    CHECK(window.arm(f.policy, 40000));
+    for (uint32_t i = 0; i < 10 && window.active(); ++i) window.poll(40001+i);
+    CHECK(window.state() == State::Staged && Port::commits == 1 && Station::replies == 1);
+    CHECK(!window.active() && !window.arm(f.policy, 40012));
+    CHECK(Station::clientCloses == 3 && Station::serverCloses == 4);
+}
+
 void rejectBeforeFlash() {
     struct Mutation { size_t index; uint8_t value; State reason; };
     const Mutation cases[] = {
@@ -182,6 +254,7 @@ void failedFrames() {
 } // namespace
 
 int main() {
+    wifiMaintenanceWindow();
     rejectBeforeFlash();
     successfulFrames();
     failedFrames();

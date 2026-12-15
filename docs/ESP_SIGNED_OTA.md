@@ -1,14 +1,41 @@
 # ESP 系列签名 OTA
 
-这是 DeviceV2 源码库里的可选应用固件接收器。原程序包含 `BlinkerOTA.h` 并主动开启维护窗口后才能使用。之前未包含接收器的板，需要先走已授权的初装路径。手机应用的 Web 热更新与板端应用升级使用不同的密钥和文件。
+这是 DeviceV2 源码库里的可选应用固件接收器。当前正在运行的程序必须已接入接收器并主动开启维护窗口。之前未包含接收器的板，需要先走已授权的初装路径。手机应用的 Web 热更新与板端应用升级使用不同的密钥和文件。
 
 ## 接入
 
 - 源码入口为 `src/BlinkerOTA.h`，不会随 `Blinker.h` 自动运行。适配 Arduino-ESP32 3.x 和 ESP8266 3.1.2。默认发行架构白名单未扩展，ESP8266 使用本地源码编译时有架构警告。
-- 可运行的独立示例在 `tests/arduino/CompileSignedOta/CompileSignedOta.ino`。没有本机的 `LocalOtaPolicy.h` 时不联网、不监听。使用已经配网的产品时，保留现有 Wi-Fi 和 `Blinker.run()`，只接入接收器、监听器、`pollOta()` 和应用自己的维护授权。不要再次初始化 Wi-Fi。
-- 默认在有已保存网络的独立例程中，由本地串口输入小写 u 打开单次窗口。无需串口时，可从主循环收到本地按键或已鉴权维护指令后调用 `armOtaWindow()`。受控实验网络可显式定义 `BLINKER_OTA_ONCE_AT_CONNECT`，每次启动只在首次联网时开启一次。一个窗口只接受一次连接，空闲 60 秒即关闭。不要在公网暴露监听器。
+- 正常 WiFi Product 示例在 `tests/arduino/CompileWiFiProductOta/CompileWiFiProductOta.ino`。在本地草稿里替换设备与网络配置占位符。已有产品保留自己的配网、设备初始化、业务回调和 `Blinker.run()`，不要照搬示例凭据或再次初始化 Wi-Fi。没有 `LocalOtaPolicy.h` 时 OTA 关闭，原业务照常运行。
+- 已保存网络的独立示例在 `tests/arduino/CompileSignedOta/CompileSignedOta.ino`。没有策略头时示例不调用联网或监听。默认由本地串口输入小写 u 调用 `armOtaWindow()`，打开单次窗口。
+- 两个示例只在受控实验网络可显式定义 `BLINKER_OTA_ONCE_AT_CONNECT`，每次启动至多首次联网后尝试开窗一次。不要在公网暴露监听器。
 - 接收器本身只要求流具备 `available()`、`connected()`、`read(uint8_t*,size_t)`，不扫描设备，不解析域名，不建立连接。没有原生 Wi-Fi 的型号需由调用方提供网络流。断网时由调用方立即 `cancel()` 并清退连接。每次轮询最多一次 1024 字节读，空闲 10 秒、总计 180 秒超时。底层擦写、验签仍会消耗同步执行时间。
 - 仅在主循环使用一个接收器，禁止同时运行其他使用全局 Update 的操作。不要在中断、蓝牙回调或多个任务中直接调用。ESP8266 依赖核心的 BearSSL 第二栈和写入缓冲，堆空间不足时应拒绝进入维护。
+
+## 加到现有 WiFi Product
+
+在产品主程序中引用以下头文件，并按下一节生成本机策略。连接成功后，在主循环里响应本机按键或已鉴权的维护申请，每次申请仅调用一次 `requestMaintenance()`。授权判断由产品负责，禁止用普通属性写入直接触发。
+
+```cpp
+#include <BlinkerWiFi.h>
+#include <BlinkerWiFiOTA.h>
+#include "LocalOtaPolicy.h"
+
+blinker::ota::WiFiWindow ota;
+
+bool requestMaintenance() {
+    return ota.arm(otaPolicy, millis());
+}
+
+// 保留原来的 setup() 和业务逻辑。
+void loop() {
+    Blinker.run();
+    ota.poll(millis());
+}
+```
+
+`arm` 在策略缺失、Wi-Fi 离线、监听失败、已有窗口、已暂存或提交失败时返回 false。等待连接最多 60 秒，重复申请不延长窗口。一旦接受连接，传输结束、超时、断网或产品主动调用 `ota.cancel()` 都会关闭窗口。用 `ota.active()` 判断是否仍开窗，`ota.state()` 保留最近一次传输状态。已暂存后先确认新版本和重启条件，不要再次投递。
+
+窗口关闭时 `poll` 不查询 Wi-Fi，也不访问套接字。已连接但无数据时，轮询不等待下一包，不写 Flash。接收结果尽力回传，慢客户端或断线可能收不到回执。该行为只约束 OTA 增量，不改变产品本身的联网、重连或业务耗时。
 
 ## 离线准备与投递
 
@@ -41,4 +68,6 @@ node tools/signed-ota.cjs check --public signer.spki.der --chip esp32s3 --marker
 
 ## 回归
 
-`node --test tests/host/test_signed_ota.cjs` 核对签名、目标和篡改拒绝。CMake 的 `blinker_signed_ota_tests` 覆盖分段、签名接入、截断、超时、锁冲突、错误写入以及最后一块校验，`blinker_firmware_trial_proof_tests` 保留现有试点证明回归。真实构建应提供本地测试公钥，使示例的 OTA 分支实际参与编译。
+`node --test tests/host/test_signed_ota.cjs` 核对签名、目标和篡改拒绝。CMake 的 `blinker_signed_ota_tests` 覆盖关窗时零网络调用、静默连接、计时回绕、断网清退、分段、签名接入、截断、超时、锁冲突、错误写入以及最后一块校验，`blinker_firmware_trial_proof_tests` 保留现有试点证明回归。
+
+本地验证时请在独立草稿生成测试公钥策略，使用测试设备配置并启用一次性实验触发，确保链接器保留 OTA 分支。可在 ELF 中检查 `DeviceKeyWifiProduct`、`SignedReceiver` 以及平台的 Update 入口。ESP8266 还要根据该板实际链接脚本的文件系统起点，减去当前完整草稿大小向上取整到 4096 字节后的占用，再核对候选固件的整扇区空间。完整草稿包括 eboot。ESP32 则应比较实际分区表和非运行槽大小，不可只看芯片型号。
