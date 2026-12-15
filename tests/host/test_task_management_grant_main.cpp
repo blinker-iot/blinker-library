@@ -613,6 +613,65 @@ void authenticatedResults(const Properties& values) {
         }
     }
 }
+void taskListVectors(const Properties& values) {
+    constexpr uint32_t revision = 65536U;
+    const ByteView snapshotId = get(values, "nonce");
+    TaskMutation mutation;
+    CHECK(decodeTaskMutationPrepare(get(values, "prepare.mutation.encoded"), mutation));
+    TaskSnapshotRecord rows[2] = {mutation.definition, mutation.definition};
+    for (size_t i = 0U; i < 2U; ++i) {
+        auto& row = rows[i];
+        row.taskId = i == 0U ? 3U : 5U; row.definitionRevision = 8U;
+        row.startSequence = 7U; row.progress = TaskProgress::Completed;
+        memset(row.key, 'p', sizeof(row.key));
+        row.keyLength = sizeof(row.key);
+    }
+    uint8_t key[32]; for (size_t i = 0U; i < sizeof(key); ++i) key[i] = static_cast<uint8_t>(0xA0U + i);
+    const ByteView secret(key, sizeof(key));
+    for (size_t offset : {0U, 1U}) {
+        const std::string prefix = offset == 0U ? "list.first." : "list.next.";
+        uint8_t buffer[kTaskManagementResultMaxSize], digest[32];
+        ByteView encoded;
+        TaskReadPrepare read;
+        const ByteView prepare = get(values, prefix + "prepare");
+        CHECK(decodeTaskReadPrepare(prepare, read));
+        CHECK(read.list && !read.catalog && read.index == offset);
+        CHECK(read.expectedRevision == (offset == 0U ? 0U : revision));
+        if (offset != 0U) CHECK(constantTimeEqual(ByteView(read.snapshotId, sizeof(read.snapshotId)), snapshotId));
+        CHECK(encodeTaskReadPrepare(read, MutableByteSpan(buffer, sizeof(buffer)), encoded));
+        CHECK(constantTimeEqual(encoded, prepare));
+
+        TaskManagementChallenge challenge;
+        CHECK(decodeTaskManagementChallenge(get(values, prefix + "challenge"), challenge));
+        CHECK(constantTimeEqual(ByteView(read.requestId, 16U), ByteView(challenge.requestId, 16U)));
+        CHECK(taskReadPrepareDigest(read, ByteView(challenge.authority.rootDigest, 32U), MutableByteSpan(digest, sizeof(digest))));
+        CHECK(constantTimeEqual(ByteView(digest, sizeof(digest)), get(values, prefix + "digest")));
+        CHECK(constantTimeEqual(ByteView(digest, sizeof(digest)), ByteView(challenge.operationDigest, 32U)));
+
+        TaskManagementResult value, decoded;
+        value.kind = TaskManagementResultKind::List; value.tableRevision = revision; value.count = 2U;
+        CHECK(buildTaskListPage(snapshotId, rows, 2U, revision, offset, value.list));
+        CHECK(encodeTaskManagementResult(challenge, value, TaskResultKey::DeviceKey, secret,
+            MutableByteSpan(buffer, sizeof(buffer)), encoded));
+        const ByteView golden = get(values, prefix + "result");
+        CHECK(constantTimeEqual(encoded, golden));
+        CHECK(verifyTaskManagementResult(golden, challenge, TaskResultKey::DeviceKey, secret, decoded));
+        CHECK(decoded.count == 2U && decoded.tableRevision == revision && decoded.list.offset == offset);
+        TaskSnapshotRecord row;
+        CHECK(taskListRecordAt(decoded.list, 0U, row) && row.taskId == rows[offset].taskId);
+        CHECK(taskListRecordAt(decoded.list, 1U, row).code() == ErrorCode::NotFound);
+        for (size_t i = 0U; i < golden.size; ++i) {
+            Bytes altered(golden.data, golden.data + golden.size);
+            altered[i] ^= 1U;
+            CHECK(!verifyTaskManagementResult(view(altered), challenge, TaskResultKey::DeviceKey, secret, decoded));
+            empty(decoded);
+        }
+        TaskManagementChallenge other;
+        CHECK(decodeTaskManagementChallenge(get(values, offset == 0U ? "list.next.challenge" : "list.first.challenge"), other));
+        CHECK(!verifyTaskManagementResult(golden, other, TaskResultKey::DeviceKey, secret, decoded));
+        empty(decoded);
+    }
+}
 void retirementPrepare(const Properties& values) {
     const ByteView golden = get(values, "prepare.retirement.encoded");
     TaskRetirementPrepare request;
@@ -650,5 +709,6 @@ int main(int argc, char** argv) {
     typedPrepare(values);
     strictPrepare(values); authenticatedResults(values);
     retirementPrepare(values);
+    taskListVectors(values);
     std::cout << "task grant + real root sources/authority change tests passed (injected signature boundary)\n";
 }

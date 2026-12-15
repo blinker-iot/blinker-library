@@ -42,6 +42,15 @@ Result taskServiceConfirmationForRoots(const DeviceInstanceId& instance,
     const TaskRootSources& sources, ByteView expectedRoot, ByteView exactResult,
     uint16_t sequence, MutableByteSpan token);
 
+// Internal holder entry: structured completed Engine result only, no encoded-result oracle.
+class TaskCombinedReceipt {
+private:
+ friend class TaskCommandAdapter;
+ static Result encode(const DeviceInstanceId&, const TaskRootSources&,
+ const TaskManagementChallenge&, const TaskManagementResult&, ByteView,
+ MutableByteSpan, ByteView&, MutableByteSpan, ByteView&);
+};
+
 enum : size_t { kTaskAuthorityChangeMaxSize = 121U };
 
 // Borrowed internal Prepare sub-contract, no public kind. Empty previousRoot

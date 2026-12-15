@@ -6,6 +6,7 @@
 #include "../interface/IClock.h"
 #include "../protocol/ble/Fragment.h"
 #include "IFrameTransport.h"
+#include "BleRecordSendLease.h"
 
 namespace blinker {
 
@@ -95,6 +96,9 @@ public:
         BleRecordWriter writer,
         void* context,
         uint16_t packetLimit = 0U);
+    Result sendPreparedGuarded(size_t recordSize, const SendTarget& target,
+        BleRecordWriter writer, void* context, const BleRecordSendLease& lease,
+        uint16_t packetLimit = 0U);
     // Called only by the authenticated Direct wrapper. A failed enlarged
     // packet latches ATT20 for this physical session, not for other peers.
     uint16_t negotiatePacketSize(uint32_t sessionId, uint16_t requested);
@@ -102,6 +106,9 @@ public:
     bool hasSession(uint32_t sessionId) const;
     void failSession(uint32_t sessionId, ErrorCode error);
     void resetSession(uint32_t sessionId);
+    // Bound secure producer only: sealing already consumed a nonce, but its
+    // guarded enqueue failed. Isolate this original session without a record.
+    void revokeGuardedSendSession(uint32_t sessionId);
 
     void setReceiver(BleRecordReceiver receiver, void* context);
     void setSessionHandlers(
@@ -114,6 +121,13 @@ public:
     size_t queuedRecordCount() const { return txCount_; }
     uint32_t droppedFragmentCount() const { return droppedFragments_; }
     uint32_t completedRecordCount() const { return completedRecords_; }
+    bool sendLeaseCallbackActive() const {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+        return leaseCallbackActive_;
+#else
+        return false;
+#endif
+    }
 
 private:
     struct RxSession {
@@ -132,6 +146,9 @@ private:
         uint8_t assembling : 1;
         uint8_t hasLastRecordId : 1;
         uint8_t packetFallback : 1;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+        bool quarantined = false;
+#endif
 
         RxSession()
             : info(),
@@ -159,6 +176,9 @@ private:
         uint8_t recordId;
         uint8_t fragmentIndex;
         bool occupied;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+        BleRecordSendLease lease;
+#endif
 
         TxRecord()
             : sessionId(0U),
@@ -201,9 +221,22 @@ private:
     Result enqueue(
         const BleSessionInfo& session,
         ByteView record,
-        uint16_t packetLimit = 0U);
-    void popTx();
-    void dropQueuedForSession(uint32_t sessionId);
+        uint16_t packetLimit = 0U,
+        const BleRecordSendLease& lease = BleRecordSendLease());
+    Result sendPreparedImpl(size_t, const SendTarget&, BleRecordWriter, void*,
+        uint16_t, const BleRecordSendLease&);
+    bool permits(const BleRecordSendLease&, uint32_t sessionId);
+    void popTx(BleRecordSendTerminal terminal = BleRecordSendTerminal::Cancelled,
+               bool notify = true);
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    void quarantine(uint32_t sessionId);
+    void releaseQuarantinesForAbsentPeers();
+    void revokeGuardedSession(uint32_t sessionId,
+        BleRecordSendTerminal terminal = BleRecordSendTerminal::Cancelled);
+    bool leaseCallbackActive_ = false;
+#endif
+    void dropQueuedForSession(uint32_t sessionId,
+        BleRecordSendTerminal terminal = BleRecordSendTerminal::Cancelled);
     uint8_t nextRecordId(RxSession& session);
     size_t txCapacity() const;
     size_t packetPayloadCapacity(

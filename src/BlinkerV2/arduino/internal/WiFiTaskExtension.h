@@ -23,7 +23,14 @@ public:
           target_(nullptr, 0U),
           tasks_(environment_, target_, policy(), Port::storage(stack)), crypto_(),
           verifier_(crypto_, Port::keys(), Port::keyCount()), roots_(roots(stack)),
-          session_(tasks_.engine(), authority_, stack.random(), verifier_, stack.clock(), 15000U, 250U),
+#if BLINKER_ENABLE_TASK_LIST
+          listRecords_(), list_(listRecords_, BLINKER_TASK_CAPACITY),
+#endif
+          session_(tasks_.engine(), authority_, stack.random(), verifier_, stack.clock(), 15000U, 250U
+#if BLINKER_ENABLE_TASK_LIST
+                   , &list_
+#endif
+                   ),
           adapter_(session_, authority_, tasks_.engine(), stack.deviceInstance(), roots_), workspace_(),
           carrier_(stack.cloudTransport(), stack.mqttTransport(), stack.clock(), adapter_,
                    MutableByteSpan(workspace_, sizeof(workspace_))),
@@ -41,6 +48,9 @@ public:
 
 protected:
     void setTaskReady(bool ready) { lifecycle_.setTaskReady(ready); }
+    // Shared original adapter: local and cloud must never own separate sessions/stores.
+    bool taskManagementReady() const { TaskAuthorityBinding root; return lifecycle_.managementReady() && authority_.root(root).ok(); }
+    TaskCommandAdapter& taskCommandAdapter() { return adapter_; }
     TaskRootSources& rootSources() { return roots_; }
     bool initialCloudKeyCommitActive() const { return tasks_.initialCloudKeyCommitActive(); }
     bool taskStorageFailed() const { return tasks_.taskStorageFailed(); }
@@ -74,6 +84,10 @@ private:
     typename Port::Crypto crypto_;
     typename Port::Verifier verifier_;
     TaskRootSources roots_;
+#if BLINKER_ENABLE_TASK_LIST
+    TaskSnapshotRecord listRecords_[BLINKER_TASK_CAPACITY];
+    TaskListSnapshot list_;
+#endif
     TaskManagementSession session_;
     TaskCommandAdapter adapter_;
     uint8_t workspace_[kTaskCarrierFrameMaxSize];

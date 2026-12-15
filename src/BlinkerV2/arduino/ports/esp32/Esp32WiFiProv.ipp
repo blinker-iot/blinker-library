@@ -9,7 +9,12 @@
 #include "Esp32WiFiProvRekeyCandidate.h"
 #endif
 
-#if defined(BLINKER_ESP32_PROVISIONING_SOFTAP)
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+#include <network_provisioning/scheme_ble.h>
+#include <network_provisioning/scheme_softap.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
+#elif defined(BLINKER_ESP32_PROVISIONING_SOFTAP)
 #include <network_provisioning/scheme_softap.h>
 #else
 #include <network_provisioning/scheme_ble.h>
@@ -34,7 +39,8 @@
 
 namespace blinker {
 
-#if defined(BLINKER_ESP32_PROVISIONING_SOFTAP)
+#if defined(BLINKER_ESP32_PROVISIONING_SOFTAP) || \
+    (defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1)
 inline Esp32WifiProvConfig esp32SoftApWifiProvConfig(
     const char* serviceName,
     const char* proofOfPossession,
@@ -46,7 +52,9 @@ inline Esp32WifiProvConfig esp32SoftApWifiProvConfig(
     config.serviceKey = serviceKey;
     return config;
 }
-#else
+#endif
+#if !defined(BLINKER_ESP32_PROVISIONING_SOFTAP) || \
+    (defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1)
 inline Esp32WifiProvConfig esp32BleWifiProvConfig(
     const char* serviceName,
     const char* proofOfPossession) {
@@ -69,6 +77,97 @@ size_t boundedLength(const uint8_t* value, size_t capacity) {
 }
 
 } // namespace
+
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+namespace esp32_prov_dual_detail {
+// The SDK manager is a process-wide singleton. Tokens are monotonically
+// allocated opaque integers, never pointers to a recyclable window object.
+// No token is reused, including across adapter instances; exhaustion refuses.
+struct Esp32ProvDualRegistry {
+    Esp32WifiProvAdapter* owner = nullptr;
+    uint32_t epoch = 0U;
+    uint32_t active = 0U;
+    bool closing = false;
+    bool dispatching = false;
+};
+inline Esp32ProvDualRegistry& dualRegistry() {
+    static Esp32ProvDualRegistry value;
+    return value;
+}
+inline portMUX_TYPE& dualMutex() {
+    static portMUX_TYPE value = portMUX_INITIALIZER_UNLOCKED;
+    return value;
+}
+struct Esp32ProvDualLock {
+    Esp32ProvDualLock() { portENTER_CRITICAL(&dualMutex()); }
+    ~Esp32ProvDualLock() { portEXIT_CRITICAL(&dualMutex()); }
+};
+#if UINTPTR_MAX <= UINT32_MAX
+static_assert(sizeof(Esp32ProvDualRegistry) + sizeof(portMUX_TYPE) <= 40U,
+              "Dual provisioning singleton exceeds its separate RAM bound");
+#endif
+}
+using esp32_prov_dual_detail::Esp32ProvDualRegistry;
+using esp32_prov_dual_detail::Esp32ProvDualLock;
+using esp32_prov_dual_detail::dualRegistry;
+inline bool Esp32WifiProvAdapter::claimDualWindow() {
+    Esp32ProvDualLock lock;
+    Esp32ProvDualRegistry& gate = dualRegistry();
+    if (gate.owner != nullptr || gate.epoch == UINT32_MAX) return false;
+    callbackEpoch_ = ++gate.epoch;
+    gate.owner = this; gate.active = 0U; gate.closing = false;
+    gate.dispatching = true;
+    shutdownPending_ = false; deinitObserved_ = false; deinitDispatched_ = false;
+    return true;
+}
+inline void* Esp32WifiProvAdapter::dualContext() const {
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(callbackEpoch_));
+}
+inline void Esp32WifiProvAdapter::finishDualDispatch() {
+    Esp32ProvDualLock lock;
+    if (dualRegistry().owner == this) dualRegistry().dispatching = false;
+}
+inline bool Esp32WifiProvAdapter::finishDualBegin() {
+    Esp32ProvDualLock lock;
+    Esp32ProvDualRegistry& gate = dualRegistry();
+    gate.dispatching = false;
+    if (gate.owner != this || gate.closing || deinitObserved_) return false;
+    state_ = static_cast<uint8_t>(Esp32WifiProvState::Running);
+    return true;
+}
+inline void Esp32WifiProvAdapter::requestDualClose() {
+    Esp32ProvDualLock lock;
+    if (dualRegistry().owner == this) dualRegistry().closing = true;
+}
+inline bool Esp32WifiProvAdapter::dualIsClosing() const {
+    Esp32ProvDualLock lock;
+    return dualRegistry().owner != this || dualRegistry().closing || deinitObserved_;
+}
+inline bool Esp32WifiProvAdapter::dualShutdownComplete() const {
+    Esp32ProvDualLock lock;
+    const Esp32ProvDualRegistry& gate = dualRegistry();
+    if (callbackEpoch_ == 0U) return !managerInitialized_;
+    return gate.owner == this && gate.epoch == callbackEpoch_ &&
+        gate.active == 0U && !gate.dispatching && deinitObserved_ &&
+        !managerInitialized_;
+}
+inline Esp32WifiProvAdapter* Esp32WifiProvAdapter::enterDual(
+    void* context, bool lifecycle) {
+    Esp32ProvDualLock lock;
+    Esp32ProvDualRegistry& gate = dualRegistry();
+    const uintptr_t epoch = reinterpret_cast<uintptr_t>(context);
+    if (epoch == 0U || epoch != gate.epoch || gate.owner == nullptr ||
+        (!lifecycle && (gate.closing || gate.owner->deinitObserved_)) ||
+        gate.active == UINT32_MAX) return nullptr;
+    ++gate.active;
+    return gate.owner;
+}
+inline void Esp32WifiProvAdapter::leaveDual(Esp32WifiProvAdapter* self) {
+    Esp32ProvDualLock lock;
+    Esp32ProvDualRegistry& gate = dualRegistry();
+    if (gate.owner == self && gate.active != 0U) --gate.active;
+}
+#endif
 
 inline Esp32WifiProvAdapter::Esp32WifiProvAdapter(
     DeviceKeyProvisioningEndpoint& deviceKey,
@@ -110,6 +209,11 @@ inline ErrorCode Esp32WifiProvAdapter::mapPlatformError(int error) {
 }
 
 inline void Esp32WifiProvAdapter::fail(ErrorCode error) {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+    uint8_t expected = static_cast<uint8_t>(ErrorCode::Ok);
+    windowError_.compare_exchange_strong(expected, static_cast<uint8_t>(
+        error == ErrorCode::Ok ? ErrorCode::InternalError : error));
+#endif
     lastError_ = static_cast<uint8_t>(
         error == ErrorCode::Ok ? ErrorCode::InternalError : error);
     state_ = static_cast<uint8_t>(Esp32WifiProvState::Fault);
@@ -132,6 +236,11 @@ inline Result Esp32WifiProvAdapter::begin(
          !validText(config.serviceKey, 8U, 63U))) {
         return Result::failure(ErrorCode::InvalidArgument);
     }
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+    if (!claimDualWindow()) return Result::failure(ErrorCode::StateConflict);
+    // Claim excludes old callbacks before a fresh window can clear evidence.
+    windowError_ = static_cast<uint8_t>(ErrorCode::Ok);
+#endif
 
     deviceKey_.reset();
     keyInstalled_ = false;
@@ -145,10 +254,19 @@ inline Result Esp32WifiProvAdapter::begin(
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
     // This binary admits only the explicit rooted BLE window; missing PoP
     // or a null candidate cannot silently select the legacy write endpoint.
-    if (rekey == nullptr || !validText(config.proofOfPossession, 1U, 64U))
+    if (rekey == nullptr || !validText(config.proofOfPossession, 1U, 64U)) {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+        deinitObserved_ = true; finishDualDispatch(); (void)shutdownManager();
+#endif
         return Result::failure(ErrorCode::AuthenticationRequired);
+    }
     const Result scoped = rekey->beginWindow();
-    if (!scoped) return scoped;
+    if (!scoped) {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+        deinitObserved_ = true; finishDualDispatch(); (void)shutdownManager();
+#endif
+        return scoped;
+    }
     rekey_ = rekey;
 #endif
 
@@ -164,18 +282,43 @@ inline Result Esp32WifiProvAdapter::begin(
     // after provisioning has fully stopped and de-initialized.
     manager.app_event_handler.event_cb = &Esp32WifiProvAdapter::onEvent;
     manager.app_event_handler.user_data = this;
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+    manager.app_event_handler.user_data = dualContext();
+#endif
 
     esp_err_t error = network_prov_mgr_init(manager);
     if (error != ESP_OK) {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+        // A failed init never grants authority to deinit a foreign manager.
+        deinitObserved_ = true; finishDualDispatch(); (void)shutdownManager();
+#endif
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
         releaseRekey();
 #endif
         fail(mapPlatformError(error));
         return Result::failure(lastError());
     }
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+    if (deinitObserved_) {
+        finishDualDispatch(); (void)shutdownManager(); fail(ErrorCode::StateConflict);
+        return Result::failure(ErrorCode::StateConflict);
+    }
+#endif
     managerInitialized_ = true;
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+    if (dualIsClosing()) {
+        shutdownPending_ = true; finishDualDispatch(); (void)shutdownManager();
+        fail(ErrorCode::WouldBlock); return Result::failure(ErrorCode::WouldBlock);
+    }
+#endif
 
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+    nativeStarted_=false;endpointReady_=false;
+#endif
     error = network_prov_mgr_endpoint_create(kEndpointName);
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+    if(error==ESP_OK && maintenance_) error=network_prov_mgr_endpoint_create("blinker-maint-v1");
+#endif
     if (error == ESP_OK) {
         error = network_prov_mgr_start_provisioning(
             NETWORK_PROV_SECURITY_1,
@@ -188,10 +331,23 @@ inline Result Esp32WifiProvAdapter::begin(
         error = network_prov_mgr_endpoint_register(
             kEndpointName,
             &Esp32WifiProvAdapter::onRequest,
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+            dualContext());
+#else
             this);
+#endif
     }
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+    if(error==ESP_OK && maintenance_) {
+        error=network_prov_mgr_endpoint_register("blinker-maint-v1", &Esp32WifiProvAdapter::onMaintenance, dualContext());
+        endpointReady_=error==ESP_OK;
+    }
+#endif
     if (error != ESP_OK) {
         const ErrorCode mapped = mapPlatformError(error);
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+        finishDualDispatch();
+#endif
         const bool stopped = shutdownManager();
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
         if (stopped) releaseRekey();
@@ -202,7 +358,14 @@ inline Result Esp32WifiProvAdapter::begin(
         return Result::failure(mapped);
     }
 
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+    if (!finishDualBegin()) {
+        (void)shutdownManager(); fail(ErrorCode::WouldBlock);
+        return Result::failure(ErrorCode::WouldBlock);
+    }
+#else
     state_ = static_cast<uint8_t>(Esp32WifiProvState::Running);
+#endif
     return Result::success();
 }
 
@@ -210,14 +373,24 @@ inline void Esp32WifiProvAdapter::onEvent(
     void* context,
     network_prov_cb_event_t event,
     void* eventData) {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+    Esp32WifiProvAdapter* self = enterDual(context,
+        event == NETWORK_PROV_END || event == NETWORK_PROV_DEINIT);
+    if (self != nullptr) { self->handleEvent(event, eventData); leaveDual(self); }
+#else
     Esp32WifiProvAdapter* self =
         static_cast<Esp32WifiProvAdapter*>(context);
     if (self != nullptr) self->handleEvent(event, eventData);
+#endif
 }
 
 inline void Esp32WifiProvAdapter::handleEvent(
     network_prov_cb_event_t event,
     void* eventData) {
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+    if(event==NETWORK_PROV_START)nativeStarted_=true;
+    if(event==NETWORK_PROV_END||event==NETWORK_PROV_DEINIT){nativeStarted_=false;endpointReady_=false;}
+#endif
     if (event == NETWORK_PROV_WIFI_CRED_RECV) {
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
         if (rekey_ == nullptr || !rekey_->acceptCredentials()) { fail(ErrorCode::AuthenticationRequired); return; }
@@ -237,6 +410,9 @@ inline void Esp32WifiProvAdapter::handleEvent(
         managerInitialized_ = false;
         serviceStarted_ = false;
         ended_ = true;
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+        deinitObserved_ = true;
+#endif
     }
 }
 
@@ -267,6 +443,29 @@ inline Result Esp32WifiProvAdapter::commitCredentials(
     return wifiCredentials_.commit(candidate);
 }
 
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+inline esp_err_t Esp32WifiProvAdapter::onMaintenance(uint32_t session,const uint8_t* input,ssize_t size,uint8_t** output,ssize_t* written,void* context) {
+    if(!output||!written||size<0||size>ssize_t(ProvisioningModeMaintenance::maximumRequest))return ESP_ERR_INVALID_ARG;
+    *output=nullptr;*written=0;
+    auto*self=enterDual(context,false);if(!self)return ESP_ERR_INVALID_STATE;
+    struct Exit{Esp32WifiProvAdapter*s;~Exit(){leaveDual(s);}}exit{self};
+    if(!self->maintenance_||!self->maintenanceReady())return ESP_ERR_INVALID_STATE;
+    uint8_t response[ProvisioningModeMaintenance::maximumResponse]={};size_t n=0;
+    Result r=Result::failure(ErrorCode::AuthenticationRequired);
+    const bool observed=ProvisioningNativeSessions::instance().withCurrent(session,[&](uint32_t generation){
+        r=self->maintenance_->receive(session,generation,ByteView(input,size_t(size)),MutableByteSpan(response,sizeof response),n);
+    });
+    if(!observed)return ESP_ERR_INVALID_STATE;
+    if(!r) {
+        // Fixed PENDING poll result; no radio, auth/store or secret access here.
+        if(r.code()!=ErrorCode::WouldBlock)return ESP_FAIL;
+        response[0]=1;response[1]=0x80;n=2;
+    }
+    auto*p=static_cast<uint8_t*>(malloc(n));if(!p)return ESP_ERR_NO_MEM;
+    memcpy(p,response,n);*output=p;*written=ssize_t(n);return ESP_OK;
+}
+#endif
+
 inline esp_err_t Esp32WifiProvAdapter::onRequest(
     uint32_t sessionId,
     const uint8_t* input,
@@ -281,8 +480,20 @@ inline esp_err_t Esp32WifiProvAdapter::onRequest(
     *output = nullptr;
     *outputSize = 0;
 
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+    Esp32WifiProvAdapter* current = enterDual(context, false);
+    if (current == nullptr) return ESP_ERR_INVALID_STATE;
+    // Every return below releases the same admitted epoch's callback count.
+    struct Exit { Esp32WifiProvAdapter* self; ~Exit() { leaveDual(self); } } exit{current};
+    Esp32WifiProvAdapter& self = *current;
+#else
     Esp32WifiProvAdapter& self =
         *static_cast<Esp32WifiProvAdapter*>(context);
+#endif
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+    if(self.maintenance_ && !self.maintenance_->beginConfigCallback())return ESP_ERR_INVALID_STATE;
+    struct RootExit{ProvisioningModeMaintenance*m;~RootExit(){if(m)m->endConfigCallback();}}rootExit{self.maintenance_};
+#endif
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
     if (self.rekey_ == nullptr || static_cast<size_t>(inputSize) > kWifiprovRekeyInstallRequestSize)
         return ESP_ERR_INVALID_STATE;
@@ -339,6 +550,11 @@ inline esp_err_t Esp32WifiProvAdapter::onRequest(
 }
 
 inline void Esp32WifiProvAdapter::poll() {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+    if (shutdownPending_ || state() == Esp32WifiProvState::Fault) {
+        (void)shutdownManager(); return;
+    }
+#endif
     if (state() == Esp32WifiProvState::Stopped ||
         state() == Esp32WifiProvState::Complete) {
         return;
@@ -377,10 +593,30 @@ inline void Esp32WifiProvAdapter::poll() {
 }
 
 inline void Esp32WifiProvAdapter::end() {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+    const bool first = !shutdownPending_.exchange(true);
+    requestDualClose();
+    bool stopped = shutdownManager();
+    if (!stopped && first) {
+        const uint32_t startedAt = millis();
+        while (!stopped && static_cast<uint32_t>(millis() - startedAt) < 3000U) {
+            delay(1U); stopped = shutdownManager();
+        }
+    }
+    if (!stopped) {
+        // Cleanup latency is not a business failure. Preserve windowError_,
+        // including a business WouldBlock reported by an in-flight callback.
+        lastError_ = static_cast<uint8_t>(ErrorCode::WouldBlock);
+        state_ = static_cast<uint8_t>(Esp32WifiProvState::Fault);
+        return;
+    }
+    shutdownPending_ = false;
+#else
     if (!shutdownManager()) {
         fail(ErrorCode::WouldBlock);
         return;
     }
+#endif
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
     releaseRekey();
 #endif
@@ -403,6 +639,37 @@ inline void Esp32WifiProvAdapter::releaseRekey() {
 #endif
 
 inline bool Esp32WifiProvAdapter::shutdownManager() {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+    bool stop = false, deinit = false;
+    {
+        Esp32ProvDualLock lock;
+        Esp32ProvDualRegistry& gate = dualRegistry();
+        if (callbackEpoch_ == 0U) return !managerInitialized_;
+        if (gate.owner != this || gate.epoch != callbackEpoch_) return false;
+        gate.closing = true;
+        if (gate.active != 0U || gate.dispatching) return false;
+        if (!managerInitialized_) {
+            if (!deinitObserved_) return false;
+            gate.owner = nullptr; callbackEpoch_ = 0U; return true;
+        }
+        if (serviceStarted_ && !stopRequested_) {
+            stopRequested_ = true; stop = true;
+        } else if (!serviceStarted_ && !stopRequested_ && !deinitDispatched_) {
+            deinitDispatched_ = true; deinit = true;
+        } else return false;
+        gate.dispatching = true;
+    }
+    // Never call the SDK with the callback registry's critical section held.
+    if (stop) network_prov_mgr_stop_provisioning();
+    if (deinit) network_prov_mgr_deinit();
+    finishDualDispatch();
+    Esp32ProvDualLock lock;
+    Esp32ProvDualRegistry& gate = dualRegistry();
+    if (gate.owner != this || gate.epoch != callbackEpoch_ || gate.active != 0U ||
+        gate.dispatching || managerInitialized_ || !deinitObserved_) return false;
+    gate.owner = nullptr; callbackEpoch_ = 0U;
+    return true;
+#else
     if (!managerInitialized_) return true;
     if (serviceStarted_ && !stopRequested_) {
         stopRequested_ = true;
@@ -428,6 +695,7 @@ inline bool Esp32WifiProvAdapter::shutdownManager() {
     serviceStarted_ = false;
     ended_ = true;
     return true;
+#endif
 }
 
 } // namespace blinker

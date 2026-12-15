@@ -37,6 +37,9 @@ BleRecordTransport::BleRecordTransport(
       started_(false) {}
 
 Result BleRecordTransport::start() {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    if (leaseCallbackActive_) return Result::failure(ErrorCode::WouldBlock);
+#endif
     if (started_) return Result::success();
     if (format_.minimumHeaderSize == 0U ||
         format_.decodeSize == nullptr || format_.validate == nullptr ||
@@ -68,6 +71,11 @@ Result BleRecordTransport::start() {
     if (link_.state() != BleLinkState::Stopped) {
         return Result::failure(ErrorCode::AlreadyExists);
     }
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    // stop() detached callbacks. Prove old native absence BEFORE a new start
+    // may synchronously connect a new physical peer using the same numeric ID.
+    releaseQuarantinesForAbsentPeers();
+#endif
     // Binding belongs to start(), not construction. Multiple logical BLE
     // endpoints may therefore be constructed over one link without the last
     // constructor silently stealing callbacks from the active endpoint.
@@ -91,6 +99,9 @@ Result BleRecordTransport::start() {
 }
 
 void BleRecordTransport::stop() {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    if (leaseCallbackActive_) return;
+#endif
     // Only the endpoint whose start() succeeded owns the callbacks/link.
     // Calling stop() on another constructed or failed endpoint must not tear
     // down the active owner's session.
@@ -100,7 +111,13 @@ void BleRecordTransport::stop() {
     link_.setPacketReceiver(nullptr, nullptr);
     link_.setSessionHandlers(nullptr, nullptr, nullptr);
     link_.stop();
+    // Remove records before notifying owners. Native stop need not yet have
+    // proved physical retirement of a session with cancelled ciphertext.
+    while (txCount_ != 0U) popTx();
     for (size_t index = 0U; index < BLINKER_BLE_MAX_SESSIONS; ++index) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+        if (rxSessions_[index].quarantined) continue;
+#endif
         rxSessions_[index] = RxSession();
     }
     for (size_t index = 0U; index < BLINKER_BLE_MAX_TX_FRAMES; ++index) {
@@ -113,6 +130,9 @@ void BleRecordTransport::stop() {
 }
 
 void BleRecordTransport::poll(uint32_t budgetMicros) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    if (leaseCallbackActive_) return;
+#endif
     if (!started_) return;
     link_.poll(budgetMicros / 2U);
     reconcileSessions();
@@ -150,6 +170,9 @@ Result BleRecordTransport::canSend(
 Result BleRecordTransport::canQueue(
     size_t recordSize,
     const SendTarget& target) const {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    if (leaseCallbackActive_) return Result::failure(ErrorCode::WouldBlock);
+#endif
     if (!started_ || state() != TransportState::Online) {
         return Result::failure(ErrorCode::NotConnected);
     }
@@ -243,6 +266,35 @@ Result BleRecordTransport::sendPrepared(
     BleRecordWriter writer,
     void* context,
     uint16_t packetLimit) {
+    return sendPreparedImpl(recordSize, target, writer, context, packetLimit, BleRecordSendLease());
+}
+
+Result BleRecordTransport::sendPreparedGuarded(size_t recordSize, const SendTarget& target,
+    BleRecordWriter writer, void* context, const BleRecordSendLease& lease, uint16_t packetLimit) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    if (!lease.valid()) return Result::failure(ErrorCode::InvalidArgument);
+    return sendPreparedImpl(recordSize, target, writer, context, packetLimit, lease);
+#else
+    (void)recordSize; (void)target; (void)writer; (void)context; (void)lease; (void)packetLimit;
+    return Result::failure(ErrorCode::NotConfigured);
+#endif
+}
+
+bool BleRecordTransport::permits(const BleRecordSendLease& lease, uint32_t sessionId) {
+    if (!lease.owner) return true;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    if (!lease.valid() || leaseCallbackActive_) return false;
+    leaseCallbackActive_ = true;
+    const bool allowed = lease.owner->permits(lease.ticket, sessionId, lease.kind, lease.sequence);
+    leaseCallbackActive_ = false;
+    return allowed;
+#else
+    (void)sessionId; return false;
+#endif
+}
+
+Result BleRecordTransport::sendPreparedImpl(size_t recordSize, const SendTarget& target,
+    BleRecordWriter writer, void* context, uint16_t packetLimit, const BleRecordSendLease& lease) {
     if (target.kind != SendTargetKind::Session || writer == nullptr) {
         return Result::failure(ErrorCode::InvalidArgument);
     }
@@ -267,6 +319,7 @@ Result BleRecordTransport::sendPrepared(
         return Result::failure(ErrorCode::BufferTooSmall);
     }
 
+    if (!permits(lease, target.sessionId)) return Result::failure(ErrorCode::AuthenticationRequired);
     MutableByteSpan storage = txBuffer(txTail_);
     ByteView record;
     result = writer(context, storage, record);
@@ -276,7 +329,14 @@ Result BleRecordTransport::sendPrepared(
     }
     result = format_.validate(record);
     if (!result) return result;
-    return enqueue(recipient, record, packetLimit);
+    if (!permits(lease, target.sessionId)) return Result::failure(ErrorCode::AuthenticationRequired);
+    result = enqueue(recipient, record, packetLimit, lease);
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    // Success transfers ownership even if the post-enqueue guard revokes it.
+    if (result && lease.owner && !permits(lease, target.sessionId))
+        revokeGuardedSession(target.sessionId);
+#endif
+    return result;
 }
 
 uint16_t BleRecordTransport::negotiatePacketSize(
@@ -304,6 +364,9 @@ uint16_t BleRecordTransport::negotiatePacketSize(
 Result BleRecordTransport::disconnectSession(
     uint32_t sessionId,
     ErrorCode error) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    if (leaseCallbackActive_) return Result::failure(ErrorCode::WouldBlock);
+#endif
     RxSession* session = findRx(sessionId, false);
     if (session == nullptr) {
         return Result::failure(ErrorCode::NotFound);
@@ -332,6 +395,9 @@ bool BleRecordTransport::hasSession(uint32_t sessionId) const {
 void BleRecordTransport::failSession(
     uint32_t sessionId,
     ErrorCode error) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    if (leaseCallbackActive_) return;
+#endif
     RxSession* session = findRx(sessionId, false);
     if (session != nullptr) {
         const BleSessionInfo info = session->info;
@@ -340,6 +406,9 @@ void BleRecordTransport::failSession(
 }
 
 void BleRecordTransport::resetSession(uint32_t sessionId) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    if (leaseCallbackActive_) return;
+#endif
     RxSession* session = findRx(sessionId, false);
     if (session != nullptr) {
         const BleSessionInfo info = session->info;
@@ -352,6 +421,14 @@ void BleRecordTransport::resetSession(uint32_t sessionId) {
         session->receivePacketLimit = static_cast<uint8_t>(config_.initialPacketSize);
     }
     dropQueuedForSession(sessionId);
+}
+
+void BleRecordTransport::revokeGuardedSendSession(uint32_t sessionId) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    revokeGuardedSession(sessionId, BleRecordSendTerminal::Failed);
+#else
+    (void)sessionId;
+#endif
 }
 
 void BleRecordTransport::setReceiver(
@@ -431,10 +508,16 @@ void BleRecordTransport::onConnected(const BleSessionInfo& info) {
 
 void BleRecordTransport::onDisconnected(const BleSessionInfo& info) {
     RxSession* session = findRx(info.sessionId, false);
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    if (!session) for (size_t i = 0U; i < config_.sessionCapacity; ++i)
+        if (rxSessions_[i].occupied && rxSessions_[i].info.sessionId == info.sessionId) {
+            session = &rxSessions_[i]; break;
+        }
+#endif
     if (session == nullptr) return;
     const BleSessionInfo admitted = session->info;
-    *session = RxSession();
     dropQueuedForSession(info.sessionId);
+    *session = RxSession(); // Real native disconnect releases the tombstone.
     if (sessionDisconnected_ != nullptr) {
         const RxContext rx = makeRxContext(admitted);
         sessionDisconnected_(sessionContext_, rx);
@@ -565,10 +648,17 @@ void BleRecordTransport::onPacket(
 }
 
 void BleRecordTransport::reconcileSessions() {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    releaseQuarantinesForAbsentPeers();
+#endif
     for (size_t slot = 0U; slot < config_.sessionCapacity; ++slot) {
         RxSession& admitted = rxSessions_[slot];
         if (!admitted.occupied) continue;
-
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+        if (admitted.quarantined) {
+            continue; // Same still-live native ID is never readmitted.
+        }
+#endif
         BleSessionInfo current;
         bool found = false;
         const size_t count = link_.sessionCount();
@@ -605,7 +695,14 @@ void BleRecordTransport::retireSession(
     const BleSessionInfo& faultInfo) {
     const BleSessionInfo admitted = session.info;
     const uint32_t sessionId = admitted.sessionId;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    for (size_t i = 0U, q = txHead_; i < txCount_; ++i, q = (q + 1U) % txCapacity())
+        if (txRecords_[q].sessionId == sessionId && txRecords_[q].lease.owner) quarantine(sessionId);
+    if (!session.quarantined) session = RxSession();
+    else session.assembling = false;
+#else
     session = RxSession();
+#endif
     dropQueuedForSession(sessionId);
     if (sessionDisconnected_ != nullptr) {
         const RxContext rx = makeRxContext(admitted);
@@ -635,6 +732,9 @@ void BleRecordTransport::flushTx() {
         const size_t availablePayloadCapacity = packetPayloadCapacity(info);
         if (sessionState == nullptr ||
             availablePayloadCapacity < format_.minimumHeaderSize) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+            if (item.lease.owner) { revokeGuardedSession(item.sessionId, BleRecordSendTerminal::Failed); continue; }
+#endif
             emitFault(info, ErrorCode::BufferTooSmall);
             popTx();
             continue;
@@ -652,6 +752,9 @@ void BleRecordTransport::flushTx() {
                 item.recordLength,
                 item.fragmentPayloadCapacity) >
             ble::kMaximumFragmentCount) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+            if (item.lease.owner) { revokeGuardedSession(item.sessionId, BleRecordSendTerminal::Failed); continue; }
+#endif
             emitFault(info, ErrorCode::CapacityExceeded);
             popTx();
             continue;
@@ -672,6 +775,9 @@ void BleRecordTransport::flushTx() {
         header.index = item.fragmentIndex;
         Result result = ble::encodeFragmentHeader(header, packetScratch_);
         if (!result) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+            if (item.lease.owner) { revokeGuardedSession(item.sessionId, BleRecordSendTerminal::Failed); continue; }
+#endif
             emitFault(info, result.code());
             popTx();
             continue;
@@ -681,11 +787,35 @@ void BleRecordTransport::flushTx() {
             packetScratch_.data + ble::kFragmentHeaderSize,
             recordStorage.data + item.offset,
             payloadSize);
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+        const BleRecordSendLease dispatchLease = item.lease;
+        const uint32_t dispatchSession = item.sessionId;
+        if (!permits(dispatchLease, dispatchSession)) {
+            revokeGuardedSession(dispatchSession);
+            continue;
+        }
+#endif
         result = link_.sendPacket(
             item.sessionId,
             ByteView(
                 packetScratch_.data,
                 ble::kFragmentHeaderSize + payloadSize));
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+        // Native handoff may synchronously retire/compact the queue. An already
+        // accepted packet cannot be recalled; do not advance a replacement.
+        if (dispatchLease.owner && (txCount_ == 0U ||
+            txRecords_[txHead_].lease.owner != dispatchLease.owner ||
+            txRecords_[txHead_].lease.ticket != dispatchLease.ticket ||
+            txRecords_[txHead_].sessionId != dispatchSession)) {
+            if (result) ++packets;
+            continue;
+        }
+        if (dispatchLease.owner && !permits(dispatchLease, dispatchSession)) {
+            if (result) ++packets;
+            revokeGuardedSession(dispatchSession);
+            continue;
+        }
+#endif
         if (!result) {
             if (result.code() == ErrorCode::WouldBlock) return;
             if (result.code() == ErrorCode::CapacityExceeded &&
@@ -702,6 +832,9 @@ void BleRecordTransport::flushTx() {
                     ble::kMinimumPacketSize - ble::kFragmentHeaderSize);
                 return;
             }
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+            if (item.lease.owner) { revokeGuardedSession(item.sessionId, BleRecordSendTerminal::Failed); continue; }
+#endif
             emitFault(info, result.code());
             popTx();
             continue;
@@ -709,8 +842,11 @@ void BleRecordTransport::flushTx() {
         ++packets;
         item.offset = static_cast<uint16_t>(item.offset + payloadSize);
         if (item.offset == item.recordLength) {
-            popTx();
+            popTx(BleRecordSendTerminal::Sent);
         } else if (item.fragmentIndex == UINT8_MAX) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+            if (item.lease.owner) { revokeGuardedSession(item.sessionId, BleRecordSendTerminal::Failed); continue; }
+#endif
             emitFault(info, ErrorCode::CapacityExceeded);
             popTx();
         } else {
@@ -749,6 +885,10 @@ void BleRecordTransport::emitFault(
 BleRecordTransport::RxSession* BleRecordTransport::findRx(
     uint32_t sessionId,
     bool create) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    for (size_t i = 0U; i < config_.sessionCapacity; ++i)
+        if (rxSessions_[i].occupied && rxSessions_[i].info.sessionId == sessionId && rxSessions_[i].quarantined) return nullptr;
+#endif
     RxSession* empty = nullptr;
     for (size_t index = 0U; index < config_.sessionCapacity; ++index) {
         if (rxSessions_[index].occupied &&
@@ -767,6 +907,10 @@ BleRecordTransport::RxSession* BleRecordTransport::findRx(
 
 const BleRecordTransport::RxSession* BleRecordTransport::findRx(
     uint32_t sessionId) const {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    for (size_t i = 0U; i < config_.sessionCapacity; ++i)
+        if (rxSessions_[i].occupied && rxSessions_[i].info.sessionId == sessionId && rxSessions_[i].quarantined) return nullptr;
+#endif
     for (size_t index = 0U; index < config_.sessionCapacity; ++index) {
         if (rxSessions_[index].occupied &&
             rxSessions_[index].info.sessionId == sessionId) {
@@ -795,7 +939,8 @@ MutableByteSpan BleRecordTransport::txBuffer(size_t index) const {
 Result BleRecordTransport::enqueue(
     const BleSessionInfo& session,
     ByteView record,
-    uint16_t packetLimit) {
+    uint16_t packetLimit,
+    const BleRecordSendLease& lease) {
     if (txCount_ >= txCapacity()) {
         return Result::failure(ErrorCode::WouldBlock);
     }
@@ -819,28 +964,87 @@ Result BleRecordTransport::enqueue(
     item.fragmentPayloadCapacity = static_cast<uint16_t>(payloadCapacity);
     item.fragmentIndex = 0U;
     item.occupied = true;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    item.lease = lease;
+#else
+    (void)lease;
+#endif
     txTail_ = (txTail_ + 1U) % txCapacity();
     ++txCount_;
     return Result::success();
 }
 
-void BleRecordTransport::popTx() {
+void BleRecordTransport::popTx(BleRecordSendTerminal terminal, bool notify) {
     if (txCount_ == 0U) return;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    const BleRecordSendLease lease = txRecords_[txHead_].lease;
+    if (notify && lease.owner && terminal != BleRecordSendTerminal::Sent)
+        quarantine(txRecords_[txHead_].sessionId);
+#endif
     txRecords_[txHead_] = TxRecord();
     txHead_ = (txHead_ + 1U) % txCapacity();
     --txCount_;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    if (notify && lease.owner) {
+        leaseCallbackActive_ = true;
+        lease.owner->settled(lease.ticket, terminal);
+        leaseCallbackActive_ = false;
+    }
+#else
+    (void)terminal; (void)notify;
+#endif
 }
 
-void BleRecordTransport::dropQueuedForSession(uint32_t sessionId) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+void BleRecordTransport::quarantine(uint32_t sessionId) {
+    for (size_t i = 0U; i < config_.sessionCapacity; ++i)
+        if (rxSessions_[i].occupied && rxSessions_[i].info.sessionId == sessionId) {
+            rxSessions_[i].quarantined = true;
+            rxSessions_[i].assembling = false;
+        }
+}
+
+void BleRecordTransport::releaseQuarantinesForAbsentPeers() {
+    const size_t count = link_.sessionCount();
+    for (size_t slot = 0U; slot < config_.sessionCapacity; ++slot) {
+        RxSession& old = rxSessions_[slot];
+        if (!old.occupied || !old.quarantined) continue;
+        bool absent = true, certain = true;
+        for (size_t i = 0U; i < count; ++i) {
+            BleSessionInfo native;
+            if (!link_.sessionAt(i, native)) { certain = false; continue; }
+            if (native.sessionId == old.info.sessionId && native.connected) absent = false;
+        }
+        if (certain && absent) old = RxSession();
+    }
+}
+
+void BleRecordTransport::revokeGuardedSession(uint32_t sessionId, BleRecordSendTerminal terminal) {
+    if (leaseCallbackActive_) return;
+    RxSession* session = findRx(sessionId, false);
+    if (!session) { dropQueuedForSession(sessionId, terminal); return; }
+    const BleSessionInfo info = session->info;
+    quarantine(sessionId); // Before settlement or native/caller callbacks.
+    dropQueuedForSession(sessionId, terminal);
+    if (sessionDisconnected_) {
+        const RxContext rx = makeRxContext(info);
+        sessionDisconnected_(sessionContext_, rx);
+    }
+    emitFault(info, ErrorCode::AuthenticationRequired);
+    (void)link_.disconnectSession(sessionId); // Failure never releases tombstone.
+}
+#endif
+
+void BleRecordTransport::dropQueuedForSession(uint32_t sessionId, BleRecordSendTerminal terminal) {
     const size_t originalCount = txCount_;
     for (size_t index = 0U; index < originalCount; ++index) {
         const TxRecord item = txRecords_[txHead_];
         if (item.sessionId == sessionId) {
-            popTx();
+            popTx(terminal);
             continue;
         }
         const size_t source = txHead_;
-        popTx();
+        popTx(BleRecordSendTerminal::Cancelled, false); // Moving, not settling.
         MutableByteSpan destination = txBuffer(txTail_);
         const MutableByteSpan sourceBuffer = txBuffer(source);
         memmove(destination.data, sourceBuffer.data, item.recordLength);

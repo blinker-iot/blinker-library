@@ -9,6 +9,9 @@ bool nonzero(ByteView bytes, size_t size) {
     for (size_t i = 0U; i < size; ++i) bits |= bytes.data[i];
     return bits != 0U;
 }
+bool readable(TaskEngineState state) {
+    return state == TaskEngineState::Ready || state == TaskEngineState::Recovering;
+}
 struct Guard {
     bool& busy;
     explicit Guard(bool& value) : busy(value) { busy = true; }
@@ -18,19 +21,26 @@ struct Guard {
 
 TaskManagementSession::TaskManagementSession(TaskEngine& engine, TaskAuthorityCache& authority,
     IRandom& random, IServerSignatureVerifier& verifier, IClock& clock,
-    uint32_t lifetimeMillis, uint32_t minimumChallengeIntervalMillis)
+    uint32_t lifetimeMillis, uint32_t minimumChallengeIntervalMillis, TaskListSnapshot* list)
     : engine_(engine), authority_(authority), random_(random), verifier_(verifier), clock_(clock),
       request_(), expected_(), nonce_(), digest_(), channel_(0U), generation_(0U),
       lifetime_(lifetimeMillis), interval_(minimumChallengeIntervalMillis), lastTick_(clock.monotonicMillis()),
-      remaining_(0U), cooldown_(0U), operation_(Operation::Initialize), pending_(false), busy_(false), aborted_(false) {}
+      remaining_(0U), cooldown_(0U), operation_(Operation::Initialize), pending_(false), busy_(false),
+      aborted_(false), list_(list) {}
 
 void TaskManagementSession::cancel() {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    typedGrant_ = false;
+#endif
     pending_ = false;
     aborted_ = true;
     remaining_ = 0U;
     secureZero(MutableByteSpan(nonce_, sizeof(nonce_)));
 }
-void TaskManagementSession::disconnect(uint64_t channel) { if (channel == channel_) cancel(); }
+void TaskManagementSession::clearListSnapshot() { if (list_ != nullptr) list_->remaining_ = 0U; }
+void TaskManagementSession::disconnect(uint64_t channel) {
+    if (channel == channel_) { cancel(); clearListSnapshot(); }
+}
 
 bool TaskManagementSession::validContext() const {
     TaskAuthorityBinding root;
@@ -43,11 +53,17 @@ void TaskManagementSession::poll() {
     lastTick_ = now;
     if (elapsed > 0x7FFFFFFFU) {
         cancel();
+        clearListSnapshot();
         cooldown_ = interval_; // Invalid tick cannot bypass challenge throttling.
         return;
     }
     cooldown_ = elapsed >= cooldown_ ? 0U : cooldown_ - elapsed;
     remaining_ = elapsed >= remaining_ ? 0U : remaining_ - elapsed;
+    if (list_ != nullptr && list_->remaining_ != 0U) {
+        if (elapsed >= list_->remaining_ || list_->generation_ != authority_.generation() ||
+            list_->revision_ != engine_.tableRevision() || !task_session_detail::readable(engine_.state())) clearListSnapshot();
+        else list_->remaining_ -= elapsed;
+    }
     if ((pending_ || busy_) && !validContext()) cancel();
 }
 
@@ -62,6 +78,9 @@ Result TaskManagementSession::available(uint64_t channel) {
 
 Result TaskManagementSession::issue(uint64_t channel, uint32_t generation, TaskManagementChallenge& output) {
     task_session_detail::Guard guard(busy_);
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    typedGrant_ = false;
+#endif
     channel_ = channel;
     generation_ = generation;
     remaining_ = lifetime_;
@@ -147,6 +166,7 @@ Result TaskManagementSession::prepareRead(uint64_t channel, const TaskReadPrepar
     if (current.state != TaskAuthorityState::Current) return Result::failure(ErrorCode::AuthenticationRequired);
     result = taskReadPrepareDigest(request, ByteView(current.binding.rootDigest, 32U), MutableByteSpan(digest_, 32U));
     if (!result) return result;
+    if (request.list && list_ == nullptr) return Result::failure(ErrorCode::UnsupportedFeature);
     expected_ = current.binding;
     request_ = TaskMutation();
     memcpy(request_.requestId, request.requestId, 16U);
@@ -155,8 +175,39 @@ Result TaskManagementSession::prepareRead(uint64_t channel, const TaskReadPrepar
     // Read has no definition; reuse that owned storage instead of enlarging
     // the one pending slot or retaining caller memory across the challenge.
     if (request.catalog) memcpy(request_.definition.key, request.catalogFingerprint, 32U);
-    operation_ = request.catalog ? Operation::Catalog : Operation::Read;
+    if (request.list) memcpy(request_.definition.key, request.snapshotId, sizeof(request.snapshotId));
+    operation_ = request.list ? Operation::List : request.catalog ? Operation::Catalog : Operation::Read;
     return issue(channel, authority_.generation(), output);
+}
+
+Result TaskManagementSession::listPage(TaskManagementResult& output) {
+    if (list_ == nullptr) return Result::failure(ErrorCode::UnsupportedFeature);
+    if (!task_session_detail::readable(engine_.state())) return Result::failure(ErrorCode::StateConflict);
+    TaskListSnapshot& list = *list_;
+    const size_t offset = request_.taskId;
+    if (offset == 0U) {
+        clearListSnapshot();
+        const Result result = engine_.copyRecords(list.records_, list.capacity_, list.count_, list.revision_);
+        if (!result) return result;
+        memcpy(list.id_, nonce_, sizeof(list.id_));
+        list.generation_ = generation_;
+    } else if (list.remaining_ == 0U || list.generation_ != generation_ ||
+               list.revision_ != request_.expectedRevision || list.revision_ != engine_.tableRevision() ||
+               offset >= list.count_ ||
+               !constantTimeEqual(ByteView(list.id_, sizeof(list.id_)), ByteView(request_.definition.key, sizeof(list.id_)))) {
+        return Result::failure(ErrorCode::SequenceConflict);
+    }
+    Result result = buildTaskListPage(ByteView(list.id_, sizeof(list.id_)), list.records_, list.count_,
+        list.revision_, offset, output.list);
+    if (result) {
+        output.kind = TaskManagementResultKind::List;
+        output.tableRevision = list.revision_;
+        output.count = list.count_;
+        // Keep one immutable view for at most a minute, never renewed by a page.
+        // A complete single-frame response needs no retained view.
+        if (offset == 0U && (output.list.records[0] & 0x1FU) < list.count_) list.remaining_ = 60000U;
+    }
+    return result;
 }
 
 Result TaskManagementSession::retirementBinding(TaskAuthorityBinding& output) const {
@@ -197,6 +248,40 @@ Result TaskManagementSession::prepareRetirement(uint64_t channel, const TaskReti
     return issue(channel, authority_.generation(), output);
 }
 
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+TaskGrantOperationTag TaskManagementSession::expectedTypedOperation() const {
+    switch (operation_) {
+    case Operation::Initialize: return TaskGrantOperationTag::Init;
+    case Operation::Rebind: return TaskGrantOperationTag::Rebind;
+    case Operation::Mutate:
+        switch (request_.kind) {
+        case TaskMutationKind::Create: return TaskGrantOperationTag::Create;
+        case TaskMutationKind::Replace: return TaskGrantOperationTag::Replace;
+        case TaskMutationKind::Remove: return TaskGrantOperationTag::Remove;
+        case TaskMutationKind::SetEnabled: return TaskGrantOperationTag::SetEnabled;
+        case TaskMutationKind::Start: return TaskGrantOperationTag::Start;
+        }
+        return TaskGrantOperationTag::Invalid;
+    case Operation::Read:
+        return request_.taskId == UINT32_MAX ? TaskGrantOperationTag::Metadata : TaskGrantOperationTag::Record;
+    case Operation::Catalog:
+        return request_.taskId == UINT32_MAX ? TaskGrantOperationTag::Catalog : TaskGrantOperationTag::Target;
+    case Operation::List: return TaskGrantOperationTag::List;
+    case Operation::Retire: return TaskGrantOperationTag::Retire;
+    case Operation::RetirementRead: return TaskGrantOperationTag::RetirementRead;
+    }
+    return TaskGrantOperationTag::Invalid;
+}
+
+Result TaskManagementSession::bindTypedGrant(uint64_t channel) {
+    if (busy_ || !pending_ || channel == 0U || channel != channel_ || !validContext() ||
+        expectedTypedOperation() == TaskGrantOperationTag::Invalid)
+        return Result::failure(ErrorCode::AuthenticationRequired);
+    typedGrant_ = true;
+    return Result::success();
+}
+#endif
+
 Result TaskManagementSession::commit(uint64_t channel, ByteView grant, TaskManagementResult& output,
     TaskManagementChallenge* completed) {
     output = TaskManagementResult();
@@ -212,11 +297,22 @@ Result TaskManagementSession::commit(uint64_t channel, ByteView grant, TaskManag
     binding.nonce = ByteView(nonce_, sizeof(nonce_));
     binding.requestId = ByteView(request_.requestId, 16U);
     binding.operationDigest = ByteView(digest_, sizeof(digest_));
-    TaskManagementGrant verified;
-    Result result = verifyTaskManagementGrant(grant, binding, verifier_, verified);
+    Result result;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    if (typedGrant_) {
+        TypedTaskManagementGrant verified;
+        result = verifyTypedTaskManagementGrant(grant, binding, expectedTypedOperation(),
+            request_.expectedRevision, verifier_, verified);
+    } else
+#endif
+    {
+        TaskManagementGrant verified;
+        result = verifyTaskManagementGrant(grant, binding, verifier_, verified);
+    }
     poll();
     if (result && !validContext()) result = Result::failure(ErrorCode::AuthenticationRequired);
     if (result && (operation_ == Operation::Initialize || operation_ == Operation::Rebind)) {
+        clearListSnapshot();
         TaskAuthorityBinding replacement;
         result = authority_.root(replacement);
         memcpy(replacement.taskScope, expected_.taskScope, 16U);
@@ -236,8 +332,10 @@ Result TaskManagementSession::commit(uint64_t channel, ByteView grant, TaskManag
         // expected_ must still match the entire original stored table/marker.
         if (result && (stored != expected_ || !root.sameOwner(expected_)))
             result = Result::failure(ErrorCode::AuthenticationRequired);
-        if (result && operation_ == Operation::Retire)
+        if (result && operation_ == Operation::Retire) {
+            clearListSnapshot();
             result = engine_.retireVerified(expected_, ByteView(request_.requestId, 16U));
+        }
         TaskSnapshotHeader marker;
         if (result) result = engine_.retirementRecord(marker);
         if (result) {
@@ -290,12 +388,18 @@ Result TaskManagementSession::commit(uint64_t channel, ByteView grant, TaskManag
             output.kind = TaskManagementResultKind::Record;
             output.index = request_.taskId;
         }
+        if (result && operation_ == Operation::List) result = listPage(output);
     }
     poll();
     if (result && !validContext()) result = Result::failure(ErrorCode::AuthenticationRequired);
+    if (result && operation_ == Operation::List && (output.tableRevision != engine_.tableRevision() ||
+        !task_session_detail::readable(engine_.state()) || (request_.taskId != 0U && list_->remaining_ == 0U)))
+        result = Result::failure(ErrorCode::SequenceConflict);
     if (result) {
-        output.tableRevision = engine_.tableRevision();
-        output.count = engine_.count();
+        if (output.kind != TaskManagementResultKind::List) {
+            output.tableRevision = engine_.tableRevision();
+            output.count = engine_.count();
+        }
         if (completed != nullptr) {
             // Recover the ACTUAL consumed context before nonce zeroization.
             // Root was rechecked above, including same-owner rebind's new root.
@@ -305,7 +409,11 @@ Result TaskManagementSession::commit(uint64_t channel, ByteView grant, TaskManag
             memcpy(completed->requestId, request_.requestId, 16U);
             memcpy(completed->operationDigest, digest_, sizeof(digest_));
         }
-    } else output = TaskManagementResult();
+    } else {
+        if (operation_ == Operation::List && request_.taskId == 0U && output.kind == TaskManagementResultKind::List)
+            clearListSnapshot();
+        output = TaskManagementResult();
+    }
     cancel();
     return result;
 }

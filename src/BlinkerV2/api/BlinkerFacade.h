@@ -32,11 +32,18 @@ class Print;
     (defined(BLINKER_PRODUCT_WIFI_BLE) && \
      !(defined(ARDUINO_ARCH_ESP32) && defined(BLINKER_INTERNAL_ESP32_PROVISIONED_TASKS) && \
        ((BLINKER_INTERNAL_ESP32_PROVISIONED_TASKS && defined(BLINKER_ESP32_PROVISIONING_SOFTAP) && \
-         !defined(BLINKER_ESP32_PROVISIONING_BLE)) || \
+         !defined(BLINKER_ESP32_PROVISIONING_BLE) && !defined(BLINKER_ESP32_PROVISIONING_DUAL) && \
+         !defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS)) || \
         (BLINKER_INTERNAL_ESP32_PROVISIONED_TASKS == 1 && \
          defined(BLINKER_INTERNAL_ESP32_BLE_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_BLE_PROVISIONED_TASKS == 1 && \
          defined(BLINKER_ESP32_PROVISIONING_BLE) && BLINKER_ESP32_PROVISIONING_BLE == 1 && \
-         !defined(BLINKER_ESP32_PROVISIONING_SOFTAP))))) || \
+         !defined(BLINKER_ESP32_PROVISIONING_SOFTAP) && !defined(BLINKER_ESP32_PROVISIONING_DUAL) && \
+         !defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS)) || \
+        (BLINKER_INTERNAL_ESP32_PROVISIONED_TASKS == 1 && \
+         defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS == 1 && \
+         defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1 && \
+         !defined(BLINKER_ESP32_PROVISIONING_BLE) && !defined(BLINKER_ESP32_PROVISIONING_SOFTAP) && \
+         !defined(BLINKER_INTERNAL_ESP32_BLE_PROVISIONED_TASKS))))) || \
     (defined(BLINKER_PRODUCT_WIFI) && !defined(ARDUINO_ARCH_ESP32) && \
      !((defined(ARDUINO_ARCH_RENESAS_UNO) || defined(ARDUINO_ARCH_RENESAS)) && \
        defined(BLINKER_INTERNAL_UNO_R4_TASKS) && BLINKER_INTERNAL_UNO_R4_TASKS) && \
@@ -222,6 +229,17 @@ public:
         lastError_ = ErrorCode::Ok;
         facade_detail::observeProductStatus(status());
         facade_detail::diagnostics().flush();
+    }
+
+    // Accepted intent only. Observe status() and keep calling run() while the
+    // previous manager and its callbacks finish their native shutdown.
+    bool switchProvisioning(ProvisioningTransport transport) {
+        if (product_ == nullptr) {
+            return remember(Result::failure(ErrorCode::NotConfigured));
+        }
+        const Result result = product_->switchProvisioning(transport);
+        facade_detail::observeProductStatus(product_->status());
+        return remember(result);
     }
 
     // Invalidates cloud/direct controller access without erasing network

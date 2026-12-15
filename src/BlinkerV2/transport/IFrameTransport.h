@@ -84,6 +84,8 @@ public:
     // reports its accepted Hello; raw RX/peer claims do not open an extension.
     // No per-peer storage is added to ordinary transports.
     virtual uint32_t protocolFeatures() const { return 0U; }
+    // Explicit trusted product composition; authenticated transport alone is insufficient.
+    virtual bool adminTaskHandlerInstalled() const { return false; }
     virtual void protocolNegotiated(const RxContext& rx, uint32_t features, uint16_t maximumFrame) {
         (void)rx; (void)features; (void)maximumFrame;
     }

@@ -180,4 +180,38 @@ for (const [label, role] of [['device', 1], ['admin', 2]]) {
         else assert.deepEqual(encoded, bytes(key));
     }
 }
-console.log('Task Grant + catalog + rejection canonical vectors and HMAC verified; tampering rejected');
+const listSnapshotId = bytes('nonce');
+const listRevision = 65536;
+const longDefinition = array([uint(0), uint(0), uint(1000), uint(0), uint(0), uint(0),
+    bool(true), text('p'.repeat(64)), uint(0), bool(true)]);
+const listVectors = {};
+for (const [name, offset, taskId, requestId, nonce] of [
+    ['first', 0, 3, bytes('request_id'), listSnapshotId],
+    ['next', 1, 5, sequence(0x71, 16), sequence(0x51, 16)],
+]) {
+    const prepare = array([uint(1), bstr(requestId), uint(offset ? listRevision : 0), uint(offset),
+        bstr(offset ? listSnapshotId : Buffer.alloc(0)), uint(1)]);
+    const digest = sha256(array([text('blinker.task-read.v1'), bstr(bytes('authority.mixed')), prepare]));
+    const pageChallenge = array([uint(1), bstr(bytes('device_instance_id')), bstr(bytes('task_scope')),
+        bstr(bytes('authority.mixed')), bstr(nonce), bstr(requestId), bstr(digest)]);
+    const row = array([uint(taskId), uint(8), uint(0), uint(7), uint(3), longDefinition]);
+    const payload = array([bstr(listSnapshotId), uint(offset), array([row])]);
+    const fields = [uint(1), uint(1), uint(8), bstr(requestId), uint(listRevision), uint(2), payload];
+    const transcript = array([text('blinker.task-result.v1'), pageChallenge, array(fields)]);
+    const tag = resultMac(transcript);
+    const result = array([...fields, bstr(tag)]);
+    assert(result.length <= 197);
+    assert(76 + 4 + row.length * 2 > 197); // Both records cannot share a page.
+    for (let i = 0; i < transcript.length; ++i) {
+        const altered = Buffer.from(transcript); altered[i] ^= 1;
+        assert.notDeepEqual(resultMac(altered), tag);
+    }
+    for (const [field, data] of Object.entries({ prepare, digest, challenge: pageChallenge, result })) {
+        listVectors[`list.${name}.${field}`] = data;
+    }
+}
+for (const [key, value] of Object.entries(listVectors)) {
+    if (process.argv.includes('--emit-list')) console.log(`${key}=${value.toString('hex')}`);
+    else assert.deepEqual(value, bytes(key));
+}
+console.log('Task Grant + catalog + rejection + list canonical vectors and HMAC verified; tampering rejected');

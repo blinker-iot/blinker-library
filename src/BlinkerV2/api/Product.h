@@ -85,6 +85,24 @@ public:
             &IProductLifecycle::resetNetwork);
     }
 
+    Result switchProvisioning(ProvisioningTransport transport) {
+        if (!validProvisioningTransport(transport)) {
+            lastError_ = ErrorCode::InvalidArgument;
+            return Result::failure(lastError_);
+        }
+        if (!attached_ || !started_) {
+            lastError_ = ErrorCode::NotConfigured;
+            return Result::failure(lastError_);
+        }
+        if (!capabilities().supports(ProductCapabilityProvisioningSwitch)) {
+            lastError_ = ErrorCode::UnsupportedFeature;
+            return Result::failure(lastError_);
+        }
+        const Result result = lifecycle_.switchProvisioning(transport);
+        lastError_ = result.code();
+        return result;
+    }
+
     ProductStatus status() const {
         const ProductLifecycleStatus lifecycleStatus = lifecycle_.status();
         const ClientStatus clientStatus = device_.status();

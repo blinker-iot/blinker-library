@@ -8,17 +8,25 @@
 #include <sdkconfig.h>
 #include <exception>
 
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && \
+    (BLINKER_ESP32_PROVISIONING_DUAL != 1 || \
+     defined(BLINKER_ESP32_PROVISIONING_BLE) || \
+     defined(BLINKER_ESP32_PROVISIONING_SOFTAP))
+#error "Dual provisioning requires its own selector, not two single-mode selectors"
+#endif
+
 #if defined(BLINKER_ESP32_PROVISIONING_BLE) && \
     defined(BLINKER_ESP32_PROVISIONING_SOFTAP)
 #error "Select only one ESP32 provisioning transport"
 #endif
 
 #if !defined(BLINKER_ESP32_PROVISIONING_BLE) && \
-    !defined(BLINKER_ESP32_PROVISIONING_SOFTAP)
+    !defined(BLINKER_ESP32_PROVISIONING_SOFTAP) && \
+    !defined(BLINKER_ESP32_PROVISIONING_DUAL)
 #define BLINKER_ESP32_PROVISIONING_BLE 1
 #endif
 
-#if defined(BLINKER_ESP32_PROVISIONING_BLE) && \
+#if (defined(BLINKER_ESP32_PROVISIONING_BLE) || defined(BLINKER_ESP32_PROVISIONING_DUAL)) && \
     !defined(CONFIG_NIMBLE_ENABLED) && \
     !defined(CONFIG_BT_NIMBLE_ENABLED)
 #error "BLE WiFiProv requires an ESP32 Arduino core built with IDF NimBLE"
@@ -44,8 +52,17 @@
 #include <BlinkerV2/security/P256ServerKeyRingVerifier.h>
 #include <BlinkerV2/transport/BleFrameTransport.h>
 #include <BlinkerV2/arduino/config/TaskConfig.h>
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+#if !defined(BLINKER_ENABLE_TASKS) || !BLINKER_ENABLE_TASKS || !defined(BLINKER_INTERNAL_ESP32_PROVISIONED_TASKS) || !BLINKER_INTERNAL_ESP32_PROVISIONED_TASKS
+#error "AdminBLE management requires tasks and the internal ESP32 provisioned task profile"
+#endif
+#if BLINKER_DEVICE_FRAME_SIZE < 212
+#error "AdminBLE management requires a full 212-byte frame budget"
+#endif
+#include <BlinkerV2/runtime/AdminBleTaskTransport.h>
+#endif
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
-#if defined(BLINKER_ESP32_PROVISIONING_SOFTAP) || (defined(BLINKER_ENABLE_TASKS) && BLINKER_ENABLE_TASKS)
+#if defined(BLINKER_ESP32_PROVISIONING_SOFTAP) || defined(BLINKER_ESP32_PROVISIONING_DUAL) || (defined(BLINKER_ENABLE_TASKS) && BLINKER_ENABLE_TASKS)
 #error "The restricted ESP32 WiFiProv rekey candidate is BLE-only and excludes the task graph"
 #endif
 #endif
@@ -55,6 +72,8 @@
 #endif
 #include "Esp32ProvisionedTaskExtension.h"
 #endif
+
+#include "../../internal/DirectBleExtension.h"
 
 namespace blinker {
 namespace integration {
@@ -112,146 +131,6 @@ private:
     Esp32WifiBlePlatform& operator=(const Esp32WifiBlePlatform&);
 };
 
-template <typename Platform>
-class DirectBleExtension {
-public:
-    DirectBleExtension(
-        Platform& platform,
-        const DeviceInstanceId& deviceInstance,
-        IClock& clock,
-        IRandom& random)
-        : platform_(platform),
-          access_(platform.deviceAccessStore()),
-          directProfile_(
-              deviceInstance,
-              access_,
-              random,
-              clock),
-          rx_(),
-          tx_(),
-          packet_(),
-          transport_(
-              platform.bleLink(),
-              clock,
-              platform.noiseCrypto(),
-              MutableByteSpan(rx_, sizeof(rx_)),
-              MutableByteSpan(tx_, sizeof(tx_)),
-              MutableByteSpan(packet_, sizeof(packet_)),
-              MutableByteSpan(plaintext_, sizeof(plaintext_)),
-              transportConfig()),
-          sessions_(),
-          authorizer_(
-              access_,
-              random,
-              transport_,
-              sessions_,
-              BLINKER_BLE_MAX_SESSIONS,
-              security::ControllerAuthTransportPolicy::EstablishDirectSecure),
-          grantVerifier_(platform.serverSignatureVerifier()),
-          controlCoordinator_(
-              deviceInstance,
-              access_,
-              access_,
-              grantVerifier_,
-              &access_),
-          controlWorkspace_(),
-          controlEndpoint_(
-              controlCoordinator_,
-              random,
-              MutableByteSpan(
-                  controlWorkspace_,
-                  sizeof(controlWorkspace_))),
-          client_(nullptr) {}
-
-    Result prepare() {
-        ble::ModeProfile profile;
-        Result result = directProfile_.make(
-            transport_.sessionRevision(), profile);
-        if (result) {
-            result = platform_.bleLink().configureBleProfile(profile);
-        }
-        return result;
-    }
-
-    Result poll() {
-        if (!directProfile_.refreshDue(
-                platform_.bleLink().sessionCount(),
-                transport_.sessionRevision())) {
-            return Result::success();
-        }
-        ble::ModeProfile profile;
-        Result result = directProfile_.make(
-            transport_.sessionRevision(), profile);
-        if (result) {
-            result = platform_.bleLink().refreshBleProfile(profile);
-        }
-        if (!result) {
-            directProfile_.requestRefresh();
-            if (result.code() == ErrorCode::StateConflict ||
-                result.code() == ErrorCode::WouldBlock) {
-                return Result::success();
-            }
-        }
-        return result;
-    }
-
-    void resetProfile() { directProfile_.reset(); }
-
-    Result attach(Client& client) {
-        if (client_ != nullptr) {
-            return client_ == &client
-                       ? Result::success()
-                       : Result::failure(ErrorCode::AlreadyExists);
-        }
-
-        const Result result = client.addTransport(
-            transport_, TransportLifecyclePolicy::Managed,
-            TransportAccess(&authorizer_, &controlEndpoint_));
-        if (!result) return result;
-        client_ = &client;
-        return Result::success();
-    }
-
-    void detach(Client& client) {
-        if (client_ != &client) return;
-        if (client.removeTransport(transport_)) client_ = nullptr;
-    }
-
-    uint16_t capabilities() const {
-        return ProductCapabilityDirectBleData;
-    }
-
-private:
-    static BleFrameTransportConfig transportConfig() {
-        BleFrameTransportConfig config;
-        config.maxFrameSize = BLINKER_DEVICE_FRAME_SIZE;
-        return config;
-    }
-
-    Platform& platform_;
-    IDeviceAccessStore& access_;
-    BleDirectProfileProvider directProfile_;
-    enum : size_t {
-        directRecordSize =
-            BLINKER_DEVICE_FRAME_SIZE + security::kDirectSecureOverhead
-    };
-    uint8_t rx_[directRecordSize * BLINKER_BLE_MAX_SESSIONS];
-    uint8_t tx_[directRecordSize * BLINKER_BLE_MAX_TX_FRAMES];
-    uint8_t packet_[Platform::maximumBlePacketSize];
-    uint8_t plaintext_[BLINKER_DEVICE_FRAME_SIZE];
-    BleFrameTransport transport_;
-    security::ControllerAuthSession sessions_[BLINKER_BLE_MAX_SESSIONS];
-    security::ControllerHmacSha256Authorizer authorizer_;
-    ControllerGrantVerifier grantVerifier_;
-    ControllerControlCoordinator controlCoordinator_;
-    uint8_t controlWorkspace_[kControllerControlWorkspaceSize];
-    ControllerControlEndpoint controlEndpoint_;
-    Client* client_;
-
-    DirectBleExtension(const DirectBleExtension&);
-    DirectBleExtension& operator=(const DirectBleExtension&);
-};
-
 enum class Esp32WifiBleProductState : uint8_t {
     Stopped = 0U,
     Provisioning,
@@ -269,7 +148,9 @@ class Esp32WifiBleProduct final : public IProductLifecycle {
 public:
     typedef DeviceKeyWifiStack<Platform> Stack;
     enum : bool { guardedProvisioning =
-#if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+        true
+#elif defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
         true
 #else
         Extension::guardedRoots
@@ -278,6 +159,9 @@ public:
     Esp32WifiBleProduct()
         : platform_(),
           stack_(platform_, platform_.deviceKeys()),
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+          maintenance_(platform_.deviceKeys(), stack_.deviceInstance(),stack_.clock(),stack_.random(),this,&maintenanceSwitch),
+#endif
           direct_(
               platform_,
               stack_.deviceInstance(),
@@ -298,7 +182,20 @@ public:
           serviceName_(),
           provisioningStartedMs_(0U),
           state_(Esp32WifiBleProductState::Stopped),
-          lastError_(ErrorCode::Ok), stopPending_(false), shutdown_() {}
+          lastError_(ErrorCode::Ok), stopPending_(false), shutdown_(),
+          initialProvisioning_()
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+          , provisioningTransport_(ProvisioningTransport::Ble),
+          requestedTransport_(ProvisioningTransport::Ble), switchPending_(false)
+#endif
+          {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+        direct_.configureAdminTasks(extension_.adminBleTaskAdapter(), extension_.adminBleAuthority(), stack_.clock());
+#endif
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+        direct_.configureModeMaintenance(maintenance_);
+#endif
+          }
 
     ~Esp32WifiBleProduct() override {
         extension_.lifecycle(*this).stop();
@@ -306,6 +203,15 @@ public:
         // writer/SDK owner still uses it. Normal stop may remain pending and
         // be polled; destruction has no safe continuation in that condition.
         if (guardedProvisioning && stopPending_) std::terminate();
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT || (defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE)
+        // Detach wrappers before their borrowed extension/lifecycle owners die.
+        if (client_) direct_.detach(*client_);
+#endif
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+        direct_.releaseAdminTasks();
+#elif defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+        direct_.releaseModeMaintenance();
+#endif
     }
 
     Result attach(Client& client) override {
@@ -347,6 +253,9 @@ public:
     }
 
     Result start() override {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+        if (switchPending_) return Result::failure(ErrorCode::WouldBlock);
+#endif
         if (stopPending_ && !finishStop()) return Result::failure(ErrorCode::WouldBlock);
         if (state_ != Esp32WifiBleProductState::Stopped) {
             return Result::failure(ErrorCode::AlreadyExists);
@@ -392,23 +301,32 @@ public:
         }
 #endif
 
-        makeServiceName(stack_.deviceInstance(), serviceName_);
-        const Esp32WifiProvConfig config = provisioningConfig(serviceName_);
-        result = provisioner_.begin(config
-#if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
-            , &rekey_
-#endif
-        );
-        if (!result) return failStart(result.code());
-
-        provisioningStartedMs_ = stack_.clock().monotonicMillis();
-        state_ = Esp32WifiBleProductState::Provisioning;
-        lastError_ = ErrorCode::Ok;
-        return Result::success();
+        return startProvisioning(true);
     }
 
     void poll(uint32_t totalBudgetMicros) override {
-        if (stopPending_) { (void)finishStop(); return; }
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+        if(state_==Esp32WifiBleProductState::Provisioning && provisioningWindowExpired())maintenance_.retire();
+        maintenance_.poll();
+        if(state_==Esp32WifiBleProductState::Provisioning && !stopPending_ && provisioner_.maintenanceReady())maintenance_.ready();
+#endif
+        if (stopPending_) {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+            cancelSwitchOnWindowError();
+            if (switchPending_ && provisioningWindowExpired()) {
+                switchPending_ = false;
+                state_ = Esp32WifiBleProductState::Fault;
+                lastError_ = ErrorCode::NotConnected;
+            }
+#endif
+            const bool stopped = finishStop();
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+            if (stopped && switchPending_) finishProvisioningSwitch();
+#else
+            (void)stopped;
+#endif
+            return;
+        }
         if (state_ == Esp32WifiBleProductState::Provisioning) {
             provisioner_.poll();
             const uint32_t elapsed =
@@ -430,6 +348,9 @@ public:
             }
         } else if (state_ == Esp32WifiBleProductState::Active) {
             cloud_.poll(totalBudgetMicros);
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+            if (switchPending_ || stopPending_) return;
+#endif
             const ProductLifecycleStatus current = cloud_.status();
             if (current.state == ProductLifecycleState::Fault) {
                 enterFault(current.lastError);
@@ -441,6 +362,12 @@ public:
     }
 
     void stop() override {
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+        maintenance_.retire();
+#endif
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+        switchPending_ = false;
+#endif
         extension_.provisioning();
         if (guardedProvisioning) {
             stopPending_ = true;
@@ -460,7 +387,7 @@ public:
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
         return Result::failure(ErrorCode::UnsupportedFeature);
 #else
-        if (Extension::guardedRoots) {
+        if (guardedProvisioning) {
             stop();
             if (stopPending_) return Result::failure(ErrorCode::WouldBlock);
             if (!extension_.quiescent()) return Result::failure(ErrorCode::WouldBlock);
@@ -476,7 +403,7 @@ public:
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
         return Result::failure(ErrorCode::UnsupportedFeature);
 #else
-        if (Extension::guardedRoots) {
+        if (guardedProvisioning) {
             stop();
             if (stopPending_ || !extension_.quiescent()) return Result::failure(ErrorCode::WouldBlock);
         }
@@ -487,7 +414,58 @@ public:
 #endif
     }
 
+    Result switchProvisioning(ProvisioningTransport transport) override {
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+        return maintenance_.trustedSwitch(transport);
+#else
+        return switchProvisioningIntent(transport);
+#endif
+    }
+    // Intent-only owner hook: no native teardown or callbacks under root fence.
+    Result switchProvisioningIntent(ProvisioningTransport transport) {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+        if (!validProvisioningTransport(transport))
+            return Result::failure(ErrorCode::InvalidArgument);
+        if (switchPending_ || stopPending_)
+            return Result::failure(ErrorCode::WouldBlock);
+        if (state_ != Esp32WifiBleProductState::Provisioning &&
+            state_ != Esp32WifiBleProductState::Active)
+            return Result::failure(ErrorCode::StateConflict);
+        if (state_ == Esp32WifiBleProductState::Provisioning) {
+            const ErrorCode error = provisioner_.windowError();
+            if (error != ErrorCode::Ok) {
+#if !defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) || !BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+                enterFault(error);
+#endif
+                return Result::failure(error);
+            }
+            if (provisioningWindowExpired())
+                return Result::failure(ErrorCode::NotConnected);
+            if (transport == provisioningTransport_) return Result::success();
+        }
+        if (!extension_.quiescent())
+            return Result::failure(ErrorCode::WouldBlock);
+        if (state_ == Esp32WifiBleProductState::Active)
+            provisioningStartedMs_ = stack_.clock().monotonicMillis();
+        requestedTransport_ = transport;
+        switchPending_ = true;
+        extension_.provisioning();
+        shutdown_.reset();
+        stopPending_ = true;
+        state_ = Esp32WifiBleProductState::Stopped;
+        lastError_ = ErrorCode::Ok;
+        return Result::success();
+#else
+        (void)transport;
+        return Result::failure(ErrorCode::UnsupportedFeature);
+#endif
+    }
+
     ProductLifecycleStatus status() const override {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+        if (switchPending_) return ProductLifecycleStatus(
+            ProductLifecycleState::Starting, ErrorCode::WouldBlock, false);
+#endif
         if (stopPending_) return ProductLifecycleStatus(ProductLifecycleState::Fault, ErrorCode::WouldBlock, false);
         if (state_ == Esp32WifiBleProductState::Stopped) {
             return ProductLifecycleStatus();
@@ -513,6 +491,9 @@ public:
             ProductCapabilityCloudData |
             direct_.capabilities() |
             extension_.capabilities()
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+            | ProductCapabilityProvisioningSwitch
+#endif
 #if !defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) || !BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
             |
             ProductCapabilityAccessReset |
@@ -527,8 +508,18 @@ private:
     };
 
     static Esp32WifiProvConfig provisioningConfig(
-        const char* serviceName) {
-#if defined(BLINKER_ESP32_PROVISIONING_SOFTAP)
+        const char* serviceName
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+        , ProvisioningTransport transport
+#endif
+        ) {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+        if (transport == ProvisioningTransport::Ble)
+            return esp32BleWifiProvConfig(serviceName, official::wifiProvProofOfPossession());
+        if (transport == ProvisioningTransport::SoftAp)
+            return esp32SoftApWifiProvConfig(serviceName, official::wifiProvProofOfPossession(), nullptr);
+        return Esp32WifiProvConfig();
+#elif defined(BLINKER_ESP32_PROVISIONING_SOFTAP)
         return esp32SoftApWifiProvConfig(
             serviceName, official::wifiProvProofOfPossession(), nullptr);
 #else
@@ -536,6 +527,75 @@ private:
             serviceName, official::wifiProvProofOfPossession());
 #endif
     }
+
+    Result startProvisioning(bool newWindow) {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+        if (newWindow) provisioningStartedMs_ = stack_.clock().monotonicMillis();
+        if (provisioningWindowExpired()) return failStart(ErrorCode::NotConnected);
+        // A new manager needs a new teardown request, including partial begin
+        // failures. Never reset while the previous epoch is still unresolved.
+        if (stopPending_ || !provisioner_.shutdownComplete() ||
+            provisioner_.state() != Esp32WifiProvState::Stopped)
+            return failStart(ErrorCode::WouldBlock);
+        shutdown_.reset();
+#endif
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+        if(!maintenance_.open(provisioningTransport_))return failStart(ErrorCode::WouldBlock);
+        provisioner_.setModeMaintenance(&maintenance_);
+#endif
+        makeServiceName(stack_.deviceInstance(), serviceName_);
+        const Esp32WifiProvConfig config = provisioningConfig(serviceName_
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+            , provisioningTransport_
+#endif
+        );
+        const Result result = provisioner_.begin(config
+#if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
+            , &rekey_
+#endif
+        );
+        if (!result) return failStart(result.code());
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+        if (provisioningWindowExpired()) return failStart(ErrorCode::NotConnected);
+#else
+        (void)newWindow;
+        provisioningStartedMs_ = stack_.clock().monotonicMillis();
+#endif
+        state_ = Esp32WifiBleProductState::Provisioning;
+        lastError_ = ErrorCode::Ok;
+        return Result::success();
+    }
+
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+    void cancelSwitchOnWindowError() {
+        if (!switchPending_) return;
+        const ErrorCode error = provisioner_.windowError();
+        if (error == ErrorCode::Ok) return;
+        switchPending_ = false;
+        state_ = Esp32WifiBleProductState::Fault;
+        lastError_ = error;
+    }
+
+    bool provisioningWindowExpired() {
+        return static_cast<uint32_t>(stack_.clock().monotonicMillis() -
+                   provisioningStartedMs_) >= kProvisioningWindowMs;
+    }
+
+    void finishProvisioningSwitch() {
+        cancelSwitchOnWindowError();
+        if (!switchPending_) return;
+        if (provisioningWindowExpired()) {
+            switchPending_ = false;
+            (void)failStart(ErrorCode::NotConnected);
+            return;
+        }
+        provisioningTransport_ = requestedTransport_;
+        switchPending_ = false;
+        const Result opened = stack_.open();
+        if (!opened) { (void)failStart(opened.code()); return; }
+        (void)startProvisioning(false);
+    }
+#endif
 
     static void makeServiceName(
         const DeviceInstanceId& instance,
@@ -558,6 +618,9 @@ private:
         if (result) result = stack_.begin();
         if (result) result = cloud_.start();
         if (!result) return failStart(result.code());
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+        if(!maintenance_.open(static_cast<ProvisioningTransport>(2)))return failStart(ErrorCode::WouldBlock);
+#endif
         state_ = Esp32WifiBleProductState::Active;
         extension_.active(); // Next cooperative task-owner cycle, never this transition tick.
         lastError_ = ErrorCode::Ok;
@@ -570,6 +633,12 @@ private:
     }
 
     void enterFault(ErrorCode error) {
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+        maintenance_.retire();
+#endif
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+        switchPending_ = false;
+#endif
         if (guardedProvisioning) {
             extension_.provisioning();
             lastError_ = error == ErrorCode::Ok ? ErrorCode::InternalError : error;
@@ -589,12 +658,34 @@ private:
     }
 
     bool finishStop() {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+        cancelSwitchOnWindowError();
+        provisioner_.poll();
+#endif
         const bool nativeStopped = shutdown_.poll(provisioner_);
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+        // Native retirement closes the last in-flight writer before this read.
+        // end() may clear its status, but must not erase the window's first error.
+        cancelSwitchOnWindowError();
+#endif
         cloud_.stop();
         direct_.resetProfile();
         if (!nativeStopped || provisioner_.state() != Esp32WifiProvState::Stopped)
             return false; // Timeout/END request is not native-owner release.
         if (!extension_.enterMaintenance()) return false;
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+        const Result directStopped = direct_.retireForProvisioning();
+        if (!directStopped) {
+            extension_.leaveMaintenance();
+            if (directStopped.code() != ErrorCode::WouldBlock &&
+                state_ != Esp32WifiBleProductState::Fault) {
+                switchPending_ = false;
+                state_ = Esp32WifiBleProductState::Fault;
+                lastError_ = directStopped.code();
+            }
+            return false;
+        }
+#endif
         stack_.end();
         extension_.leaveMaintenance();
         stopPending_ = false;
@@ -604,11 +695,19 @@ private:
 
     Platform platform_;
     DeviceKeyWifiStack<Platform> stack_;
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+    ProvisioningModeMaintenance maintenance_; // Outlives Direct wrapper and native adapter.
+#endif
     DirectBleExtension<Platform> direct_;
     Extension extension_; // Outlives provisioner_ during reverse-order destruction.
     DeviceKeyProvisioningEndpoint endpoint_;
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
     Esp32WiFiProvRekeyCandidate rekey_; // Outlives all SDK callbacks/provisioner_.
+#endif
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+    static Result maintenanceSwitch(void* owner,ProvisioningTransport target) {
+        return static_cast<Esp32WifiBleProduct*>(owner)->switchProvisioningIntent(target);
+    }
 #endif
     Esp32WifiProvAdapter provisioner_;
     BasicWifiCloudLifecycle<WifiConnectionLifecycle,
@@ -621,6 +720,10 @@ private:
     bool stopPending_;
     DeferredProvisioningShutdown shutdown_;
     InitialProvisioningWindowIntent initialProvisioning_;
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL)
+    ProvisioningTransport provisioningTransport_, requestedTransport_;
+    bool switchPending_;
+#endif
 
     Esp32WifiBleProduct(const Esp32WifiBleProduct&);
     Esp32WifiBleProduct& operator=(const Esp32WifiBleProduct&);

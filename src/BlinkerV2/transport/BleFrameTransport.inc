@@ -48,6 +48,7 @@ BleFrameTransport::BleFrameTransport(
 }
 
 Result BleFrameTransport::start() {
+    if (records_.sendLeaseCallbackActive()) return Result::failure(ErrorCode::WouldBlock);
     if (maxFrameSize_ < bbp2::kBaseHeaderSize ||
         authenticationTimeoutMillis_ == 0U ||
         plaintextScratch_ == nullptr) {
@@ -58,11 +59,13 @@ Result BleFrameTransport::start() {
 }
 
 void BleFrameTransport::stop() {
+    if (records_.sendLeaseCallbackActive()) return;
     records_.stop();
     clearSessions();
 }
 
 void BleFrameTransport::poll(uint32_t budgetMicros) {
+    if (records_.sendLeaseCallbackActive()) return;
     records_.poll(budgetMicros);
     expireUnauthenticatedSessions(clock_.monotonicMillis());
 }
@@ -122,7 +125,27 @@ Result BleFrameTransport::sendBoundSecure(ByteView frame, const SendTarget& targ
     return sendSecureFrame(frame, target, *slot, binding);
 }
 
-Result BleFrameTransport::sendSecureFrame(ByteView frame, const SendTarget& target, SecureSlot& slot, ByteView binding) {
+Result BleFrameTransport::sendBoundSecureGuarded(ByteView frame, const SendTarget& target,
+    ByteView binding, const BleRecordSendLease& lease) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    bbp2::FrameView parsed;
+    Result result = bbp2::parseFrame(frame, parsed);
+    if (!result) return result;
+    if (!lease.valid() || parsed.header.kind != lease.kind || parsed.header.sequence != lease.sequence)
+        return Result::failure(ErrorCode::InvalidArgument);
+    result = canSendBoundSecure(frame.size, target, binding);
+    if (!result) return result;
+    SecureSlot* slot = findSecure(target.sessionId, false);
+    if (slot == nullptr || !slot->active()) return Result::failure(ErrorCode::NotConnected);
+    return sendSecureFrame(frame, target, *slot, binding, &lease);
+#else
+    (void)frame; (void)target; (void)binding; (void)lease;
+    return Result::failure(ErrorCode::NotConfigured);
+#endif
+}
+
+Result BleFrameTransport::sendSecureFrame(ByteView frame, const SendTarget& target, SecureSlot& slot, ByteView binding,
+    const BleRecordSendLease* lease) {
     const size_t recordSize = security::directSecureRecordSize(frame.size);
     if (recordSize == 0U) {
         return Result::failure(ErrorCode::CapacityExceeded);
@@ -133,15 +156,19 @@ Result BleFrameTransport::sendSecureFrame(ByteView frame, const SendTarget& targ
     context.frame = frame;
     context.binding = binding;
     context.sessionId = target.sessionId;
-    Result result = records_.sendPrepared(
+    const uint16_t packetLimit = frame.data[3] == static_cast<uint8_t>(bbp2::MessageKind::Hello)
+        ? ble::kMinimumPacketSize : 0U;
+    Result result = lease ? records_.sendPreparedGuarded(
+        recordSize, target, &BleFrameTransport::sealThunk, &context, *lease, packetLimit)
+        : records_.sendPrepared(
         recordSize,
         target,
         &BleFrameTransport::sealThunk,
         &context,
-        frame.data[3] == static_cast<uint8_t>(bbp2::MessageKind::Hello)
-            ? ble::kMinimumPacketSize : 0U);
+        packetLimit);
     if (!result && context.attempted) {
-        retire(target.sessionId, result.code());
+        if (lease) records_.revokeGuardedSendSession(target.sessionId);
+        else retire(target.sessionId, result.code());
     }
     return result;
 }
@@ -156,6 +183,7 @@ uint16_t BleFrameTransport::negotiatePacketSize(
 }
 
 Result BleFrameTransport::disconnectSession(uint32_t sessionId) {
+    if (records_.sendLeaseCallbackActive()) return Result::failure(ErrorCode::WouldBlock);
     SecureSlot* slot = findSecure(sessionId, false);
     if (slot != nullptr) slot->clear();
     return records_.disconnectSession(
@@ -218,6 +246,7 @@ void BleFrameTransport::commit(uint32_t sessionId) {
 }
 
 void BleFrameTransport::cancel(uint32_t sessionId) {
+    if (records_.sendLeaseCallbackActive()) return;
     SecureSlot* slot = findSecure(sessionId, false);
     if (slot != nullptr && slot->occupied()) {
         slot->session.clear();

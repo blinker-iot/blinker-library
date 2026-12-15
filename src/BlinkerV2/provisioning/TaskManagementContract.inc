@@ -90,6 +90,26 @@ Result definition(cbor::Reader& reader, TaskSnapshotRecord& value) {
     value.valueType = static_cast<ValueType>(type);
     return Result::success(); // Caller reuses Engine/Store semantic validation.
 }
+Result record(cbor::Writer& writer, const TaskSnapshotRecord& value) {
+    Result result = writer.beginArray(6U);
+    if (result) result = writer.writeUnsigned(value.taskId);
+    if (result) result = writer.writeUnsigned(value.definitionRevision);
+    if (result) result = writer.writeUnsigned(value.consumedUtcMillis);
+    if (result) result = writer.writeUnsigned(value.startSequence);
+    if (result) result = writer.writeUnsigned(static_cast<uint8_t>(value.progress));
+    return result ? definition(writer, value) : result;
+}
+Result record(cbor::Reader& reader, TaskSnapshotRecord& value) {
+    Result result = array(reader, 6U);
+    if (result) result = number(reader, value.taskId, UINT32_MAX);
+    if (result) result = number(reader, value.definitionRevision, UINT32_MAX);
+    if (result) result = reader.readUnsigned(value.consumedUtcMillis);
+    if (result) result = number(reader, value.startSequence, UINT32_MAX);
+    uint8_t progress = 0U;
+    if (result) result = number(reader, progress, static_cast<uint8_t>(TaskProgress::Interrupted));
+    value.progress = static_cast<TaskProgress>(progress);
+    return result ? definition(reader, value) : result;
+}
 Result mutation(cbor::Writer& writer, const TaskMutation& request) {
     Result result = writer.beginArray(7U);
     if (result) result = writer.writeUnsigned(1U);
@@ -105,17 +125,23 @@ Result mutation(cbor::Writer& writer, const TaskMutation& request) {
 bool validRead(const TaskReadPrepare& request) {
     if (!nonzero(ByteView(request.requestId, 16U), 16U) ||
         (request.index == UINT32_MAX && request.expectedRevision != 0U)) return false;
+    if (request.list) return !request.catalog && (request.index == 0U
+        ? request.expectedRevision == 0U && !nonzero(ByteView(request.snapshotId, 16U), 16U)
+        : request.index < TaskSnapshotCodec::maxTasks && request.expectedRevision != 0U &&
+          nonzero(ByteView(request.snapshotId, 16U), 16U));
     if (!request.catalog) return true;
     return request.expectedRevision == 0U && (request.index == UINT32_MAX ||
         (request.index < kTaskMaximumTargets && nonzero(ByteView(request.catalogFingerprint, 32U), 32U)));
 }
 Result read(cbor::Writer& writer, const TaskReadPrepare& request) {
-    Result result = writer.beginArray(request.catalog ? 5U : 4U);
+    Result result = writer.beginArray(request.list ? 6U : request.catalog ? 5U : 4U);
     if (result) result = writer.writeUnsigned(1U);
     if (result) result = writer.writeBytes(ByteView(request.requestId, 16U));
     if (result) result = writer.writeUnsigned(request.expectedRevision);
     if (result) result = writer.writeUnsigned(request.index);
     if (result && request.catalog) result = writer.writeBytes(ByteView(request.catalogFingerprint, request.index == UINT32_MAX ? 0U : 32U));
+    if (result && request.list) result = writer.writeBytes(ByteView(request.snapshotId, request.index == 0U ? 0U : 16U));
+    if (result && request.list) result = writer.writeUnsigned(1U); // List format selector.
     return result;
 }
 Result sink(void* context, ByteView bytes) { return static_cast<Sha256*>(context)->update(bytes); }
@@ -143,14 +169,34 @@ Result challenge(cbor::Writer& writer, const TaskManagementChallenge& value) {
     if (result) result = writer.writeBytes(ByteView(value.operationDigest, 32U));
     return result;
 }
+bool validList(const TaskManagementResult& value) {
+    const TaskListPage& page = value.list;
+    if (!nonzero(ByteView(page.snapshotId, sizeof(page.snapshotId)), sizeof(page.snapshotId)) ||
+        page.recordsLength == 0U || page.recordsLength > sizeof(page.records) ||
+        (value.count == 0U ? page.offset != 0U : page.offset >= value.count)) return false;
+    cbor::Reader reader(ByteView(page.records, page.recordsLength), limits());
+    size_t rows = 0U;
+    if (!reader.readArraySize(rows) || rows > value.count - page.offset || (rows == 0U) != (value.count == 0U))
+        return false;
+    TaskSnapshotHeader header;
+    header.tableRevision = value.tableRevision; header.nextTaskId = UINT32_MAX;
+    uint32_t previousId = 0U;
+    for (size_t i = 0U; i < rows; ++i) {
+        TaskSnapshotRecord row;
+        if (!record(reader, row) || !TaskSnapshotCodec::validateRecord(row, header, previousId)) return false;
+        previousId = row.taskId;
+    }
+    return reader.finished();
+}
 bool validResult(const TaskManagementResult& value) {
-    if (value.kind > TaskManagementResultKind::Rejected || value.count > TaskSnapshotCodec::maxTasks ||
+    if (value.kind > TaskManagementResultKind::List || value.count > TaskSnapshotCodec::maxTasks ||
         (value.tableRevision == 0U && value.count != 0U) ||
         value.hasRecord != (value.kind == TaskManagementResultKind::Record)) return false;
     if (value.kind == TaskManagementResultKind::Rejected)
         return value.index == UINT32_MAX && (value.rejection == TaskMutationRejection::WriteBudget ||
             value.rejection == TaskMutationRejection::StartCooldown);
     if (value.rejection != TaskMutationRejection::None) return false;
+    if (value.kind == TaskManagementResultKind::List) return value.index == UINT32_MAX && validList(value);
     if (value.kind == TaskManagementResultKind::Record) {
         if (value.index >= value.count) return false;
         TaskSnapshotHeader header;
@@ -189,13 +235,13 @@ Result resultFields(cbor::Writer& writer, const TaskManagementChallenge& context
     } else if (value.kind == TaskManagementResultKind::Record) {
         if (result) result = writer.beginArray(2U);
         if (result) result = writer.writeUnsigned(value.index);
-        if (result) result = writer.beginArray(6U);
-        if (result) result = writer.writeUnsigned(value.record.taskId);
-        if (result) result = writer.writeUnsigned(value.record.definitionRevision);
-        if (result) result = writer.writeUnsigned(value.record.consumedUtcMillis);
-        if (result) result = writer.writeUnsigned(value.record.startSequence);
-        if (result) result = writer.writeUnsigned(static_cast<uint8_t>(value.record.progress));
-        if (result) result = definition(writer, value.record);
+        if (result) result = record(writer, value.record);
+    } else if (value.kind == TaskManagementResultKind::List) {
+        const TaskListPage& page = value.list;
+        if (result) result = writer.beginArray(3U);
+        if (result) result = writer.writeBytes(ByteView(page.snapshotId, sizeof(page.snapshotId)));
+        if (result) result = writer.writeUnsigned(page.offset);
+        if (result) result = writer.writeEncodedValue(ByteView(page.records, page.recordsLength), limits());
     } else if (value.kind == TaskManagementResultKind::Catalog || value.kind == TaskManagementResultKind::Target) {
         const TaskTargetCatalogPage& c = value.catalog;
         if (result) result = writer.beginArray(value.kind == TaskManagementResultKind::Target ? 6U : 3U);
@@ -241,6 +287,56 @@ Result retirement(cbor::Writer& writer, const TaskRetirementPrepare& value) {
     return result;
 }
 } // namespace task_contract_detail
+
+Result buildTaskListPage(ByteView snapshotId, const TaskSnapshotRecord* records, size_t count,
+    uint32_t revision, size_t offset, TaskListPage& output) {
+    output = TaskListPage();
+    if (!task_contract_detail::nonzero(snapshotId, TaskListPage::idSize) || count > TaskSnapshotCodec::maxTasks ||
+        (count == 0U ? offset != 0U : records == nullptr || revision == 0U || offset >= count))
+        return Result::failure(ErrorCode::InvalidArgument);
+    // The 121-byte residual assumes a one-byte revision. All other fields
+    // have fixed widths here (including count/offset, which are below 24).
+    const size_t revisionExtra = revision < 24U ? 0U : revision <= UINT8_MAX ? 1U : revision <= UINT16_MAX ? 2U : 4U;
+    const size_t budget = sizeof(output.records) - revisionExtra;
+    size_t used = 1U, rows = 0U;
+    TaskSnapshotHeader header;
+    header.tableRevision = revision; header.nextTaskId = UINT32_MAX;
+    uint32_t previousId = 0U;
+    for (size_t i = offset; i < count; ++i) {
+        Result result = TaskSnapshotCodec::validateRecord(records[i], header, previousId);
+        if (!result) return result;
+        cbor::Writer writer(MutableByteSpan(output.records + used, budget - used));
+        result = task_contract_detail::record(writer, records[i]);
+        if (!result) {
+            if (result.code() != ErrorCode::BufferTooSmall || rows == 0U) return result;
+            break;
+        }
+        used += writer.size();
+        ++rows;
+        previousId = records[i].taskId;
+    }
+    output.records[0] = static_cast<uint8_t>(0x80U | rows);
+    memcpy(output.snapshotId, snapshotId.data, snapshotId.size);
+    output.recordsLength = static_cast<uint8_t>(used);
+    output.offset = static_cast<uint8_t>(offset);
+    return Result::success();
+}
+
+Result taskListRecordAt(const TaskListPage& page, size_t index, TaskSnapshotRecord& output) {
+    output = TaskSnapshotRecord();
+    if (page.recordsLength == 0U || page.recordsLength > sizeof(page.records))
+        return Result::failure(ErrorCode::InvalidArgument);
+    cbor::Reader reader(ByteView(page.records, page.recordsLength), task_contract_detail::limits());
+    size_t count = 0U;
+    Result result = reader.readArraySize(count);
+    if (!result) return result;
+    if (index >= count) return Result::failure(ErrorCode::NotFound);
+    for (size_t i = 0U; result && i < index; ++i) result = reader.skipValue();
+    TaskSnapshotRecord decoded;
+    if (result) result = task_contract_detail::record(reader, decoded);
+    if (result) output = decoded;
+    return result;
+}
 
 Result encodeTaskRetirementPrepare(const TaskRetirementPrepare& value, MutableByteSpan output, ByteView& encoded) {
     encoded = ByteView();
@@ -338,8 +434,9 @@ Result decodeTaskReadPrepare(ByteView encoded, TaskReadPrepare& request) {
     cbor::Reader reader(encoded, task_contract_detail::limits());
     size_t items = 0U;
     result = reader.readArraySize(items);
-    if (result && items != 4U && items != 5U) result = Result::failure(ErrorCode::InvalidEncoding);
+    if (result && items != 4U && items != 5U && items != 6U) result = Result::failure(ErrorCode::InvalidEncoding);
     decoded.catalog = items == 5U;
+    decoded.list = items == 6U;
     if (result) result = task_contract_detail::version(reader);
     if (result) result = task_contract_detail::id(reader, decoded.requestId, 16U);
     if (result) result = task_contract_detail::number(reader, decoded.expectedRevision, UINT32_MAX);
@@ -350,6 +447,14 @@ Result decodeTaskReadPrepare(ByteView encoded, TaskReadPrepare& request) {
         if (result && fingerprint.size != (decoded.index == UINT32_MAX ? 0U : 32U))
             result = Result::failure(ErrorCode::InvalidEncoding);
         if (result && !fingerprint.empty()) memcpy(decoded.catalogFingerprint, fingerprint.data, 32U);
+    }
+    if (result && decoded.list) {
+        ByteView snapshot;
+        result = reader.readBytes(snapshot);
+        if (result && snapshot.size != (decoded.index == 0U ? 0U : 16U))
+            result = Result::failure(ErrorCode::InvalidEncoding);
+        if (result && !snapshot.empty()) memcpy(decoded.snapshotId, snapshot.data, 16U);
+        if (result) result = task_contract_detail::version(reader);
     }
     if (!result) return result;
     if (!reader.finished()) return Result::failure(ErrorCode::TrailingData);
@@ -434,7 +539,7 @@ Result verifyTaskManagementResult(ByteView encoded, const TaskManagementChalleng
     uint8_t keyRole = 0U, kind = 0U;
     if (result) result = task_contract_detail::number(reader, keyRole, static_cast<uint8_t>(TaskResultKey::Admin));
     if (result && keyRole != static_cast<uint8_t>(role)) result = Result::failure(ErrorCode::AuthenticationRequired);
-    if (result) result = task_contract_detail::number(reader, kind, static_cast<uint8_t>(TaskManagementResultKind::Rejected));
+    if (result) result = task_contract_detail::number(reader, kind, static_cast<uint8_t>(TaskManagementResultKind::List));
     decoded.kind = static_cast<TaskManagementResultKind>(kind);
     ByteView requestId, tag;
     if (result) result = reader.readBytes(requestId);
@@ -451,15 +556,19 @@ Result verifyTaskManagementResult(ByteView encoded, const TaskManagementChalleng
         decoded.hasRecord = true;
         if (result) result = task_contract_detail::array(reader, 2U);
         if (result) result = task_contract_detail::number(reader, decoded.index, UINT32_MAX);
-        if (result) result = task_contract_detail::array(reader, 6U);
-        if (result) result = task_contract_detail::number(reader, decoded.record.taskId, UINT32_MAX);
-        if (result) result = task_contract_detail::number(reader, decoded.record.definitionRevision, UINT32_MAX);
-        if (result) result = reader.readUnsigned(decoded.record.consumedUtcMillis);
-        if (result) result = task_contract_detail::number(reader, decoded.record.startSequence, UINT32_MAX);
-        uint8_t progress = 0U;
-        if (result) result = task_contract_detail::number(reader, progress, static_cast<uint8_t>(TaskProgress::Interrupted));
-        decoded.record.progress = static_cast<TaskProgress>(progress);
-        if (result) result = task_contract_detail::definition(reader, decoded.record);
+        if (result) result = task_contract_detail::record(reader, decoded.record);
+    } else if (decoded.kind == TaskManagementResultKind::List) {
+        TaskListPage& page = decoded.list;
+        if (result) result = task_contract_detail::array(reader, 3U);
+        if (result) result = task_contract_detail::id(reader, page.snapshotId, sizeof(page.snapshotId));
+        if (result) result = task_contract_detail::number(reader, page.offset, TaskSnapshotCodec::maxTasks - 1U);
+        ByteView rows;
+        if (result) result = reader.captureValue(rows);
+        if (result && rows.size > sizeof(page.records)) result = Result::failure(ErrorCode::CapacityExceeded);
+        if (result) {
+            memcpy(page.records, rows.data, rows.size);
+            page.recordsLength = static_cast<uint8_t>(rows.size);
+        }
     } else if (decoded.kind == TaskManagementResultKind::Catalog || decoded.kind == TaskManagementResultKind::Target) {
         TaskTargetCatalogPage& c = decoded.catalog;
         if (result) result = task_contract_detail::array(reader, decoded.kind == TaskManagementResultKind::Target ? 6U : 3U);

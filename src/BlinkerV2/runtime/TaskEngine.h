@@ -106,6 +106,8 @@ public:
                           TaskMutationReceipt& receipt, TaskMutationRejection* rejection = nullptr);
     Result poll(TaskPollReport& report);
     Result recordAt(size_t index, TaskSnapshotRecord& output);
+    // Copy a coherent, read-only view in one cooperative turn.
+    Result copyRecords(TaskSnapshotRecord* output, size_t capacity, size_t& count, uint32_t& revision);
     // Internal lifecycle metadata only, NOT network read access or owner proof.
     // Available after a validated load even while awaiting independent roots.
     Result authorityBinding(TaskAuthorityBinding& output) const;

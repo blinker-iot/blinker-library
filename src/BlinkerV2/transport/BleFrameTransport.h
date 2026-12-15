@@ -52,6 +52,8 @@ public:
     // used by the original Method 2 AuthResult. Caller snapshots the binding.
     Result canSendBoundSecure(size_t frameSize, const SendTarget& target, ByteView binding) const;
     Result sendBoundSecure(ByteView frame, const SendTarget& target, ByteView binding);
+    Result sendBoundSecureGuarded(ByteView frame, const SendTarget& target,
+        ByteView binding, const BleRecordSendLease& lease);
     Result disconnectSession(uint32_t sessionId) override;
     uint32_t sessionRevision() const override {
         return static_cast<uint32_t>(sessionRevision_);
@@ -141,7 +143,8 @@ private:
         void* context,
         MutableByteSpan storage,
         ByteView& record);
-    Result sendSecureFrame(ByteView frame, const SendTarget& target, SecureSlot& slot, ByteView binding);
+    Result sendSecureFrame(ByteView frame, const SendTarget& target, SecureSlot& slot, ByteView binding,
+        const BleRecordSendLease* lease = nullptr);
 
     void onRecord(ByteView record, const RxContext& rx);
     void onConnected(const RxContext& rx);

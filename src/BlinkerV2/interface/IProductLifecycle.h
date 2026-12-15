@@ -2,6 +2,7 @@
 #define BLINKER_INTERFACE_IPRODUCTLIFECYCLE_H
 
 #include "../core/Result.h"
+#include "../api/ProvisioningTransport.h"
 
 namespace blinker {
 
@@ -27,7 +28,8 @@ enum ProductCapability : uint16_t {
     ProductCapabilityBleSetup = 1U << 2,
     ProductCapabilityAccessReset = 1U << 3,
     ProductCapabilityNetworkReset = 1U << 4,
-    ProductCapabilityLanData = 1U << 5
+    ProductCapabilityLanData = 1U << 5,
+    ProductCapabilityProvisioningSwitch = 1U << 6
 };
 
 struct ProductCapabilities {
@@ -72,6 +74,11 @@ public:
     // An optional native-owner teardown may finish on later cooperative polls.
     // This never authorizes ordinary control/task work after Product::end().
     virtual bool hasPendingStop() const { return false; }
+    // Trusted firmware intent, not a wire authorization or completion receipt.
+    // Supporting products retire the old owner before opening the new scheme.
+    virtual Result switchProvisioning(ProvisioningTransport) {
+        return Result::failure(ErrorCode::UnsupportedFeature);
+    }
     // Clears the durable cloud/direct access root while preserving physical
     // transport configuration such as WiFi credentials and BLE bonds.
     // Product stops active sessions before calling this method.

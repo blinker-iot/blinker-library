@@ -53,6 +53,10 @@ public:
         if (taskReady_) prepareTasks();
         return Result::success();
     }
+    bool managementReady() const {
+        return running_ && taskReady_ && managementStarted_ && !stopPending_ &&
+            !transport_.hasPendingStop() && reset_ == Reset::None && taskError_ == ErrorCode::Ok;
+    }
     // Cooperative product boundary only; never called by a native root writer.
     // Provisioning opens neither TaskStore nor management, and root loss
     // invalidates outstanding exchanges before any later transport dispatch.
@@ -118,6 +122,7 @@ private:
     }
 public:
     void stop() override {
+        Owner::stopTaskOwner();
         running_ = false;
         if (management_ != nullptr) management_->stop();
         managementStarted_ = false;
@@ -154,6 +159,17 @@ public:
             return Result::failure(ErrorCode::StateConflict);
         // Product stops/restarts the transport; no task initialization or erase.
         return transport_.resetNetwork();
+    }
+    Result switchProvisioning(ProvisioningTransport transport) override {
+        if (!validProvisioningTransport(transport))
+            return Result::failure(ErrorCode::InvalidArgument);
+        if (polling_ || stopPending_) return Result::failure(ErrorCode::WouldBlock);
+        if (!running_) return Result::failure(ErrorCode::NotConfigured);
+        if (reset_ == Reset::Pending || reset_ == Reset::Failed)
+            return Result::failure(ErrorCode::StateConflict);
+        // The transport's normal extension disables management before handoff;
+        // do not retire, clear or reopen the existing task engine here.
+        return transport_.switchProvisioning(transport);
     }
     ProductLifecycleStatus status() const override { return transport_.status(); }
     bool hasPendingStop() const override { return transport_.hasPendingStop(); }

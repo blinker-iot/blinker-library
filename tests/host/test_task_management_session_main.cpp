@@ -137,12 +137,14 @@ struct Fixture {
     TaskSnapshotStore store;
     TaskEngine engine;
     Random random; Verifier verifier;
+    TaskSnapshotRecord frozen[2];
+    TaskListSnapshot list;
     TaskManagementSession session;
     uint8_t scope[16] = {9U};
     uint8_t requestId[16] = {3U};
-    explicit Fixture(const TaskWritePolicy& limits = policy()) : environment(cache, clock), store(flash, MutableByteSpan(workspace, sizeof(workspace))),
+    explicit Fixture(const TaskWritePolicy& limits = policy(), bool snapshot = false) : environment(cache, clock), store(flash, MutableByteSpan(workspace, sizeof(workspace))),
         engine(store, environment, target, records, slots, 2U, limits),
-        session(engine, cache, random, verifier, clock, 1000U, 10U) {
+        list(frozen, 2U), session(engine, cache, random, verifier, clock, 1000U, 10U, snapshot ? &list : nullptr) {
         memset(instance.bytes, 7U, sizeof(instance.bytes)); sources.deviceKey = &key;
         CHECK(cache.refresh(instance, sources));
         CHECK(engine.begin().code() == ErrorCode::NotFound);
@@ -174,6 +176,17 @@ struct Fixture {
         CHECK(verified.hasRecord == out.hasRecord && verified.index == out.index);
         CHECK(verified.rejection == out.rejection);
         if (out.hasRecord) CHECK(verified.record.taskId == out.record.taskId && verified.record.progress == out.record.progress);
+        if (out.kind == TaskManagementResultKind::List) {
+            CHECK(verified.list.offset == out.list.offset);
+            CHECK(constantTimeEqual(ByteView(verified.list.snapshotId, sizeof(verified.list.snapshotId)),
+                ByteView(out.list.snapshotId, sizeof(out.list.snapshotId))));
+            CHECK(constantTimeEqual(ByteView(verified.list.records, verified.list.recordsLength),
+                ByteView(out.list.records, out.list.recordsLength)));
+            wire[encoded.size - 1U] ^= 1U;
+            CHECK(!verifyTaskManagementResult(encoded, challenge, TaskResultKey::DeviceKey,
+                ByteView(secret, sizeof(secret)), verified));
+            CHECK(verified.kind != TaskManagementResultKind::List);
+        }
         return result;
     }
     void initialize() {
@@ -192,6 +205,86 @@ struct Fixture {
         return value;
     }
 };
+
+void testTaskListSnapshot() {
+    Fixture f(policy(), true); f.initialize();
+    TaskManagementChallenge challenge;
+    TaskManagementResult out;
+    TaskReadPrepare read; read.list = true; read.index = 0U; read.requestId[0] = 90U;
+    uint8_t wire[kTaskReadPrepareMaxSize]; ByteView encoded;
+    CHECK(encodeTaskReadPrepare(read, MutableByteSpan(wire, sizeof(wire)), encoded));
+    CHECK(encoded.size == 23U && wire[0] == 0x86U && wire[21] == 0x40U && wire[22] == 1U);
+    TaskReadPrepare decoded;
+    CHECK(decodeTaskReadPrepare(encoded, decoded));
+    CHECK(decoded.list && !decoded.catalog && decoded.index == 0U);
+    wire[22] = 2U;
+    CHECK(decodeTaskReadPrepare(encoded, decoded).code() == ErrorCode::UnsupportedVersion);
+    Fixture disabled; disabled.initialize();
+    CHECK(disabled.session.prepareRead(channel, read, challenge).code() == ErrorCode::UnsupportedFeature);
+    CHECK(disabled.session.prepareRead(channel, ByteView(read.requestId, 16U), 0U, UINT32_MAX, challenge));
+    CHECK(disabled.commit(challenge, out) && out.kind == TaskManagementResultKind::Metadata);
+    CHECK(f.session.prepareRead(channel, read, challenge));
+    CHECK(f.commit(challenge, out) && out.kind == TaskManagementResultKind::List);
+    CHECK(out.count == 0U && out.list.recordsLength == 1U && out.list.records[0] == 0x80U);
+    CHECK(f.flash.writes == 1U && f.flash.loads == 1U);
+
+    for (uint32_t i = 0U; i < 2U; ++i) {
+        auto create = f.create(); create.requestId[0] = static_cast<uint8_t>(50U + i); create.expectedRevision = i;
+        memset(create.definition.key, 'w', sizeof(create.definition.key));
+        create.definition.keyLength = sizeof(create.definition.key);
+        f.clock.now += 10U;
+        CHECK(f.session.prepareMutation(channel, create, challenge)); CHECK(f.commit(challenge, out));
+    }
+    TaskMutation start; start.kind = TaskMutationKind::Start; start.taskId = 2U;
+    start.requestId[0] = 52U; start.expectedRevision = 2U;
+    f.clock.now += 10U;
+    CHECK(f.session.prepareMutation(channel, start, challenge)); CHECK(f.commit(challenge, out));
+
+    auto fetch = [&](const TaskReadPrepare& request) {
+        f.clock.now += 10U;
+        TaskReadPrepare decodedRead;
+        CHECK(encodeTaskReadPrepare(request, MutableByteSpan(wire, sizeof(wire)), encoded));
+        CHECK(decodeTaskReadPrepare(encoded, decodedRead));
+        CHECK(f.session.prepareRead(channel, decodedRead, challenge));
+        return f.commit(challenge, out);
+    };
+    const auto writes = f.flash.writes;
+    CHECK(fetch(read) && out.count == 2U && out.list.records[0] == 0x81U && out.list.offset == 0U);
+    TaskSnapshotRecord row;
+    CHECK(taskListRecordAt(out.list, 0U, row) && row.taskId == 1U);
+    CHECK(taskListRecordAt(out.list, 1U, row).code() == ErrorCode::NotFound);
+    CHECK(constantTimeEqual(ByteView(out.list.snapshotId, 16U), ByteView(challenge.nonce, 16U)));
+    CHECK(f.flash.writes == writes && f.flash.loads == 1U);
+    TaskReadPrepare next = read;
+    next.index = 1U; next.expectedRevision = out.tableRevision; next.requestId[0]++;
+    memcpy(next.snapshotId, out.list.snapshotId, 16U);
+    TaskReadPrepare mismatched = next; mismatched.snapshotId[0] ^= 1U;
+    CHECK(fetch(mismatched).code() == ErrorCode::SequenceConflict);
+    mismatched = next; ++mismatched.expectedRevision;
+    CHECK(fetch(mismatched).code() == ErrorCode::SequenceConflict);
+    f.clock.now += 1000U;
+    TaskPollReport poll; CHECK(f.engine.poll(poll) && poll.callbackInvoked);
+    CHECK(f.engine.tableRevision() == next.expectedRevision);
+    CHECK(f.engine.recordAt(1U, row) && row.progress == TaskProgress::Completed);
+    const auto executionWrites = f.flash.writes;
+    CHECK(fetch(next) && out.list.offset == 1U);
+    CHECK(taskListRecordAt(out.list, 0U, row) && row.taskId == 2U && row.progress == TaskProgress::CountdownArmed);
+    CHECK(f.flash.writes == executionWrites && f.flash.loads == 1U);
+    f.clock.now += 60000U;
+    CHECK(fetch(next).code() == ErrorCode::SequenceConflict);
+
+    CHECK(fetch(read));
+    memcpy(next.snapshotId, out.list.snapshotId, 16U);
+    f.session.disconnect(channel);
+    CHECK(fetch(next).code() == ErrorCode::SequenceConflict);
+    CHECK(fetch(read));
+    memcpy(next.snapshotId, out.list.snapshotId, 16U);
+    TaskMutation remove; remove.kind = TaskMutationKind::Remove; remove.taskId = 1U;
+    remove.requestId[0] = 53U; remove.expectedRevision = f.engine.tableRevision();
+    f.clock.now += 10U;
+    CHECK(f.session.prepareMutation(channel, remove, challenge)); CHECK(f.commit(challenge, out));
+    CHECK(fetch(next).code() == ErrorCode::SequenceConflict);
+}
 
 void testAuthenticatedRejection() {
     TaskWritePolicy limited = policy(); limited.writesPerWindow = 2U; limited.windowMillis = 200U;
@@ -1145,7 +1238,8 @@ struct CloudFixture : Fixture {
     TaskCloudTransport<> transport;
     TransportHub hub; EndpointDescriptor descriptor; EndpointRegistry endpoints; DeviceRuntime runtime;
     uint16_t sequence = 20U;
-    CloudFixture() : mqtt(socket, clock), cloud(provider, mqtt), adapter(session, cache, engine, instance, sources),
+    explicit CloudFixture(bool snapshot = false) : Fixture(policy(), snapshot), mqtt(socket, clock), cloud(provider, mqtt),
+        adapter(session, cache, engine, instance, sources),
         transport(cloud, mqtt, clock, adapter, MutableByteSpan(wire, sizeof(wire))),
         endpoints(&descriptor, 1U), runtime(hub, endpoints, MutableByteSpan(tx, sizeof(tx)), config()) {
         descriptor.key = StringView("p"); descriptor.type = ValueType::Boolean;
@@ -1213,6 +1307,28 @@ struct CloudFixture : Fixture {
         socket.incoming.push_back(frame(bbp2::MessageKind::TaskManagement, encoded, flags, correlation != 0U ? correlation : sequence));
     }
 };
+
+void testTaskListCloudDispatch() {
+    CloudFixture f(true);
+    f.hello();
+    f.enqueueAuthority();
+    f.runtime.poll(1000U);
+    f.commitCloud(f.challenge());
+    f.clock.now += 20U;
+    TaskReadPrepare read; read.list = true; read.index = 0U; read.requestId[0] = 97U;
+    ByteView encoded;
+    uint8_t wire[kTaskReadPrepareMaxSize];
+    CHECK(encodeTaskReadPrepare(read, MutableByteSpan(wire, sizeof(wire)), encoded));
+    f.enqueue(TaskWireOperation::Read, encoded);
+    f.runtime.poll(1000U);
+    const auto pending = f.challenge();
+    f.commitCloud(pending);
+    uint8_t secret[32]; memset(secret, f.key.version, sizeof(secret));
+    TaskManagementResult value;
+    CHECK(verifyTaskManagementResult(f.response(TaskWireOperation::Result), pending, TaskResultKey::DeviceKey,
+        ByteView(secret, sizeof(secret)), value));
+    CHECK(value.kind == TaskManagementResultKind::List && value.count == 0U && f.flash.writes == 1U);
+}
 
 void testServiceConfirmationVector() {
     uint8_t key[32]; memset(key, 1U, sizeof(key));
@@ -1606,6 +1722,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     CHECK(argc == 1);
+    testTaskListSnapshot();
+    testTaskListCloudDispatch();
     testAuthenticatedRejection();
     testReturnedStorageFailureSessionContract();
     testReturnedStorageFailureWireContract();

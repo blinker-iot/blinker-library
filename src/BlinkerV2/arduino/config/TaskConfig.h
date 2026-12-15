@@ -4,8 +4,34 @@
 // Maintainer admission, NOT per-user task definitions or credentials. A tested
 // candidate supplies capacity and all four storage policy values library-wide.
 // Stock source is closed; enabling a Sketch cannot invent production defaults.
+#include "../../runtime/AdminBleTaskConfig.h"
+
 #ifndef BLINKER_TASK_CAPACITY
 #define BLINKER_TASK_CAPACITY 0
+#endif
+
+#ifndef BLINKER_ENABLE_TASK_LIST
+#define BLINKER_ENABLE_TASK_LIST 0
+#endif
+#if BLINKER_ENABLE_TASK_LIST && (!defined(BLINKER_ENABLE_TASKS) || !BLINKER_ENABLE_TASKS)
+#error "Task list snapshots require explicit task enablement"
+#endif
+
+// Dual is an explicit graph, never a pair of legacy bearer selectors.
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && \
+    (BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS != 1 || \
+     !defined(BLINKER_INTERNAL_ESP32_PROVISIONED_TASKS) || BLINKER_INTERNAL_ESP32_PROVISIONED_TASKS != 1 || \
+     !defined(BLINKER_ENABLE_TASKS) || BLINKER_ENABLE_TASKS != 1)
+#error "Dual tasks require exact internal selectors and task enablement"
+#endif
+#if (defined(BLINKER_ESP32_PROVISIONING_DUAL) || defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS)) && \
+    (defined(BLINKER_ESP32_PROVISIONING_BLE) || defined(BLINKER_ESP32_PROVISIONING_SOFTAP) || \
+     defined(BLINKER_INTERNAL_ESP32_BLE_PROVISIONED_TASKS))
+#error "Dual and legacy task bearer selectors cannot be mixed"
+#endif
+#if defined(BLINKER_ENABLE_TASKS) && BLINKER_ENABLE_TASKS && defined(BLINKER_ESP32_PROVISIONING_DUAL) && \
+    (!defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) || BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS != 1)
+#error "Dual tasks require the explicit internal dual task profile"
 #endif
 
 #if defined(BLINKER_INTERNAL_ESP32_BLE_PROVISIONED_TASKS) && \
@@ -25,7 +51,26 @@
 #error "BLE WiFiBLE tasks require the explicit internal BLE task profile"
 #endif
 #if defined(BLINKER_INTERNAL_ESP32_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_PROVISIONED_TASKS
-#if defined(BLINKER_INTERNAL_ESP32_BLE_PROVISIONED_TASKS)
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS)
+#if !defined(ARDUINO_ARCH_ESP32) || !defined(BLINKER_PRODUCT_WIFI_BLE) || BLINKER_PRODUCT_WIFI_BLE != 1 || \
+    !defined(BLINKER_ESP32_PROVISIONING_DUAL) || BLINKER_ESP32_PROVISIONING_DUAL != 1 || \
+    defined(BLINKER_PRODUCT_WIFI) || defined(BLINKER_PRODUCT_BLE) || BLINKER_TASK_CAPACITY != 4
+#error "Dual tasks require ESP32 dual WiFiBLE and four slots"
+#endif
+#if !defined(BLINKER_TASK_WINDOW_MS) || BLINKER_TASK_WINDOW_MS != 60000 || \
+    !defined(BLINKER_TASK_WRITES) || BLINKER_TASK_WRITES != 10 || \
+    !defined(BLINKER_TASK_MIN_START_MS) || BLINKER_TASK_MIN_START_MS != 30000 || \
+    !defined(BLINKER_TASK_MAX_COMMIT_MS) || BLINKER_TASK_MAX_COMMIT_MS != 100
+#error "Dual tasks require the fixed storage policy"
+#endif
+#if !defined(BLINKER_OFFICIAL_CLOUD_SESSION_TLS) || BLINKER_OFFICIAL_CLOUD_SESSION_TLS != 1 || \
+    !defined(BLINKER_OFFICIAL_MQTT_TLS) || BLINKER_OFFICIAL_MQTT_TLS != 1 || \
+    (defined(BLINKER_INTERNAL_LAN_ENCRYPTED) && BLINKER_INTERNAL_LAN_ENCRYPTED) || \
+    (defined(BLINKER_INTERNAL_UNO_R4_TASKS) && BLINKER_INTERNAL_UNO_R4_TASKS) || \
+    (defined(BLINKER_INTERNAL_WIO_TASKS) && BLINKER_INTERNAL_WIO_TASKS)
+#error "Dual tasks require TLS without local or non-ESP32 extensions"
+#endif
+#elif defined(BLINKER_INTERNAL_ESP32_BLE_PROVISIONED_TASKS)
 #if !defined(ARDUINO_ARCH_ESP32) || !defined(BLINKER_PRODUCT_WIFI_BLE) || \
     !defined(BLINKER_ESP32_PROVISIONING_BLE) || BLINKER_ESP32_PROVISIONING_BLE != 1 || \
     defined(BLINKER_ESP32_PROVISIONING_SOFTAP) || BLINKER_TASK_CAPACITY != 4

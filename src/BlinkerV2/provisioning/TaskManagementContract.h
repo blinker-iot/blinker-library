@@ -42,8 +42,13 @@ struct TaskReadPrepare {
     // carry an empty bstr for metadata, or the exact metadata SHA-256 for a page.
     bool catalog;
     uint8_t catalogFingerprint[32];
+    // Six-item list read. First page: revision/offset zero and empty ID.
+    // Later pages carry the first challenge's nonce and exact frozen revision.
+    bool list;
+    uint8_t snapshotId[16];
     // Metadata first, without prior revision knowledge; then exact-CAS pages.
-    TaskReadPrepare() : requestId(), expectedRevision(0U), index(UINT32_MAX), catalog(false), catalogFingerprint() {}
+    TaskReadPrepare() : requestId(), expectedRevision(0U), index(UINT32_MAX),
+        catalog(false), catalogFingerprint(), list(false), snapshotId() {}
 };
 
 struct TaskManagementChallenge {
@@ -66,7 +71,18 @@ Result encodeTaskRetirementPrepare(const TaskRetirementPrepare& value, MutableBy
 Result decodeTaskRetirementPrepare(ByteView encoded, TaskRetirementPrepare& value);
 Result taskRetirementPrepareDigest(const TaskRetirementPrepare& value, bool query, MutableByteSpan digest);
 
-enum class TaskManagementResultKind : uint8_t { Authority, Mutation, Metadata, Record, Retired, Catalog, Target, Rejected };
+enum class TaskManagementResultKind : uint8_t { Authority, Mutation, Metadata, Record, Retired, Catalog, Target, Rejected, List };
+struct TaskListPage {
+    enum : size_t { maxRecordsBytes = 121U, idSize = 16U };
+    uint8_t snapshotId[idSize];
+    uint8_t records[maxRecordsBytes]; // Owned canonical CBOR array, including its header.
+    uint8_t recordsLength;
+    uint8_t offset;
+    TaskListPage() : snapshotId(), records(), recordsLength(0U), offset(0U) {}
+};
+Result buildTaskListPage(ByteView snapshotId, const TaskSnapshotRecord* records, size_t count,
+    uint32_t revision, size_t offset, TaskListPage& output);
+Result taskListRecordAt(const TaskListPage& page, size_t index, TaskSnapshotRecord& output);
 struct TaskTargetCatalogPage {
     uint8_t fingerprint[32];
     uint8_t key[kMaxEndpointKeyLength];
@@ -80,6 +96,7 @@ struct TaskManagementResult {
     TaskMutationReceipt mutation;
     TaskSnapshotRecord record;
     TaskTargetCatalogPage catalog;
+    TaskListPage list;
     uint32_t tableRevision;
     uint32_t index;
     size_t count;
@@ -87,7 +104,7 @@ struct TaskManagementResult {
     TaskMutationRejection rejection;
     bool hasRecord;
     uint8_t retirementId[16];
-    TaskManagementResult() : mutation(), record(), catalog(), tableRevision(0U), index(UINT32_MAX), count(0U),
+    TaskManagementResult() : mutation(), record(), catalog(), list(), tableRevision(0U), index(UINT32_MAX), count(0U),
         kind(TaskManagementResultKind::Authority), rejection(TaskMutationRejection::None), hasRecord(false), retirementId() {}
 };
 

@@ -59,6 +59,8 @@ struct Lifecycle : IProductLifecycle {
     bool running = false, polling = false;
     bool cleanupPending = false;
     unsigned cleanupPolls = 0U;
+    unsigned provisioningSwitches = 0U;
+    ProvisioningTransport requestedTransport = ProvisioningTransport::Ble;
     Result attach(Client& value) override { client = &value; return Result::success(); }
     Result attachTime(Client&, ITimeSync&) override { ++timeAttaches; return Result::success(); }
     Result start() override { ++starts; running = true; return Result::success(); }
@@ -87,6 +89,12 @@ struct Lifecycle : IProductLifecycle {
         return access->eraseAccess(); // Real access-root implementation, fake SDK only.
     }
     Result resetNetwork() override { CHECK(!running); ++networkResets; return Result::success(); }
+    Result switchProvisioning(ProvisioningTransport transport) override {
+        CHECK(running && !polling);
+        ++provisioningSwitches;
+        requestedTransport = transport;
+        return Result::success();
+    }
     ProductLifecycleStatus status() const override { return ProductLifecycleStatus(); }
     ProductCapabilities capabilities() const override { return ProductCapabilities(flags); }
 };
@@ -207,6 +215,26 @@ struct TaskProductFixture {
         installCountdown(module.engine());
     }
 };
+
+void lifecycleProvisioningSwitchPreservesTaskStore() {
+    nvs = Nvs(); TaskProductFixture t; t.install();
+    t.f.lifecycle.flags |= ProductCapabilityProvisioningSwitch;
+    const auto durable = nvs.durable;
+    const unsigned commits = nvs.commits, erases = nvs.erases, opens = nvs.opens;
+    CHECK(t.product.switchProvisioning(ProvisioningTransport::SoftAp));
+    CHECK(t.product.switchProvisioning(ProvisioningTransport::Ble));
+    CHECK(t.f.lifecycle.provisioningSwitches == 2U);
+    CHECK(t.f.lifecycle.starts == 1U && t.f.lifecycle.stops == 0U);
+    CHECK(nvs.durable == durable && nvs.commits == commits && nvs.erases == erases && nvs.opens == opens);
+    CHECK(t.module.engine().state() == TaskEngineState::Ready);
+    CHECK(t.product.switchProvisioning(static_cast<ProvisioningTransport>(99U)).code() == ErrorCode::InvalidArgument);
+    CHECK(t.f.lifecycle.provisioningSwitches == 2U);
+    ErrorCode nested = ErrorCode::Ok;
+    t.f.lifecycle.duringPoll = [&]() { nested = t.product.switchProvisioning(ProvisioningTransport::SoftAp).code(); };
+    t.product.run();
+    CHECK(nested == ErrorCode::WouldBlock && t.f.lifecycle.provisioningSwitches == 2U);
+    CHECK(t.f.lifecycle.accessResets == 0U && t.f.lifecycle.networkResets == 0U);
+}
 
 void lifecycleRunAndNetwork() {
     nvs = Nvs(); TaskProductFixture t;
@@ -1024,6 +1052,11 @@ extern "C" esp_err_t nvs_commit(nvs_handle_t handle) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--provision-switch-only") == 0) {
+        lifecycleProvisioningSwitchPreservesTaskStore();
+        std::cout << "Task lifecycle provisioning switch: actual wrapper and store checks passed\n";
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--ip4-presence-only") == 0) {
         ip4CooperativePresenceGate(); ip4CooperativeStoreFailure(); ip4OwnerRefreshBeforeExecution(); ip4OwnerReacquireBusy();
         std::cout << "IP4 cooperative Presence/exclusive owner/revalidation: 5 host scenarios passed (fake NVS, no hardware)\n";
@@ -1060,6 +1093,7 @@ int main(int argc, char** argv) {
         std::cout << "QA3 task readiness/owner/root-poison/native-stop/cleanup/reset: 6 host scenarios passed (fake NVS, no hardware)\n";
         return 0;
     }
+    lifecycleProvisioningSwitchPreservesTaskStore();
     propertyAdmissionAndCallbacks(); coherentTime();
     moduleAndRecovery<4>(); moduleAndRecovery<8>(); moduleAndRecovery<10>(); nvsFailureBoundaries(); nvsRetirement();
     nvsRetirementMarker();

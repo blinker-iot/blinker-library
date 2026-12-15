@@ -175,6 +175,7 @@ int main() {
         }
     }
     size_t maximumResult = 0U;
+    size_t maximumList = 0U;
     for (TaskMutationRejection reason : {TaskMutationRejection::WriteBudget, TaskMutationRejection::StartCooldown}) {
         TaskManagementResult result; result.kind = TaskManagementResultKind::Rejected;
         result.rejection = reason; result.tableRevision = UINT32_MAX; result.count = 10U;
@@ -197,6 +198,22 @@ int main() {
             if (kind == TaskTimingKind::Countdown) result.record.startSequence = UINT32_MAX;
             else if (kind == TaskTimingKind::UtcOnce) result.record.consumedUtcMillis = result.record.timing.utcMillis;
             else CHECK(nextTaskUtc(result.record.timing, kWallTimeEndMillis - 8ULL * 86400000ULL, result.record.consumedUtcMillis));
+            TaskSnapshotRecord wide[2] = {result.record, result.record};
+            --wide[0].taskId;
+            TaskManagementResult page;
+            page.kind = TaskManagementResultKind::List; page.tableRevision = UINT32_MAX; page.count = 2U;
+            for (size_t offset : {0U, 1U}) {
+                CHECK(buildTaskListPage(ByteView(nonce, 16U), wide, 2U, UINT32_MAX, offset, page.list));
+                CHECK(page.list.records[0] == 0x81U);
+                CHECK(encodeTaskManagementResult(challenge, page, TaskResultKey::DeviceKey, ByteView(digest, sizeof(digest)),
+                    MutableByteSpan(replyBytes, sizeof(replyBytes)), reply));
+                CHECK(reply.size <= kTaskManagementResultMaxSize);
+                if (reply.size > maximumList) maximumList = reply.size;
+                TaskManagementResult decodedPage;
+                CHECK(verifyTaskManagementResult(reply, challenge, TaskResultKey::DeviceKey, ByteView(digest, sizeof(digest)), decodedPage));
+                TaskSnapshotRecord row;
+                CHECK(taskListRecordAt(decodedPage.list, 0U, row) && row.taskId == wide[offset].taskId);
+            }
             for (TaskResultKey role : {TaskResultKey::DeviceKey, TaskResultKey::Admin}) {
                 CHECK(encodeTaskManagementResult(challenge, result, role, ByteView(digest, sizeof(digest)),
                     MutableByteSpan(replyBytes, sizeof(replyBytes)), reply)); // Dummy test key, NOT a root-derived production key.
@@ -211,6 +228,32 @@ int main() {
             }
         }
     }
+    TaskSnapshotRecord shortRows[4];
+    for (size_t i = 0U; i < 4U; ++i) {
+        auto& row = shortRows[i];
+        row.taskId = static_cast<uint32_t>(i + 1U);
+        row.definitionRevision = 4U;
+        row.timing.durationMillis = 18000U;
+        row.enabled = true;
+        row.keyLength = 5U; memcpy(row.key, "power", 5U);
+        row.valueLength = 1U; row.value[0] = 0xF4U;
+    }
+    TaskManagementResult list;
+    list.kind = TaskManagementResultKind::List; list.tableRevision = 4U; list.count = 4U;
+    CHECK(buildTaskListPage(ByteView(nonce, 16U), shortRows, 4U, list.tableRevision, 0U, list.list));
+    CHECK(list.list.records[0] == 0x84U);
+    CHECK(encodeTaskManagementResult(challenge, list, TaskResultKey::DeviceKey, ByteView(digest, sizeof(digest)),
+        MutableByteSpan(replyBytes, sizeof(replyBytes)), reply));
+    TaskManagementResult decodedList;
+    CHECK(verifyTaskManagementResult(reply, challenge, TaskResultKey::DeviceKey, ByteView(digest, sizeof(digest)), decodedList));
+    CHECK(decodedList.list.records[0] == 0x84U);
+    const size_t compact = reply.size;
+    uint8_t carrier[kTaskCarrierMaxSize];
+    ByteView envelope;
+    CHECK(encodeTaskCarrier(TaskWireOperation::Result, reply, MutableByteSpan(carrier, sizeof(carrier)), envelope));
+    CHECK(envelope.size + bbp2::kBaseHeaderSize <= kTaskCarrierFrameMaxSize);
+    std::cout << "list four compact records=" << compact << " inner / " << envelope.size + bbp2::kBaseHeaderSize
+              << " frame bytes, largest wide page=" << maximumList << " inner bytes\n";
     for (bool initialize : {true, false}) {
         uint8_t changedRoot[32]; memset(changedRoot, 7U, sizeof(changedRoot));
         TaskAuthorityChange change;

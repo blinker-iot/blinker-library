@@ -2,12 +2,33 @@
 #define BLINKER_PROVISIONING_TASKMANAGEMENTSESSION_H
 
 #include "TaskAuthorityContract.h"
+#include "../runtime/AdminBleTaskConfig.h"
 #include "TaskManagementContract.h"
 #include "../runtime/TaskEngine.h"
 #include "../interface/IClock.h"
 #include "../interface/IRandom.h"
 
 namespace blinker {
+
+// Optional caller-owned RAM, independent of the durable table and write budget.
+class TaskListSnapshot {
+public:
+    TaskListSnapshot(TaskSnapshotRecord* records, size_t capacity)
+        : records_(records), capacity_(capacity), count_(0U), revision_(0U),
+          generation_(0U), remaining_(0U), id_() {}
+
+private:
+    friend class TaskManagementSession;
+    TaskSnapshotRecord* records_;
+    const size_t capacity_;
+    size_t count_;
+    uint32_t revision_;
+    uint32_t generation_;
+    uint32_t remaining_;
+    uint8_t id_[TaskListPage::idSize];
+    TaskListSnapshot(const TaskListSnapshot&) = delete;
+    TaskListSnapshot& operator=(const TaskListSnapshot&) = delete;
+};
 
 // ONE optional pending slot for management and retirement. No queue, heap,
 // transport or raw credential ownership. Call only from the cooperative owner,
@@ -19,7 +40,8 @@ class TaskManagementSession {
 public:
     TaskManagementSession(TaskEngine& engine, TaskAuthorityCache& authority,
         IRandom& random, IServerSignatureVerifier& verifier, IClock& clock,
-        uint32_t lifetimeMillis, uint32_t minimumChallengeIntervalMillis);
+        uint32_t lifetimeMillis, uint32_t minimumChallengeIntervalMillis,
+        TaskListSnapshot* list = nullptr);
     Result prepareAuthority(uint64_t channel, const TaskAuthorityChange& change, TaskManagementChallenge& output);
     Result prepareMutation(uint64_t channel, const TaskMutation& request, TaskManagementChallenge& output);
     Result prepareRead(uint64_t channel, ByteView requestId, uint32_t revision, uint32_t index,
@@ -37,16 +59,23 @@ public:
         TaskManagementChallenge* completed = nullptr);
     void poll();
     void cancel();
+    void clearListSnapshot();
     void disconnect(uint64_t channel);
     bool pending() const { return pending_; }
     uint32_t remainingMillis() const { return pending_ ? remaining_ : 0U; } // poll before observing.
 
 private:
-    enum class Operation : uint8_t { Initialize, Rebind, Mutate, Read, Retire, RetirementRead, Catalog };
+    friend class TaskCommandAdapter;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    Result bindTypedGrant(uint64_t channel);
+    TaskGrantOperationTag expectedTypedOperation() const;
+#endif
+    enum class Operation : uint8_t { Initialize, Rebind, Mutate, Read, Retire, RetirementRead, Catalog, List };
     Result retirementBinding(TaskAuthorityBinding& output) const;
     Result available(uint64_t channel);
     Result issue(uint64_t channel, uint32_t generation, TaskManagementChallenge& output);
     bool validContext() const;
+    Result listPage(TaskManagementResult& output);
     TaskEngine& engine_;
     TaskAuthorityCache& authority_;
     IRandom& random_;
@@ -71,6 +100,10 @@ private:
     bool pending_;
     bool busy_;
     bool aborted_;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    bool typedGrant_ = false; // Trusted pending mode, never decoded from Commit.
+#endif
+    TaskListSnapshot* list_;
     TaskManagementSession(const TaskManagementSession&);
     TaskManagementSession& operator=(const TaskManagementSession&);
 };

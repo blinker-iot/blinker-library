@@ -8,9 +8,19 @@
 #include <BlinkerV2/interface/IWifiCredentialSink.h>
 #include <BlinkerV2/provisioning/DeviceKeyProvisioningEndpoint.h>
 
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+#if !defined(BLINKER_ESP32_PROVISIONING_DUAL) || BLINKER_ESP32_PROVISIONING_DUAL != 1
+#error "Authenticated maintenance requires the complete dual product"
+#endif
+#include <BlinkerV2/provisioning/ProvisioningModeMaintenance.h>
+#include <BlinkerV2/security/ProvisioningNativeSessions.h>
+#endif
 #include <network_provisioning/manager.h>
 
 #include <stdint.h>
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+#include <atomic>
+#endif
 
 namespace blinker {
 
@@ -65,20 +75,45 @@ public:
         , Esp32WiFiProvRekeyCandidate* rekey = nullptr
 #endif
     );
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+    void setModeMaintenance(ProvisioningModeMaintenance* m) { maintenance_=m; }
+    bool maintenanceReady() const { return maintenance_ && state()==Esp32WifiProvState::Running && windowError()==ErrorCode::Ok && nativeStarted_ && endpointReady_ && serviceStarted_ && !dualIsClosing(); }
+#endif
     void poll();
     void end();
 
     // True only after actual manager deinitialization (or no manager start),
     // never because an END request or a bounded shutdown timeout elapsed.
-    bool shutdownComplete() const { return !managerInitialized_; }
+    bool shutdownComplete() const {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+        return dualShutdownComplete();
+#else
+        return !managerInitialized_;
+#endif
+    }
 
     Esp32WifiProvState state() const {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+        return static_cast<Esp32WifiProvState>(state_.load());
+#else
         return static_cast<Esp32WifiProvState>(state_);
+#endif
     }
     ErrorCode lastError() const {
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+        return static_cast<ErrorCode>(lastError_.load());
+#else
         return static_cast<ErrorCode>(lastError_);
+#endif
     }
     bool deviceKeyInstalled() const { return keyInstalled_; }
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+    // First business failure in this claimed window; successful teardown is
+    // not evidence that the operation which preceded it succeeded.
+    ErrorCode windowError() const {
+        return static_cast<ErrorCode>(windowError_.load());
+    }
+#endif
     bool wifiCredentialsCommitted() const {
         return credentialsCommitted_;
     }
@@ -96,6 +131,11 @@ private:
         ssize_t* outputSize,
         void* context);
 
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+    static esp_err_t onMaintenance(uint32_t,const uint8_t*,ssize_t,uint8_t**,ssize_t*,void*);
+    ProvisioningModeMaintenance* maintenance_=nullptr;
+    std::atomic<bool> nativeStarted_{false}, endpointReady_{false};
+#endif
     void handleEvent(
         network_prov_cb_event_t event,
         void* eventData);
@@ -110,15 +150,36 @@ private:
 
     DeviceKeyProvisioningEndpoint& deviceKey_;
     IWifiCredentialSink& wifiCredentials_;
-    volatile uint8_t state_;
-    volatile uint8_t lastError_;
-    volatile bool keyInstalled_;
-    volatile bool credentialsCommitted_;
-    volatile bool wifiSucceeded_;
-    volatile bool ended_;
-    volatile bool managerInitialized_;
-    volatile bool serviceStarted_;
-    volatile bool stopRequested_;
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+    typedef std::atomic<uint8_t> StateByte;
+    typedef std::atomic<bool> StateFlag;
+    StateByte windowError_{static_cast<uint8_t>(ErrorCode::Ok)};
+    uint32_t callbackEpoch_ = 0U;
+    StateFlag shutdownPending_{false};
+    StateFlag deinitObserved_{false};
+    bool deinitDispatched_ = false;
+    bool claimDualWindow();
+    void finishDualDispatch();
+    bool finishDualBegin();
+    void requestDualClose();
+    bool dualIsClosing() const;
+    bool dualShutdownComplete() const;
+    void* dualContext() const;
+    static Esp32WifiProvAdapter* enterDual(void* context, bool lifecycle);
+    static void leaveDual(Esp32WifiProvAdapter* self);
+#else
+    typedef volatile uint8_t StateByte;
+    typedef volatile bool StateFlag;
+#endif
+    StateByte state_;
+    StateByte lastError_;
+    StateFlag keyInstalled_;
+    StateFlag credentialsCommitted_;
+    StateFlag wifiSucceeded_;
+    StateFlag ended_;
+    StateFlag managerInitialized_;
+    StateFlag serviceStarted_;
+    StateFlag stopRequested_;
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
     Esp32WiFiProvRekeyCandidate* rekey_ = nullptr;
     void releaseRekey();
@@ -131,10 +192,22 @@ private:
 #if UINTPTR_MAX <= UINT32_MAX
 static_assert(
     sizeof(Esp32WifiProvAdapter) <=
+#if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
+#if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
+        44U,
+#else
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+        48U,
+#else
+        40U,
+#endif
+#endif
+#else
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
         24U,
 #else
         20U,
+#endif
 #endif
     "ESP32 WiFiProv adapter exceeds its 32-bit ABI gate");
 #endif

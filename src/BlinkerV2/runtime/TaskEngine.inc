@@ -482,6 +482,26 @@ Result TaskEngine::recordAt(size_t index, TaskSnapshotRecord& output) {
     return Result::success();
 }
 
+Result TaskEngine::copyRecords(TaskSnapshotRecord* output, size_t capacity, size_t& count, uint32_t& revision) {
+    count = 0U;
+    revision = 0U;
+    if (busy_) return Result::failure(ErrorCode::WouldBlock);
+    if (!taskEngineActive(state_)) return Result::failure(ErrorCode::StateConflict);
+    if (output == nullptr || capacity < count_) return Result::failure(ErrorCode::CapacityExceeded);
+    TaskCallGuard guard(busy_);
+    TaskObservation observation;
+    Result result = observe(observation, header_.authority);
+    if (!result) return result;
+    for (size_t i = 0U; i < count_; ++i) {
+        output[i] = records_[i];
+        if (state_ == TaskEngineState::Recovering && output[i].progress == TaskProgress::CountdownArmed)
+            output[i].progress = TaskProgress::Interrupted;
+    }
+    count = count_;
+    revision = header_.tableRevision;
+    return Result::success();
+}
+
 Result TaskEngine::clearRetired() {
     if (busy_) return Result::failure(ErrorCode::WouldBlock);
     if (state_ == TaskEngineState::Cleared) return Result::success();

@@ -4,6 +4,9 @@
 #include "Esp32WiFiTaskExtension.h"
 #include "../../../runtime/TaskRootOwnerGate.h"
 #include "../../../identity/DeviceAccessStore.h"
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+#include "../../../runtime/AdminBlePeerBinding.h"
+#endif
 
 namespace blinker {
 namespace integration {
@@ -22,7 +25,11 @@ public:
     enum : bool { guardedRoots = true };
     Esp32ProvisionedTaskExtension(Stack& stack, IProductLifecycle& product)
         : Base(stack, product, BorrowedTaskProductOwner(this)),
-          access_(stack.platform().deviceKeys()), selector_(), gate_(), active_(false), held_(false),
+          access_(stack.platform().deviceKeys()),
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+          adminAuthority_(stack.deviceInstance()), adminVersion_(0U),
+#endif
+          selector_(), gate_(), active_(false), held_(false),
           initialKeyArmed_(false), initialKeyFailed_(false) {
         this->rootSources().controllers = &access_;
         this->rootSources().adminControllerId = ByteView(selector_.controllerId, sizeof(selector_.controllerId));
@@ -33,7 +40,11 @@ public:
         // Product owns native callback quiescence BEFORE reaching this point.
         access_.setChangeObserver(nullptr);
     }
-    void provisioning() { active_ = false; this->setTaskReady(false); gate_.markDirty(); }
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    AdminBleCurrentAuthority& adminBleAuthority() { return adminAuthority_; }
+    TaskCommandAdapter& adminBleTaskAdapter() { return this->taskCommandAdapter(); }
+#endif
+    void provisioning() { invalidateAdminAuthority(); active_ = false; this->setTaskReady(false); gate_.markDirty(); }
     void active() { active_ = true; gate_.markDirty(); }
     bool enterTaskOwner() override {
         // Inactive/provisioning is normally a no-op owner, but must never
@@ -45,11 +56,22 @@ public:
         held_ = true;
         if (gate_.takeDirty()) {
             this->setTaskReady(false);
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+            adminAuthority_.invalidate(); adminVersion_ = 0U;
+#endif
             selector_ = DeviceAccessAdminSelector();
             this->rootSources().accessEpoch = 0U;
             if (!gate_.uncertain() && !initialKeyFailed_) {
                 const Result result = access_.loadAdminSelector(selector_);
                 if (result) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+                    ControllerCredential admin;
+                    const Result loaded = access_.loadActive(ByteView(selector_.controllerId, sizeof(selector_.controllerId)),
+                        ControllerCredentialDomain::PlatformAccess, selector_.accessEpoch, admin);
+                    if (loaded && validateControllerCredential(admin) && admin.permissions == kControllerPermissionAll)
+                        adminVersion_ = admin.credentialVersion;
+                    clearControllerCredential(admin);
+#endif
                     this->rootSources().accessEpoch = selector_.accessEpoch;
                     this->setTaskReady(true);
                 }
@@ -57,13 +79,36 @@ public:
         }
         return true;
     }
+    void stopTaskOwner() override { invalidateAdminAuthority(); }
     void leaveTaskOwner() override {
-        if (held_) { held_ = false; gate_.leaveOwner(); }
+        if (held_) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+            if (active_ && !gate_.uncertain() && !initialKeyFailed_ && this->taskManagementReady())
+                adminAuthority_.publish(selector_, adminVersion_, this->taskCommandAdapter().rootGeneration());
+            else adminAuthority_.invalidate();
+#endif
+            held_ = false; gate_.leaveOwner();
+        }
     }
-    Result beginDeviceAccessChange() override { return gate_.beginDeviceAccessChange(); }
+    Result beginDeviceAccessChange() override {
+        const Result result = gate_.beginDeviceAccessChange();
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+        // Native mutation owns the original gate before touching owner RAM.
+        // A busy refusal cannot invalidate or race the current owner snapshot.
+        if (result) {
+            adminAuthority_.invalidate();
+            gate_.markDirty();
+        }
+#endif
+        return result;
+    }
     void endDeviceAccessChange(Result outcome) override { gate_.endDeviceAccessChange(outcome); }
     Result beginCooperativePresenceChange() override {
         if (!active_ || !held_) return Result::failure(ErrorCode::NotConfigured);
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+        adminAuthority_.invalidate();
+        gate_.markDirty();
+#endif
         const Result result = gate_.beginCooperativePresenceChange();
         // Invalidate BEFORE mutation, including later frames in this same poll.
         if (result) this->setTaskReady(false);
@@ -77,6 +122,10 @@ public:
         // caller, is the only owner permitted to borrow this dedicated fence.
         if (!initialKeyArmed_ || !Base::initialCloudKeyCommitActive())
             return Result::failure(ErrorCode::NotConfigured);
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+        adminAuthority_.invalidate();
+        gate_.markDirty();
+#endif
         const Result result = gate_.beginCooperativeInitialCloudKeyChange();
         if (result) this->setTaskReady(false);
         return result;
@@ -101,6 +150,11 @@ public:
     bool quiescent() const { return gate_.idle(); }
 
 private:
+    void invalidateAdminAuthority() {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+        adminAuthority_.invalidate();
+#endif
+    }
     Result installInitialCloudKey(const DeviceKey& candidate,
         uint32_t expectedEpoch, const ControllerCredential& expectedAdmin,
         IInitialCloudKeyCommitGuard* guard) {
@@ -108,6 +162,7 @@ private:
         if (initialKeyFailed_) return Result::failure(ErrorCode::StateConflict);
         if (!access_.hasChangeObserver(this)) return Result::failure(ErrorCode::NotConfigured);
         if (!enterMaintenance()) return Result::failure(ErrorCode::WouldBlock);
+        invalidateAdminAuthority();
         initialKeyArmed_ = true; // Exclude reentry during every validation/read.
         this->setTaskReady(false); // Stops management and invalidates cached roots BEFORE any write.
         Result result = Result::failure(ErrorCode::StateConflict);
@@ -135,6 +190,10 @@ private:
         return result;
     }
     DeviceAccessStore& access_;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    AdminBleCurrentAuthority adminAuthority_;
+    uint32_t adminVersion_;
+#endif
     DeviceAccessAdminSelector selector_;
     TaskRootOwnerGate gate_;
     bool active_, held_, initialKeyArmed_, initialKeyFailed_;

@@ -1,5 +1,7 @@
 #include "TaskAuthorityContract.h"
 #include <string.h>
+#include "../core/HmacSha256.h"
+#include "AdminBleDeviceProofCodec.h"
 #include "../runtime/TaskEngine.h"
 
 #include "../core/SecureMemory.h"
@@ -146,6 +148,42 @@ Result encodeTaskManagementReceipt(const DeviceInstanceId& instance,
         output, encoded);
     return result;
 }
+
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_DEVICE_PROOF
+Result TaskCombinedReceipt::encode(const DeviceInstanceId& instance, const TaskRootSources& sources,
+ const TaskManagementChallenge& completed, const TaskManagementResult& value, ByteView binding,
+ MutableByteSpan output, ByteView& encoded, MutableByteSpan proofOut, ByteView& proof) {
+ encoded = ByteView(); proof = ByteView();
+ Result r = Result::failure(ErrorCode::InvalidArgument);
+ uint8_t digest[32] = {}, locator[32] = {}, hash[32] = {}, mac[32] = {}, challenge[138] = {}, transcript[253] = {};
+ task_authority_detail::RootSecrets roots;
+ using namespace task_authority_detail;
+ if (output.data && output.size >= kTaskManagementResultMaxSize && proofOut.data && proofOut.size >= 138U &&
+     sources.deviceKey && sources.controllers && nonzero(binding,16U) && completed.authority.valid() &&
+     constantTimeEqual(ByteView(instance.bytes,16U),ByteView(completed.authority.deviceInstanceId,16U))) {
+  r = loadRoots(instance,sources,roots);
+  if(r) r=rootDigest(instance,sources,roots,MutableByteSpan(digest,32U));
+  if(r && !constantTimeEqual(ByteView(digest,32U),ByteView(completed.authority.rootDigest,32U))) r=Result::failure(ErrorCode::AuthenticationRequired);
+  if(r) r=encodeTaskManagementResult(completed,value,TaskResultKey::Admin,roots.admin.authenticationSecret(),output,encoded);
+  Sha256 rh; if(r) r=rh.update(encoded); if(r) r=rh.finish(MutableByteSpan(hash,32U));
+  Sha256 lh; static const char ld[]="blinker/device-key/locator/v1";
+  if(r) r=lh.update(ByteView(reinterpret_cast<const uint8_t*>(ld),sizeof(ld)));
+  if(r) r=lh.update(ByteView(roots.key.bytes,sizeof(roots.key.bytes)));
+  if(r) r=lh.finish(MutableByteSpan(locator,32U));
+  ByteView c; if(r) r=encodeTaskManagementChallenge(completed,MutableByteSpan(challenge,sizeof(challenge)),c);
+  ByteView t;
+  if(r) r=encodeAdminBleDeviceProofTranscript(c,ByteView(hash,32U),ByteView(locator,16U),binding,MutableByteSpan(transcript,sizeof(transcript)),t);
+  if(r) r=hmacSha256(ByteView(roots.key.bytes,sizeof(roots.key.bytes)),t,MutableByteSpan(mac,32U));
+  if(r) r=encodeAdminBleDeviceProofBody(ByteView(completed.requestId,16U),ByteView(completed.nonce,16U),ByteView(hash,32U),ByteView(locator,16U),binding,ByteView(mac,32U),proofOut,proof);
+ }
+ secureZero(MutableByteSpan(digest,32U)); secureZero(MutableByteSpan(locator,32U));
+ secureZero(MutableByteSpan(hash,32U)); secureZero(MutableByteSpan(mac,32U));
+ secureZero(MutableByteSpan(challenge,sizeof(challenge))); secureZero(MutableByteSpan(transcript,sizeof(transcript)));
+ if(!r) { if(output.data) secureZero(output); if(proofOut.data) secureZero(proofOut); encoded=ByteView(); proof=ByteView(); }
+ return r;
+}
+
+#endif
 
 Result taskServiceConfirmationForRoots(const DeviceInstanceId& instance,
     const TaskRootSources& sources, ByteView expectedRoot, ByteView exactResult,

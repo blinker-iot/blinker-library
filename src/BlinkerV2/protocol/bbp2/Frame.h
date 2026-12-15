@@ -59,7 +59,9 @@ enum class MessageKind : uint8_t {
     InitialCloudKeyHandoff = 0x3A,
     // Separate installed-Key / empty-network purpose, never a Key install.
     InitialCloudNetworkHandoff = 0x3B,
-    InitialCloudNetworkAccepted = 0x3C
+    InitialCloudNetworkAccepted = 0x3C,
+    AdminBleTaskDeviceProof = 0x3D,
+    NetworkMaintenance = 0x3E // Optional versioned purpose; default disabled.
 };
 
 enum FrameFlag : uint8_t {

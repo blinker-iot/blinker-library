@@ -55,7 +55,10 @@ enum ProtocolFeature : uint32_t {
     FeatureTimeSync = 1UL << 24,
     FeatureTaskManagement = 1UL << 25,
     // Physical cloud only; requires TaskManagement and its full frame budget.
-    FeatureTaskServiceConfirmation = 1UL << 26
+    FeatureTaskServiceConfirmation = 1UL << 26,
+    FeatureAdminBleTaskDeviceProof = 1UL << 27,
+    FeatureAdminBleTaskTypedGrant = 1UL << 28,
+    FeatureNetworkMaintenance = 1UL << 29 // Complete optional local carrier only.
 };
 
 enum class RoutePeerKind : uint8_t {

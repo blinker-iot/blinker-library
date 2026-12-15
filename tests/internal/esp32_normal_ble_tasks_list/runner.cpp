@@ -1,0 +1,176 @@
+// Actual archived Product/Method2/HAL fixture, read-only. No old selected main runs.
+#define main borrowed_legacy_list_entry_never_selected
+#include "../esp32_normal_ble_tasks/runner.cpp"
+#undef main
+#include <vector>
+
+static_assert(BLINKER_ENABLE_TASK_LIST==1 && BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS==1,
+    "List-only typed source profile required");
+static_assert(BLINKER_BLE_MAX_TX_FRAMES==1 && BLINKER_DEVICE_FRAME_SIZE==256 && BLINKER_TASK_CAPACITY==4,
+    "Keep the original SMALL/TX1/four-slot graph");
+
+struct SeededSnapshot {
+ TaskSnapshotHeader header;
+ std::vector<TaskSnapshotRecord> records;
+};
+
+// Explicit synthetic storage seed before the one real Product exists. Use the
+// actual access/instance stores, root digest and snapshot codec, not a List model.
+static SeededSnapshot seedSnapshot(bool full) {
+ seed();
+ Esp32NvsAtomicBlobStore instanceBlob{{"instance"}},accessBlob{{"bl_v2_access"}};
+ DeviceInstanceIdStore instanceStore(instanceBlob);PlatformHardwareRandom random;DeviceInstanceId instance;
+ CHECK(instanceStore.loadOrCreate(random,instance));
+ DeviceAccessStore access(accessBlob);auto admin=credential();TaskRootSources roots;
+ roots.deviceKey=&access;roots.controllers=&access;roots.adminControllerId=admin.id();roots.accessEpoch=1;
+ SeededSnapshot seeded;
+ memcpy(seeded.header.authority.deviceInstanceId,instance.bytes,16);
+ memset(seeded.header.authority.taskScope,0x51,16);
+ CHECK(taskAuthorityRootDigest(instance,roots,MutableByteSpan(seeded.header.authority.rootDigest,32)));
+ if(full){
+  seeded.header.tableRevision=UINT32_MAX;seeded.header.nextTaskId=UINT32_MAX;
+  seeded.header.requestId[0]=0x41;seeded.header.requestDigest[0]=0x42;
+  for(uint32_t i=0;i<4;++i){
+   TaskSnapshotRecord r;r.taskId=UINT32_MAX-4U+i;r.definitionRevision=UINT32_MAX;
+   r.startSequence=UINT32_MAX;r.progress=TaskProgress::Completed;
+   r.enabled=false;r.timing.durationMillis=0x7fffffffU;
+   r.keyLength=5;memcpy(r.key,"power",5);r.valueType=ValueType::Boolean;
+   r.valueLength=1;r.value[0]=i%2?0xf5:0xf4;
+   CHECK(TaskSnapshotCodec::validateRecord(r,seeded.header,i?seeded.records.back().taskId:0U));
+   seeded.records.push_back(r);
+  }
+ }
+ std::vector<uint8_t> bytes(TaskSnapshotCodec::encodedSize(seeded.records.size()));size_t written=0;
+ CHECK(TaskSnapshotCodec::encode(seeded.header,seeded.records.empty()?nullptr:seeded.records.data(),
+  seeded.records.size(),MutableByteSpan(bytes.data(),bytes.size()),written));CHECK(written==bytes.size());
+ TaskSnapshotHeader decoded;TaskSnapshotRecord records[4];size_t count=0;
+ CHECK(TaskSnapshotCodec::decode(ByteView(bytes.data(),bytes.size()),decoded,records,4,count));
+ CHECK(count==seeded.records.size()&&decoded.tableRevision==seeded.header.tableRevision);
+ // This is an owned synthetic input seed, not a production Store write during reads.
+ hw::blobs["bl_v2_tasks"]=bytes;
+ return seeded;
+}
+
+static bool exactRecord(const TaskSnapshotRecord& a,const TaskSnapshotRecord& b){
+ return a.taskId==b.taskId&&a.definitionRevision==b.definitionRevision&&a.consumedUtcMillis==b.consumedUtcMillis
+  &&a.startSequence==b.startSequence&&a.progress==b.progress&&a.enabled==b.enabled
+  &&a.timing.kind==b.timing.kind&&a.timing.utcMillis==b.timing.utcMillis
+  &&a.timing.durationMillis==b.timing.durationMillis&&a.timing.minuteOfDay==b.timing.minuteOfDay
+  &&a.timing.utcOffsetMinutes==b.timing.utcOffsetMinutes&&a.timing.weekdays==b.timing.weekdays
+  &&a.keyLength==b.keyLength&&a.valueLength==b.valueLength&&a.valueType==b.valueType
+  &&constantTimeEqual(ByteView(a.key,a.keyLength),ByteView(b.key,b.keyLength))
+  &&constantTimeEqual(ByteView(a.value,a.valueLength),ByteView(b.value,b.valueLength));
+}
+
+struct ListFixture:Fixture {
+ uint8_t nextRequest=0x60;
+ size_t verifiedMacPairs=0;
+ std::vector<std::vector<uint8_t>> consumedNonces;
+ void negotiate(){
+  CHECK(!(hello(bbp2::FeatureAuthentication)&((1UL<<25)|(1UL<<27)|(1UL<<28))));authenticate();
+  const auto features=hello(bbp2::FeatureAuthentication|(1UL<<25)|(1UL<<27)|(1UL<<28),true);
+  CHECK((features&((1UL<<25)|(1UL<<27)|(1UL<<28)))==((1UL<<25)|(1UL<<27)|(1UL<<28)));
+  CHECK(expectProof&&!(features&(1UL<<26)));
+ }
+ TaskManagementChallenge readPrepare(TaskReadPrepare& request){
+  CHECK(nextRequest!=0xff);request.requestId[0]=nextRequest++;
+  uint8_t bytes[kTaskReadPrepareMaxSize];ByteView body;
+  CHECK(encodeTaskReadPrepare(request,MutableByteSpan(bytes,sizeof(bytes)),body));
+  auto challenge=prepare(TaskWireOperation::Read,body);
+  CHECK(constantTimeEqual(ByteView(challenge.requestId,16),ByteView(request.requestId,16)));
+  uint8_t digest[32];CHECK(taskReadPrepareDigest(request,ByteView(challenge.authority.rootDigest,32),MutableByteSpan(digest,32)));
+  CHECK(constantTimeEqual(ByteView(digest,32),ByteView(challenge.operationDigest,32)));
+  for(const auto& n:consumedNonces)CHECK(!constantTimeEqual(ByteView(n.data(),n.size()),ByteView(challenge.nonce,16)));
+  consumedNonces.emplace_back(challenge.nonce,challenge.nonce+16);
+  return challenge;
+ }
+ std::vector<uint8_t> typedGrant(const TaskManagementChallenge& c,TaskGrantOperationTag tag){
+  TypedTaskManagementGrant g;g.binding={ByteView(c.authority.deviceInstanceId,16),ByteView(c.authority.taskScope,16),
+   ByteView(c.nonce,16),ByteView(c.requestId,16),ByteView(c.operationDigest,32)};
+  g.operationTag=tag;g.replayFloor=0;g.serverKeyId=1;g.signatureAlgorithm=ServerSignatureAlgorithm::EcdsaP256Sha256Raw;
+  uint8_t signature[64]={};signature[31]=signature[63]=1;g.signature=ByteView(signature,64);
+  CHECK(typedTaskManagementGrantDigest(g,MutableByteSpan(hw::expectedGrantDigest,32)));
+  uint8_t bytes[kTypedTaskManagementGrantMaxSize];ByteView encoded;
+  CHECK(encodeTypedTaskManagementGrant(g,MutableByteSpan(bytes,sizeof(bytes)),encoded));
+  TypedTaskManagementGrant decoded;CHECK(decodeTypedTaskManagementGrant(encoded,decoded));
+  CHECK(decoded.operationTag==tag&&decoded.replayFloor==0);
+  return {encoded.data,encoded.data+encoded.size};
+ }
+ TaskManagementResult commitTyped(const TaskManagementChallenge& c,TaskGrantOperationTag tag){
+  auto grant=typedGrant(c,tag);taskRequest(TaskWireOperation::Commit,ByteView(grant.data(),grant.size()));
+  // Actual inherited result() verifies Admin HMAC and separate 0x3D DeviceKey HMAC.
+  auto out=result(c);CHECK(decodedFrames.size()==2);++verifiedMacPairs;return out;
+ }
+ TaskManagementResult read(TaskReadPrepare request,TaskGrantOperationTag tag){
+  hw::now+=6000;auto c=readPrepare(request);return commitTyped(c,tag);
+ }
+ void directoryClosure(const SeededSnapshot& seeded){
+  TaskReadPrepare meta;meta.catalog=true;
+  const auto catalog=read(meta,TaskGrantOperationTag::Catalog);
+  CHECK(catalog.kind==TaskManagementResultKind::Catalog&&catalog.catalog.capacity==4&&catalog.catalog.total==1);
+  CHECK(catalog.tableRevision==seeded.header.tableRevision&&catalog.count==seeded.records.size());
+  TaskReadPrepare page;page.catalog=true;page.index=0;memcpy(page.catalogFingerprint,catalog.catalog.fingerprint,32);
+  const auto target=read(page,TaskGrantOperationTag::Target);
+  CHECK(target.kind==TaskManagementResultKind::Target&&target.index==0&&target.catalog.total==1&&target.catalog.capacity==4);
+  CHECK(target.catalog.keyLength==5&&memcmp(target.catalog.key,"power",5)==0&&target.catalog.valueType==ValueType::Boolean);
+  CHECK(constantTimeEqual(ByteView(target.catalog.fingerprint,32),ByteView(catalog.catalog.fingerprint,32)));
+  CHECK(target.tableRevision==catalog.tableRevision&&target.count==catalog.count);
+  // Independent reconstruction of the complete fixed one-target directory.
+  uint8_t transcript[96],hash[32];cbor::Writer w(MutableByteSpan(transcript,sizeof(transcript)));
+  CHECK(w.beginArray(3));CHECK(w.writeText(StringView("blinker.task-targets.v1")));CHECK(w.writeUnsigned(4));
+  CHECK(w.beginArray(1));CHECK(w.beginArray(2));CHECK(w.writeText(StringView("power")));
+  CHECK(w.writeUnsigned(static_cast<uint8_t>(ValueType::Boolean)));Sha256 sha;CHECK(sha.update(w.view()));CHECK(sha.finish(MutableByteSpan(hash,32)));
+  CHECK(constantTimeEqual(ByteView(hash,32),ByteView(catalog.catalog.fingerprint,32)));
+  for(const auto& r:seeded.records)CHECK(r.keyLength==target.catalog.keyLength&&r.valueType==target.catalog.valueType
+   &&constantTimeEqual(ByteView(r.key,r.keyLength),ByteView(target.catalog.key,target.catalog.keyLength)));
+ }
+};
+
+static size_t collect(ListFixture& f,const SeededSnapshot& seeded,bool stale){
+ uint8_t snapshot[16]={};size_t offset=0,pages=0;std::vector<TaskSnapshotRecord> assembled;
+ do{
+  TaskReadPrepare request;request.list=true;request.index=static_cast<uint32_t>(offset);
+  if(offset){request.expectedRevision=seeded.header.tableRevision;memcpy(request.snapshotId,snapshot,16);}
+  hw::now+=300;auto challenge=f.readPrepare(request);
+  const auto result=f.commitTyped(challenge,TaskGrantOperationTag::List);++pages;
+  CHECK(result.kind==TaskManagementResultKind::List&&result.tableRevision==seeded.header.tableRevision
+   &&result.count==seeded.records.size()&&result.list.offset==offset&&result.list.recordsLength>0&&result.list.recordsLength<=121);
+  if(!offset)memcpy(snapshot,challenge.nonce,16);
+  CHECK(constantTimeEqual(ByteView(result.list.snapshotId,16),ByteView(snapshot,16)));
+  cbor::Reader reader(ByteView(result.list.records,result.list.recordsLength));size_t rows=0;CHECK(reader.readArraySize(rows));
+  CHECK(rows<=seeded.records.size()-offset&&(!seeded.records.size()||rows>0));
+  for(size_t i=0;i<rows;++i){TaskSnapshotRecord record;CHECK(taskListRecordAt(result.list,i,record));
+   CHECK(exactRecord(record,seeded.records[offset+i]));
+   CHECK(assembled.empty()||record.taskId>assembled.back().taskId);assembled.push_back(record);}
+  offset+=rows;CHECK(pages<=4);
+  if(stale){
+   CHECK(pages==1&&offset>0&&offset<seeded.records.size());
+   TaskReadPrepare wrong;wrong.list=true;wrong.index=static_cast<uint32_t>(offset);
+   wrong.expectedRevision=seeded.header.tableRevision-1;memcpy(wrong.snapshotId,snapshot,16);
+   hw::now+=300;const auto c=f.readPrepare(wrong);auto grant=f.typedGrant(c,TaskGrantOperationTag::List);
+   const auto calls=hw::signatureCalls;f.taskRequest(TaskWireOperation::Commit,ByteView(grant.data(),grant.size()));
+   // Real proof-enabled transport suppresses BOTH outputs on failed Commit;
+   // it does not manufacture a signed success or a generic Failure frame.
+   CHECK(hw::signatureCalls==calls+1);CHECK(!f.hasTaskReply());
+   return pages;
+  }
+ }while(offset<seeded.records.size());
+ CHECK(assembled.size()==seeded.records.size());
+ if(seeded.records.size())CHECK(pages>=2);else CHECK(pages==1&&offset==0);
+ return pages;
+}
+
+int main(int argc,char** argv){try{
+ CHECK(argc==2);const std::string selected=argv[1];CHECK(selected=="empty"||selected=="multipage"||selected=="stale-revision");
+ const auto seeded=seedSnapshot(selected!="empty");const auto before=hw::blobs;const auto writes=hw::writes;const auto clears=hw::clears;
+ ListFixture f;f.negotiate();const auto signatures=hw::signatureCalls;
+ CHECK(hw::blobs==before&&hw::writes==writes&&hw::clears==clears);
+ f.directoryClosure(seeded);const auto pages=collect(f,seeded,selected=="stale-revision");
+ CHECK(hw::blobs==before&&hw::writes==writes&&hw::clears==clears);
+ CHECK(f.verifiedMacPairs==2+pages);
+ CHECK(hw::signatureCalls==signatures+static_cast<int>(2+pages+(selected=="stale-revision"?1:0)));
+ std::cout<<"{\"scenario\":\""<<selected<<"\",\"pages\":"<<pages
+  <<",\"records\":"<<seeded.records.size()<<",\"typedTag\":12,\"storeUnchanged\":true,\"successfulReadMacPairs\":"<<f.verifiedMacPairs
+  <<",\"staleCommitProducedNoTaskFrame\":"<<(selected=="stale-revision"?"true":"false")<<",\"phoneAcceptance\":false}\n";
+ return 0;
+}catch(const std::exception&){std::cerr<<"LIST_SELECTED_FAILED\n";return 1;}}

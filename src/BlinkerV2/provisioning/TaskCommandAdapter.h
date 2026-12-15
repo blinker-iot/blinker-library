@@ -49,7 +49,11 @@ public:
         MutableByteSpan output, ByteView& response);
 
 private:
+    friend class AdminBleTaskTransport;
+    Result receiveAdminCommitWithDeviceProof(const TaskCommandSource&, ByteView grant, ByteView committedBinding,
+        MutableByteSpan resultOut, ByteView& result, MutableByteSpan proofOut, ByteView& proof);
     void cancel();
+    bool sameSource(const TaskCommandSource& source) const;
     bool matches(const TaskCommandSource& source) const;
     TaskManagementSession& session_;
     TaskAuthorityCache& authority_;

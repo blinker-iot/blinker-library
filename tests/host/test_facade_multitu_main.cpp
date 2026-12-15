@@ -40,15 +40,23 @@ struct Lifecycle : IProductLifecycle {
     unsigned starts = 0U;
     unsigned polls = 0U;
     unsigned stops = 0U;
+    unsigned switches = 0U;
+    uint16_t flags = 0U;
+    ProvisioningTransport selected = ProvisioningTransport::Ble;
     uint32_t budget = 0U;
     Result attach(Client&) override { return Result::success(); }
     Result start() override { ++starts; return Result::success(); }
-    void poll(uint32_t selected) override { ++polls; budget = selected; }
+    void poll(uint32_t selectedBudget) override { ++polls; budget = selectedBudget; }
     void stop() override { ++stops; }
     ProductLifecycleStatus status() const override {
         return ProductLifecycleStatus(ProductLifecycleState::Active);
     }
-    ProductCapabilities capabilities() const override { return ProductCapabilities(); }
+    ProductCapabilities capabilities() const override { return ProductCapabilities(flags); }
+    Result switchProvisioning(ProvisioningTransport transport) override {
+        ++switches;
+        selected = transport;
+        return Result::success();
+    }
 } testLifecycle;
 
 BLINKER_PROPERTY(power, bool, readWrite());
@@ -99,6 +107,15 @@ int main() {
     CHECK(Blinker.begin("key", "ssid", "password", power, duty));
 #endif
     CHECK(testLifecycle.starts == 1U && facadeStartedFromCoreTranslationUnit());
+    CHECK(!Blinker.switchProvisioning(ProvisioningTransport::SoftAp));
+    CHECK(Blinker.lastError() == ErrorCode::UnsupportedFeature && testLifecycle.switches == 0U);
+    testLifecycle.flags = ProductCapabilityProvisioningSwitch;
+    CHECK(!Blinker.switchProvisioning(static_cast<ProvisioningTransport>(99U)));
+    CHECK(Blinker.lastError() == ErrorCode::InvalidArgument && testLifecycle.switches == 0U);
+    CHECK(Blinker.switchProvisioning(ProvisioningTransport::SoftAp));
+    CHECK(testLifecycle.switches == 1U && testLifecycle.selected == ProvisioningTransport::SoftAp);
+    CHECK(Blinker.switchProvisioning(ProvisioningTransport::Ble));
+    CHECK(testLifecycle.switches == 2U && testLifecycle.starts == 1U && testLifecycle.stops == 0U);
     CHECK(Blinker.report(power, true, duty, 25U));
     bool powerValue = false;
     uint32_t dutyValue = 0U;
@@ -109,5 +126,7 @@ int main() {
     facadeEndFromCoreTranslationUnit();
     CHECK(testLifecycle.stops == 1U && !Blinker.status().started);
     CHECK(facadeErrorFromCoreTranslationUnit() == ErrorCode::Ok);
+    CHECK(!Blinker.switchProvisioning(ProvisioningTransport::Ble));
+    CHECK(Blinker.lastError() == ErrorCode::NotConfigured && testLifecycle.switches == 2U);
     std::cout << "facade multi-TU: shared global, entry selection, overload rejection and lifecycle passed\n";
 }

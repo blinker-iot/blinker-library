@@ -1,3 +1,4 @@
+#include "AdminBleTaskConfig.h"
 #include "DeviceRuntime.h"
 
 #include <string.h>
@@ -627,8 +628,12 @@ uint32_t DeviceRuntime::transportFeatures(uint8_t transportId) const {
     uint32_t features = config_.protocolFeatures &
         ~static_cast<uint32_t>(bbp2::FeatureAuthentication |
             bbp2::FeatureControllerControl | bbp2::FeaturePresenceKeyControl | bbp2::FeatureTimeSync |
-            bbp2::FeatureTaskManagement | bbp2::FeatureTaskServiceConfirmation);
+            bbp2::FeatureTaskManagement | bbp2::FeatureTaskServiceConfirmation | bbp2::FeatureAdminBleTaskDeviceProof | bbp2::FeatureAdminBleTaskTypedGrant | bbp2::FeatureNetworkMaintenance);
     const IFrameTransport* transport = transports_.at(transportId);
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+    if(transport && access.authorization && localTransport(transportId) && !cloudTransport(transportId) && config_.maxFrameSize>=127 && transport->capabilities().maxFrameSize>=127)
+        features |= transport->protocolFeatures() & bbp2::FeatureNetworkMaintenance;
+#endif
     // Only an explicitly installed physical cloud handler may advertise tasks.
     // Configuration bits alone must never expose an unimplemented capability.
     if (transport != nullptr && cloudTransport(transportId) && !localTransport(transportId) &&
@@ -637,8 +642,28 @@ uint32_t DeviceRuntime::transportFeatures(uint8_t transportId) const {
         transport->capabilities().maxFrameSize >= bbp2::kTaskManagementMaximumFrameSize)
         features |= transport->protocolFeatures() &
             (bbp2::FeatureTaskManagement | bbp2::FeatureTaskServiceConfirmation);
+#if defined(BLINKER_ENABLE_ADMIN_BLE_TASKS) && BLINKER_ENABLE_ADMIN_BLE_TASKS
+    // Local task authentication is the installed wrapper's committed Method2
+    // peer/current-authority check in protocolFeatures(), not a static claim
+    // that every frame carried by the underlying BLE link is authenticated.
+    if (transport != nullptr && localTransport(transportId) && !cloudTransport(transportId) &&
+        transport->adminTaskHandlerInstalled() &&
+        config_.maxFrameSize >= bbp2::kTaskManagementMaximumFrameSize &&
+        transport->capabilities().maxFrameSize >= bbp2::kTaskManagementMaximumFrameSize)
+        {
+            features |= transport->protocolFeatures() & static_cast<uint32_t>(bbp2::FeatureTaskManagement);
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_DEVICE_PROOF
+            if ((features & bbp2::FeatureTaskManagement) != 0U)
+                features |= transport->protocolFeatures() & static_cast<uint32_t>(bbp2::FeatureAdminBleTaskDeviceProof);
+#endif
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+            if ((features & bbp2::FeatureTaskManagement) != 0U)
+                features |= transport->protocolFeatures() & static_cast<uint32_t>(bbp2::FeatureAdminBleTaskTypedGrant);
+#endif
+        }
+#endif
     if ((features & bbp2::FeatureTaskManagement) == 0U)
-        features &= ~static_cast<uint32_t>(bbp2::FeatureTaskServiceConfirmation);
+        features &= ~static_cast<uint32_t>(bbp2::FeatureTaskServiceConfirmation | bbp2::FeatureAdminBleTaskDeviceProof | bbp2::FeatureAdminBleTaskTypedGrant);
     if (timeSync_ != nullptr && config_.maxFrameSize >= bbp2::kBaseHeaderSize + bbp2::kTimeResponseMaxSize &&
         timeSource(transportId) != WallTimeSource::None)
         features |= bbp2::FeatureTimeSync;
@@ -1081,13 +1106,28 @@ Result DeviceRuntime::handleHello(
     session->helloComplete = true;
     session->negotiatedFeatures =
         hello.features & transportFeatures(rx.transportId);
+    // Device proof is an opt-in of the committed encrypted reHello only.
+    if (!rx.encrypted || !rx.authenticated)
+        session->negotiatedFeatures &= ~static_cast<uint32_t>(bbp2::FeatureAdminBleTaskDeviceProof | bbp2::FeatureAdminBleTaskTypedGrant);
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    const IFrameTransport* taskTransport = transports_.at(rx.transportId);
+    const uint32_t typedTaskFeatures = bbp2::FeatureTaskManagement |
+        bbp2::FeatureAdminBleTaskDeviceProof | bbp2::FeatureAdminBleTaskTypedGrant;
+    if (taskTransport && localTransport(rx.transportId) && !cloudTransport(rx.transportId) &&
+        taskTransport->adminTaskHandlerInstalled() &&
+        (!rx.encrypted || !rx.authenticated ||
+         (session->negotiatedFeatures & typedTaskFeatures) != typedTaskFeatures))
+        session->negotiatedFeatures &= ~typedTaskFeatures;
+#endif
+    if(!rx.encrypted||!rx.authenticated||hello.maxFrameSize<127)
+        session->negotiatedFeatures &= ~static_cast<uint32_t>(bbp2::FeatureNetworkMaintenance);
     session->remoteMaxFrameSize = hello.maxFrameSize;
     if (hello.maxFrameSize < bbp2::kBaseHeaderSize + bbp2::kTimeResponseMaxSize)
         session->negotiatedFeatures &= ~static_cast<uint32_t>(bbp2::FeatureTimeSync);
     if (hello.maxFrameSize < bbp2::kTaskManagementMaximumFrameSize)
-        session->negotiatedFeatures &= ~static_cast<uint32_t>(bbp2::FeatureTaskManagement | bbp2::FeatureTaskServiceConfirmation);
+        session->negotiatedFeatures &= ~static_cast<uint32_t>(bbp2::FeatureTaskManagement | bbp2::FeatureTaskServiceConfirmation | bbp2::FeatureAdminBleTaskDeviceProof | bbp2::FeatureAdminBleTaskTypedGrant);
     if ((session->negotiatedFeatures & bbp2::FeatureTaskManagement) == 0U)
-        session->negotiatedFeatures &= ~static_cast<uint32_t>(bbp2::FeatureTaskServiceConfirmation);
+        session->negotiatedFeatures &= ~static_cast<uint32_t>(bbp2::FeatureTaskServiceConfirmation | bbp2::FeatureAdminBleTaskDeviceProof | bbp2::FeatureAdminBleTaskTypedGrant);
     if (hello.maxFrameSize <
         bbp2::kControllerMutationReceiptMaximumFrameSize) {
         session->negotiatedFeatures &=
@@ -1153,7 +1193,8 @@ Result DeviceRuntime::handleHello(
             responseTarget(rx),
             bbp2::FlagIsResponse,
             frame.header.sequence,
-            packetSize);
+            packetSize,
+            session->negotiatedFeatures);
         if (!result) return result;
     }
     session->helloSent = true;
@@ -1922,12 +1963,20 @@ Result DeviceRuntime::sendHello(
     const SendTarget& target,
     uint8_t flags,
     uint16_t sequence,
-    uint16_t maxBlePacketSize) {
+    uint16_t maxBlePacketSize,
+    uint32_t localTaskFeatures) {
     bbp2::HelloBody hello;
     hello.role = bbp2::PeerRole::Device;
     hello.versions[0] = bbp2::kVersion;
     hello.versionCount = 1;
     hello.features = transportFeatures(target.transportId);
+    // Local task capabilities are per-peer opt-ins, not blanket transport ads.
+    // Unsolicited Hello has no negotiated task mask. Cloud 25/26 is unchanged.
+    if (localTransport(target.transportId) && !cloudTransport(target.transportId)) {
+        const uint32_t optionalTasks = bbp2::FeatureTaskManagement | bbp2::FeatureAdminBleTaskDeviceProof | bbp2::FeatureAdminBleTaskTypedGrant;
+        hello.features = (hello.features & ~optionalTasks) |
+            (hello.features & localTaskFeatures & optionalTasks);
+    }
     IAuthorizationProvider* authorizationProvider =
         transports_.accessAt(target.transportId).authorization;
     hello.maxFrameSize = config_.maxFrameSize;

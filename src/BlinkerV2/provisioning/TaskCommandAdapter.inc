@@ -22,25 +22,32 @@ TaskCommandAdapter::TaskCommandAdapter(TaskManagementSession& session, TaskAutho
       source_(), channel_(0U), active_(false), started_(false), busy_(false) {}
 
 void TaskCommandAdapter::cancel() { session_.cancel(); active_ = false; }
-void TaskCommandAdapter::stop() { started_ = false; cancel(); }
+void TaskCommandAdapter::stop() { started_ = false; cancel(); session_.clearListSnapshot(); }
 void TaskCommandAdapter::poll() { session_.poll(); if (!session_.pending()) active_ = false; }
-bool TaskCommandAdapter::matches(const TaskCommandSource& source) const {
-    return active_ && source.generation == source_.generation && source.session == source_.session &&
+bool TaskCommandAdapter::sameSource(const TaskCommandSource& source) const {
+    return source.generation == source_.generation && source.session == source_.session &&
         source.transport == source_.transport && source.role == source_.role &&
         source.peerKind == source_.peerKind && source.routed == source_.routed &&
         constantTimeEqual(ByteView(source.peerId, 16U), ByteView(source_.peerId, 16U));
 }
-void TaskCommandAdapter::disconnect(const TaskCommandSource& source) { if (matches(source)) cancel(); }
-void TaskCommandAdapter::disconnectTransport(uint8_t transport, uint32_t generation) {
-    if (active_ && source_.transport == transport && source_.generation == generation) cancel();
+bool TaskCommandAdapter::matches(const TaskCommandSource& source) const { return active_ && sameSource(source); }
+void TaskCommandAdapter::disconnect(const TaskCommandSource& source) {
+    if (sameSource(source)) { cancel(); session_.clearListSnapshot(); }
 }
-void TaskCommandAdapter::invalidateRoots() { cancel(); authority_.invalidate(); }
+void TaskCommandAdapter::disconnectTransport(uint8_t transport, uint32_t generation) {
+    if (source_.transport == transport && source_.generation == generation) {
+        cancel();
+        session_.clearListSnapshot();
+    }
+}
+void TaskCommandAdapter::invalidateRoots() { cancel(); session_.clearListSnapshot(); authority_.invalidate(); }
 void TaskCommandAdapter::retire() { stop(); authority_.retire(); engine_.retire(); }
 
 Result TaskCommandAdapter::refreshRoots() {
     if (busy_) return Result::failure(ErrorCode::WouldBlock);
     task_adapter_detail::Guard guard(busy_);
     cancel();
+    session_.clearListSnapshot();
     Result result = authority_.refresh(instance_, roots_);
     if (result && engine_.state() != TaskEngineState::Empty) {
         result = authority_.restore(engine_);
@@ -70,6 +77,36 @@ Result TaskCommandAdapter::serviceConfirmation(ByteView exactResult, uint16_t se
     if (result && (!started_ || generation != authority_.generation())) result = Result::failure(ErrorCode::AuthenticationRequired);
     if (!result && token.data != nullptr) secureZero(token);
     return result;
+}
+
+Result TaskCommandAdapter::receiveAdminCommitWithDeviceProof(const TaskCommandSource& source,
+ ByteView grant, ByteView binding, MutableByteSpan output, ByteView& response, MutableByteSpan proofOut, ByteView& proof) {
+ response=ByteView(); proof=ByteView();
+ if(output.data) secureZero(output);
+ if(proofOut.data) secureZero(proofOut);
+#if !BLINKER_ENABLE_ADMIN_BLE_TASK_DEVICE_PROOF
+ (void)source; (void)grant; (void)binding;
+ if(output.data) secureZero(output); if(proofOut.data) secureZero(proofOut);
+ return Result::failure(ErrorCode::AuthenticationRequired);
+#else
+ if(busy_) return Result::failure(ErrorCode::WouldBlock);
+ if(!started_ || !task_adapter_detail::valid(source) || source.routed || source.role!=TaskResultKey::Admin || !matches(source))
+  return Result::failure(ErrorCode::AuthenticationRequired);
+ if(!output.data || output.size<kTaskManagementResultMaxSize || !proofOut.data || proofOut.size<138U || (binding.data==nullptr || binding.size!=16U))
+  return Result::failure(ErrorCode::InvalidArgument);
+ poll();
+ if(!matches(source)) return Result::failure(ErrorCode::AuthenticationRequired);
+ task_adapter_detail::Guard guard(busy_);
+ const uint32_t generation=authority_.generation();
+ TaskManagementChallenge context; TaskManagementResult value;
+ Result r=session_.commit(channel_,grant,value,&context);
+ if(r && (!active_ || !started_ || !sameSource(source) || generation!=authority_.generation())) r=Result::failure(ErrorCode::AuthenticationRequired);
+ if(r) r=TaskCombinedReceipt::encode(instance_,roots_,context,value,binding,output,response,proofOut,proof);
+ if(r && (!active_ || !started_ || !sameSource(source) || generation!=authority_.generation())) r=Result::failure(ErrorCode::AuthenticationRequired);
+ cancel();
+ if(!r) { secureZero(output); secureZero(proofOut); response=ByteView(); proof=ByteView(); }
+ return r;
+#endif
 }
 
 Result TaskCommandAdapter::receive(const TaskCommandSource& source, TaskCommand command, ByteView body,
@@ -124,6 +161,12 @@ Result TaskCommandAdapter::receive(const TaskCommandSource& source, TaskCommand 
             if (result) result = session_.prepareRetirement(channel_, request, command == TaskCommand::RetirementRead, context);
         }
         if (result && (!active_ || !started_)) result = Result::failure(ErrorCode::AuthenticationRequired);
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+        // Source is trusted carrier metadata. The mode is fixed into the
+        // original private pending/channel before publishing its challenge.
+        if (result && source_.role == TaskResultKey::Admin)
+            result = session_.bindTypedGrant(channel_);
+#endif
         if (result) result = encodeTaskManagementChallenge(context, output, response);
         if (!result) cancel();
     }
