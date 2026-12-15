@@ -6,6 +6,20 @@
 // Stock source is closed; enabling a Sketch cannot invent production defaults.
 #include "../../runtime/AdminBleTaskConfig.h"
 
+#if defined(BLINKER_INTERNAL_ESP8266_TASKS)
+#if BLINKER_INTERNAL_ESP8266_TASKS != 1 || !defined(ARDUINO_ARCH_ESP8266) || \
+    !defined(BLINKER_ENABLE_TASKS) || BLINKER_ENABLE_TASKS != 1 || \
+    !defined(BLINKER_TASK_CAPACITY) || BLINKER_TASK_CAPACITY != 4 || \
+    !defined(BLINKER_OFFICIAL_CLOUD_SESSION_TLS) || BLINKER_OFFICIAL_CLOUD_SESSION_TLS != 1 || \
+    !defined(BLINKER_OFFICIAL_MQTT_TLS) || BLINKER_OFFICIAL_MQTT_TLS != 1 || \
+    !defined(BLINKER_TASK_WINDOW_MS) || BLINKER_TASK_WINDOW_MS != 60000 || \
+    !defined(BLINKER_TASK_WRITES) || BLINKER_TASK_WRITES != 10 || \
+    !defined(BLINKER_TASK_MIN_START_MS) || BLINKER_TASK_MIN_START_MS != 30000 || \
+    !defined(BLINKER_TASK_MAX_COMMIT_MS) || BLINKER_TASK_MAX_COMMIT_MS != 100
+#error "ESP8266 reference requires exact Tasks4/TLS/storage policy"
+#endif
+#endif
+
 #ifndef BLINKER_TASK_CAPACITY
 #define BLINKER_TASK_CAPACITY 0
 #endif

@@ -560,3 +560,8 @@ blinker_test(blinker_uno_secure_carrier_tests test_uno_secure_carrier_main.cpp)
 add_test(NAME blinker_uno_secure_carrier_tests COMMAND blinker_uno_secure_carrier_tests)
 add_test(NAME blinker_uno_wifi_admin_tests COMMAND blinker_uno_wifi_admin_tests
     ${CMAKE_CURRENT_SOURCE_DIR}/../golden/uno_wifi_admin_v1.properties)
+
+blinker_test(blinker_esp8266_task_storage_tests
+    ../internal/esp8266_task_reference/storage.cpp)
+target_compile_features(blinker_esp8266_task_storage_tests PRIVATE cxx_std_17)
+add_test(NAME blinker_esp8266_task_storage_tests COMMAND blinker_esp8266_task_storage_tests)

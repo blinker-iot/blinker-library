@@ -15,6 +15,8 @@ struct EntryProfile<First, Rest...> : WifiEntryProfile {};
 
 #if defined(ARDUINO_ARCH_ESP32)
 #include "BlinkerV2/arduino/platform/esp32/Esp32WiFiProduct.h"
+#elif defined(ARDUINO_ARCH_ESP8266)
+#include "BlinkerV2/arduino/platform/esp8266/Esp8266WiFiProduct.h"
 #elif defined(ARDUINO_ARCH_RENESAS_UNO) || \
       defined(ARDUINO_ARCH_RENESAS)
 #include "BlinkerV2/arduino/platform/uno_r4/UnoR4WiFiProduct.h"

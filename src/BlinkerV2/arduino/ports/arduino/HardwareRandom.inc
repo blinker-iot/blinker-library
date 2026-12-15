@@ -1,6 +1,19 @@
 #include "HardwareRandom.h" // Shared by supported Arduino platform ports.
 
-#if defined(ARDUINO_ARCH_ESP32)
+#if defined(ARDUINO_ARCH_ESP8266)
+extern "C" {
+#include <osapi.h>
+}
+namespace blinker {
+Result PlatformHardwareRandom::fill(MutableByteSpan output) {
+    if (output.data == nullptr && output.size != 0U)
+        return Result::failure(ErrorCode::InvalidArgument);
+    if (output.size != 0U && os_get_random(output.data, output.size) != 0)
+        return Result::failure(ErrorCode::InternalError);
+    return Result::success();
+}
+}
+#elif defined(ARDUINO_ARCH_ESP32)
 
 #include <esp_random.h>
 
