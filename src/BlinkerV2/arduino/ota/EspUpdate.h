@@ -2,6 +2,7 @@
 #define BLINKER_ARDUINO_OTA_ESP_UPDATE_H
 
 #include <Arduino.h>
+#include "EspOtaSafety.h"
 #if defined(ARDUINO_ARCH_ESP32)
 #include <Update.h>
 #include <esp_ota_ops.h>
@@ -9,6 +10,7 @@
 #include <mbedtls/pk.h>
 #elif defined(ARDUINO_ARCH_ESP8266)
 #include <Updater.h>
+#include <flash_hal.h>
 #include <StackThunk.h>
 #include <eboot_command.h>
 extern "C" {
@@ -32,12 +34,25 @@ public:
         const esp_partition_t* running = esp_ota_get_running_partition();
         const esp_partition_t* boot = esp_ota_get_boot_partition();
         const esp_partition_t* slot = esp_ota_get_next_update_partition(nullptr);
+        const esp_partition_t* metadata = esp_partition_find_first(
+            ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
         if (!running || !boot || !slot || running->address != boot->address ||
-            slot->address == running->address || slot->type != ESP_PARTITION_TYPE_APP) return 0;
+            slot->address == running->address || slot->type != ESP_PARTITION_TYPE_APP ||
+            slot->subtype < ESP_PARTITION_SUBTYPE_APP_OTA_MIN ||
+            slot->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_MAX ||
+            !metadata || metadata->erase_size < 4096 || metadata->size / metadata->erase_size < 2) return 0;
+        // Boot selection may fall back to the first app on corrupt otadata.
+        // No record is normal only for factory or an initial OTA_0 image.
+        const bool factory = running->subtype == ESP_PARTITION_SUBTYPE_APP_FACTORY;
         esp_ota_img_states_t state;
-        if (esp_ota_get_state_partition(running, &state) == ESP_OK &&
-            (state == ESP_OTA_IMG_PENDING_VERIFY || state == ESP_OTA_IMG_NEW)) return 0;
-        return slot->size;
+        const esp_err_t query = factory ? ESP_ERR_NOT_FOUND : esp_ota_get_state_partition(running, &state);
+        if (query == ESP_OK)
+            return state == ESP_OTA_IMG_VALID || state == ESP_OTA_IMG_UNDEFINED ? slot->size : 0;
+        if (query != ESP_ERR_NOT_FOUND || (!factory && running->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_0))
+            return 0;
+        return cleanOtaRecords(metadata->erase_size, [metadata](uint32_t at, uint8_t* data, size_t n) {
+            return esp_partition_read(metadata, at, data, n) == ESP_OK;
+        }) ? slot->size : 0;
     }
 
     bool matches(const uint8_t* header) const {
@@ -64,10 +79,10 @@ public:
     uint32_t capacity() const {
         eboot_command cmd = {};
         if (eboot_command_read(&cmd) == 0 && cmd.action == ACTION_COPY_RAW) return 0;
-        const uint32_t free = ESP.getFreeSketchSpace();
         // The linker reserves the filesystem, task sectors and EEPROM above
         // this space. Do not use this adapter for custom in-gap data sectors.
-        return free > ESP.getFlashChipRealSize() ? 0 : (free & ~uint32_t(4095));
+        return staging8266(ESP.getSketchSize(), FS_PHYS_ADDR, ESP.getFlashChipRealSize(),
+                           ESP.getFlashChipSize(), ESP.getFreeSketchSpace());
     }
 
     bool matches(const uint8_t* header) const {
@@ -92,7 +107,8 @@ public:
     bool begin(uint32_t length) {
         if (Update.isRunning() || length > capacity()) return false;
 #if defined(ARDUINO_ARCH_ESP8266)
-        if (ESP.getMaxFreeBlockSize() < 5120) return false;
+        if (length < 4128 || (length & 15U) || ESP.getMaxFreeBlockSize() < 5120) return false;
+        sketch_.reset(length);
         sleep_ = wifi_get_sleep_type();
 #endif
         if (Update.begin(length, U_FLASH)) return true;
@@ -101,6 +117,9 @@ public:
     }
 
     bool write(uint8_t* data, size_t count) {
+#if defined(ARDUINO_ARCH_ESP8266)
+        if (!sketch_.consume(data, count)) return false;
+#endif
         return Update.write(data, count) == count && !Update.hasError();
     }
 
@@ -131,6 +150,7 @@ private:
     }
 #if defined(ARDUINO_ARCH_ESP8266)
     sleep_type_t sleep_ = NONE_SLEEP_T;
+    Sketch8266 sketch_;
 #endif
 };
 

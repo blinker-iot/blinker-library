@@ -11,6 +11,7 @@ template<class Transport, class Engine>
 class MaintenanceWindow {
 public:
     explicit MaintenanceWindow(uint16_t port = 3233) : transport_(port) {}
+    ~MaintenanceWindow() { cancel(); }
     MaintenanceWindow(const MaintenanceWindow&) = delete;
     MaintenanceWindow& operator=(const MaintenanceWindow&) = delete;
 

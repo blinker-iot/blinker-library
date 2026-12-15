@@ -1,9 +1,12 @@
 #include <BlinkerV2/arduino/ota/SignedReceiver.h>
 #include <BlinkerV2/arduino/ota/MaintenanceWindow.h>
+#include <BlinkerV2/arduino/ota/EspOtaSafety.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <vector>
 
 namespace {
@@ -207,6 +210,97 @@ void uncertainCommit() {
     }
 }
 
+void stationLifetime() {
+    Fixture f;
+    const size_t stops = Station::serverCloses, closes = Station::clientCloses;
+    Station::connected = Station::waiting = Station::listenerOk = true;
+    {
+        ota::detail::MaintenanceWindow<Station,Receiver> window;
+        CHECK(window.arm(f.policy, 0));
+    }
+    CHECK(Station::serverCloses == stops + 1 && Station::clientCloses == closes);
+    {
+        ota::detail::MaintenanceWindow<Station,Receiver> window;
+        CHECK(window.arm(f.policy, 0));
+        Station::group = f.stream;
+        Station::group.chunk = 1024;
+        for (int i=0; i<4; ++i) window.poll(1);
+        CHECK(Port::begins == 1 && window.active());
+    }
+    CHECK(Station::serverCloses == stops + 2 && Station::clientCloses == closes + 1);
+    CHECK(Port::aborts == 1 && !Port::commits);
+
+    struct Pending {
+        int* closed;
+        void stop(unsigned timeout) { CHECK(timeout == 1); ++*closed; }
+    };
+    struct Server {
+        bool accepting = true;
+        int pending = 3, closed = 0;
+        void stop() { accepting = false; }
+        bool hasClient() { CHECK(!accepting); return pending > 0; }
+        Pending accept() { CHECK(!accepting && pending > 0); --pending; return {&closed}; }
+    } server;
+    ota::detail::stopAndDrain8266(server);
+    CHECK(!server.accepting && !server.pending && server.closed == 3);
+    ota::detail::stopAndDrain8266(server);
+    CHECK(server.closed == 3);
+}
+
+bool valid8266(const Bytes& data, size_t chunk) {
+    ota::detail::Sketch8266 check;
+    check.reset(uint32_t(data.size()));
+    for (size_t pos=0; pos<data.size(); pos+=chunk)
+        if (!check.consume(data.data()+pos, std::min(chunk, data.size()-pos))) return false;
+    return !data.empty();
+}
+
+void layoutIntegrity() {
+    using ota::detail::staging8266;
+    CHECK(staging8266(530512, 0x200000, 0x400000, 0x400000, 1564672) == 1564672);
+    CHECK(staging8266(511168, 0xeb000, 0x100000, 0x100000, 450560) == 450560);
+    CHECK(!staging8266(0, 0x200000, 0x400000, 0x400000, 0x200000)); // failed SPI read
+    CHECK(!staging8266(530512, 0x200000, 0x400000, 0x400000, 0x200000));
+    CHECK(!staging8266(530512, 0x200000, 0x100000, 0x400000, 1564672));
+    CHECK(!staging8266(530512, 0x200000, 0x400000, 0x100000, 1564672));
+    CHECK(!staging8266(0x200001, 0x200000, 0x400000, 0x400000, 0xfffff000U));
+    CHECK(!staging8266(530512, 0x200001, 0x400000, 0x400000, 1564673));
+    CHECK(!staging8266(0xffffffffU, 0x200000, 0x400000, 0x400000, 0x200000));
+
+    // Exercise the size/CRC fields in isolation. Reference CRC from Core
+    // 3.1.2 elf2bin.py crc8266() with the eight placeholder bytes cleared.
+    Bytes raw(4128, 0);
+    raw[0] = raw[4096] = 0xe9;
+    raw[1] = raw[4097] = 1;
+    const uint8_t fields[] = {0x20,0x10,0,0,0xbb,0x40,0x6d,0x1c};
+    std::memcpy(raw.data()+4112, fields, sizeof(fields));
+    CHECK(valid8266(raw, 1) && valid8266(raw, 1024) && valid8266(raw, 53));
+    for (unsigned pos : {30U,4096U,4097U,4112U,4116U,4127U}) {
+        raw[pos] ^= 1;
+        CHECK(!valid8266(raw, 17));
+        raw[pos] ^= 1;
+    }
+    raw.resize(raw.size() + 16);
+    CHECK(!valid8266(raw, 1024));
+    raw.resize(4112);
+    CHECK(!valid8266(raw, 1));
+
+    // A missing otadata record is only safe if both sectors are readable
+    // and both selection records are pristine.
+    for (unsigned mode=0; mode<4; ++mode) {
+        unsigned reads = 0;
+        auto read = [&](uint32_t at, uint8_t* p, size_t n) {
+            CHECK(at == 4096*reads && n == 32);
+            ++reads;
+            std::memset(p, 0xff, n);
+            if ((mode == 1 && !at) || (mode == 2 && at)) p[31] = 0;
+            return mode != 3 || !at;
+        };
+        CHECK(ota::detail::cleanOtaRecords(4096, read) == (mode == 0));
+        if (mode == 0) CHECK(reads == 2);
+    }
+}
+
 void rejectBeforeFlash() {
     struct Mutation { size_t index; uint8_t value; State reason; };
     const Mutation cases[] = {
@@ -295,9 +389,19 @@ void failedFrames() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     wifiMaintenanceWindow();
     uncertainCommit();
+    stationLifetime();
+    layoutIntegrity();
+    for (int i=1; i<argc; ++i) {
+        std::ifstream file(argv[i], std::ios::binary);
+        CHECK(file.is_open());
+        Bytes image((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        CHECK(valid8266(image, 1024) && valid8266(image, 37));
+        image.back() ^= 1;
+        CHECK(!valid8266(image, 1024));
+    }
     rejectBeforeFlash();
     successfulFrames();
     failedFrames();

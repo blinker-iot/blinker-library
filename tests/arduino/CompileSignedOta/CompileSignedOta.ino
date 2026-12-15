@@ -30,7 +30,7 @@ void loop() {
         if (!ota.active()) Serial.println(ota.state() == blinker::ota::State::Staged
             ? "OTA staged. Check the target before reboot." : "OTA window closed.");
     } else if (blinker::ota::configured(otaPolicy)) {
-#if defined(BLINKER_OTA_ONCE_AT_CONNECT)
+#if defined(BLINKER_OTA_ONCE_AT_CONNECT) && BLINKER_OTA_ONCE_AT_CONNECT == 1
         static bool attempted = false;
         static uint32_t lastCheck = 0;
         if (!attempted && uint32_t(now - lastCheck) >= 1000U) {

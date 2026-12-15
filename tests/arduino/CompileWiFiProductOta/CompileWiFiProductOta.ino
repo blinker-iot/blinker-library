@@ -31,7 +31,7 @@ void setup() {
 
 void loop() {
     Blinker.run();
-#if defined(BLINKER_OTA_ONCE_AT_CONNECT)
+#if defined(BLINKER_OTA_ONCE_AT_CONNECT) && BLINKER_OTA_ONCE_AT_CONNECT == 1
     // Optional isolated-lab trigger, once per boot, without a serial port.
     static bool attempted = false;
     static uint32_t lastCheck = 0;
