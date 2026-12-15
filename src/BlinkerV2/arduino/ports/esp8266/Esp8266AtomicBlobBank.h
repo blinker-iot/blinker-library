@@ -1,0 +1,70 @@
+#ifndef BLINKER_ESP8266_ATOMIC_BLOB_BANK_H
+#define BLINKER_ESP8266_ATOMIC_BLOB_BANK_H
+#include "Esp8266AtomicBank.h"
+#include "../../../identity/DeviceInstanceIdStore.h"
+#include "../../../provisioning/WifiCredentialStore.h"
+namespace blinker {
+// Caller reads the ORIGINAL 1024 EEPROM bytes without modification. Migration
+// is explicit and requires a previously admitted empty destination bank.
+class Esp8266AtomicBlobBank {
+ class View:public IAtomicBlobStore {
+  Esp8266AtomicBlobBank& b;size_t id;
+ public:View(Esp8266AtomicBlobBank& bank,size_t i):b(bank),id(i){}
+  Result load(MutableByteSpan o,size_t& n)override{return b.load(id,o,n);}
+  Result replace(ByteView v)override{return b.update(id,v,false);}
+  Result clear()override{return b.update(id,ByteView(),true);}
+  StorageProtection protection()const override{return StorageProtection::PlainFlash;}
+ };
+ Esp8266AtomicBank& bank_;alignas(4) uint8_t image_[1024];bool ready_,failed_;
+ View instance_,selector_,profile0_,profile1_;
+ static uint16_t u16(const uint8_t*p){return uint16_t(p[0])|uint16_t(p[1])<<8;}
+ static uint32_t u32(const uint8_t*p){return uint32_t(p[0])|uint32_t(p[1])<<8|uint32_t(p[2])<<16|uint32_t(p[3])<<24;}
+ static void put(uint8_t*p,uint32_t n){for(unsigned i=0;i<4;++i)p[i]=uint8_t(n>>(8*i));}
+ static size_t cap(size_t id){return id==0?DeviceInstanceIdStore::serializedSize:id==1?WifiCredentialStore::serializedSelectorSize:WifiCredentialStore::serializedProfileSize;}
+ static size_t offset(size_t id){size_t n=0;for(size_t i=0;i<id;++i)n+=2*(16+cap(i));return n;}
+ static bool blank(const uint8_t*p,size_t n){for(size_t i=0;i<n;++i)if(p[i]!=255)return false;return true;}
+ bool valid(size_t id,const uint8_t*p)const{
+  size_t n=u16(p+8);return p[0]==0xb2&&p[1]==0xe6&&p[2]==1&&u32(p+4)>0&&p[10]==0&&p[11]==0&&
+   ((p[3]==2&&n==0&&u32(p+12)==0)||(p[3]==1&&n==cap(id)&&u32(p+12)==computeCrc32(ByteView(p+16,n))));
+ }
+ Result select(size_t id,const uint8_t*& p)const{
+  const uint8_t*a=image_+offset(id),*b=a+16+cap(id);bool x=valid(id,a),y=valid(id,b);p=nullptr;
+  if(!x&&!y)return Result::failure(blank(a,2*(16+cap(id)))?ErrorCode::NotFound:ErrorCode::InvalidEncoding);
+  if(x&&y&&u32(a+4)==u32(b+4)&&memcmp(a,b,16+cap(id)))return Result::failure(ErrorCode::InvalidEncoding);
+  p=y&&(!x||int32_t(u32(b+4)-u32(a+4))>0)?b:a;return Result::success();
+ }
+ Result validate()const{for(size_t i=0;i<4;++i){const uint8_t*p;Result r=select(i,p);if(!r&&(i==0||r.code()!=ErrorCode::NotFound))return Result::failure(ErrorCode::InvalidEncoding);}return Result::success();}
+ Result validateLogical(){
+  Result r=validate();if(!r)return r;
+  const bool previous=ready_;ready_=true;
+  DeviceInstanceId id;DeviceInstanceIdStore ids(instance_);r=ids.load(id);
+  WifiCredentialStoreConfig config;config.allowPlainFlash=true;
+  WifiCredentialStore wifi(selector_,profile0_,profile1_,config);WifiCredentialProfile profile;
+  if(r)r=wifi.begin();if(r)r=wifi.load(profile);
+  clearWifiCredentialProfile(profile);wifi.end();ready_=previous;return r;
+ }
+ Result load(size_t id,MutableByteSpan o,size_t& n){n=0;if(!ready_||failed_)return Result::failure(ErrorCode::NotConfigured);const uint8_t*p;Result r=select(id,p);if(!r)return r;if(p[3]==2)return Result::failure(ErrorCode::NotFound);n=u16(p+8);if(!o.data||o.size<n){n=0;return Result::failure(ErrorCode::BufferTooSmall);}memcpy(o.data,p+16,n);return Result::success();}
+ Result update(size_t id,ByteView value,bool clear){
+  if(!ready_||failed_)return Result::failure(ErrorCode::NotConfigured);
+  if((!clear&&(!value.data||!value.size))||(!clear&&value.size!=cap(id)))return Result::failure(ErrorCode::InvalidArgument);
+  const uint8_t*old;Result r=select(id,old);if(!r&&r.code()!=ErrorCode::NotFound)return r;
+  uint32_t gen=old?u32(old+4):0;if(gen==0xffffffffU)return Result::failure(ErrorCode::StateConflict);
+  uint8_t*a=image_+offset(id),*p=old==a?a+16+cap(id):a;memset(p,255,16+cap(id));p[0]=0xb2;p[1]=0xe6;p[2]=1;p[3]=clear?2:1;put(p+4,gen+1);p[8]=uint8_t(value.size);p[9]=uint8_t(value.size>>8);p[10]=p[11]=0;put(p+12,clear?0:computeCrc32(value));if(value.size)memcpy(p+16,value.data,value.size);
+  failed_=true;r=bank_.replace(ByteView(image_,sizeof image_));if(r)failed_=false;return r;
+ }
+public:
+ explicit Esp8266AtomicBlobBank(Esp8266AtomicBank& bank):bank_(bank),image_(),ready_(false),failed_(false),instance_(*this,0),selector_(*this,1),profile0_(*this,2),profile1_(*this,3){}
+ Result begin(){if(failed_)return Result::failure(ErrorCode::StateConflict);if(ready_)return Result::success();size_t n=0;Result r=bank_.load(MutableByteSpan(image_,1024),n);if(!r)return r;if(n!=1024)return Result::failure(ErrorCode::InvalidEncoding);r=validate();if(r)ready_=true;return r;}
+ Result migrateLegacySnapshot(ByteView original){
+  if(ready_||failed_||!original.data||original.size!=1024)return Result::failure(ErrorCode::InvalidArgument);
+  size_t n=0;Result r=bank_.load(MutableByteSpan(image_,1024),n);if(r||r.code()!=ErrorCode::NotFound)return Result::failure(ErrorCode::StateConflict);
+  memcpy(image_,original.data,1024);r=validateLogical();if(!r)return r;failed_=true;r=bank_.replace(ByteView(image_,1024));if(!r)return r;
+  n=0;r=bank_.load(MutableByteSpan(image_,1024),n);if(!r||n!=1024||memcmp(image_,original.data,1024))return Result::failure(ErrorCode::InvalidEncoding);
+  failed_=false;ready_=true;return Result::success();
+ }
+ Esp8266AtomicBlobBank(const Esp8266AtomicBlobBank&)=delete;
+ Esp8266AtomicBlobBank& operator=(const Esp8266AtomicBlobBank&)=delete;
+ IAtomicBlobStore& deviceInstanceBlob(){return instance_;}IAtomicBlobStore& wifiSelectorBlob(){return selector_;}IAtomicBlobStore& wifiSlot0Blob(){return profile0_;}IAtomicBlobStore& wifiSlot1Blob(){return profile1_;}
+};
+}
+#endif

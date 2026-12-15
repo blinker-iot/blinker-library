@@ -81,7 +81,18 @@ Esp8266EepromBlobBank::Esp8266EepromBlobBank()
       wifiSlot1_(*this, BlobWifiSlot1),
       opened_(false) {}
 
+bool Esp8266EepromBlobBank::usesIndependentAtomicBank() const {
+#if defined(BLINKER_ESP8266_ATOMIC_STORAGE_LAYOUT_HEADER)
+    return true;
+#else
+    return false;
+#endif
+}
+
 Result Esp8266EepromBlobBank::begin() {
+#if defined(BLINKER_ESP8266_ATOMIC_STORAGE_LAYOUT_HEADER)
+    return esp8266SelectedAtomicStorage().begin();
+#endif
     if (opened_) return Result::success();
     EEPROM.begin(kEepromSize);
     opened_ = true;
@@ -89,24 +100,39 @@ Result Esp8266EepromBlobBank::begin() {
 }
 
 void Esp8266EepromBlobBank::end() {
+#if defined(BLINKER_ESP8266_ATOMIC_STORAGE_LAYOUT_HEADER)
+    esp8266SelectedAtomicStorage().end(); return;
+#endif
     if (!opened_) return;
     EEPROM.end();
     opened_ = false;
 }
 
 IAtomicBlobStore& Esp8266EepromBlobBank::deviceInstanceBlob() {
+#if defined(BLINKER_ESP8266_ATOMIC_STORAGE_LAYOUT_HEADER)
+    return esp8266SelectedAtomicStorage().deviceInstanceBlob();
+#endif
     return deviceInstance_;
 }
 
 IAtomicBlobStore& Esp8266EepromBlobBank::wifiSelectorBlob() {
+#if defined(BLINKER_ESP8266_ATOMIC_STORAGE_LAYOUT_HEADER)
+    return esp8266SelectedAtomicStorage().wifiSelectorBlob();
+#endif
     return wifiSelector_;
 }
 
 IAtomicBlobStore& Esp8266EepromBlobBank::wifiSlot0Blob() {
+#if defined(BLINKER_ESP8266_ATOMIC_STORAGE_LAYOUT_HEADER)
+    return esp8266SelectedAtomicStorage().wifiSlot0Blob();
+#endif
     return wifiSlot0_;
 }
 
 IAtomicBlobStore& Esp8266EepromBlobBank::wifiSlot1Blob() {
+#if defined(BLINKER_ESP8266_ATOMIC_STORAGE_LAYOUT_HEADER)
+    return esp8266SelectedAtomicStorage().wifiSlot1Blob();
+#endif
     return wifiSlot1_;
 }
 

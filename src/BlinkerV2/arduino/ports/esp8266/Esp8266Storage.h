@@ -5,6 +5,10 @@
 #error "Esp8266Storage requires an ESP8266 Arduino target"
 #endif
 
+#if defined(BLINKER_ESP8266_ATOMIC_STORAGE_LAYOUT_HEADER)
+#include BLINKER_ESP8266_ATOMIC_STORAGE_LAYOUT_HEADER
+#endif
+
 #include <BlinkerV2/identity/DeviceInstanceIdStore.h>
 #include <BlinkerV2/interface/IAtomicBlobStore.h>
 #include <BlinkerV2/provisioning/WifiCredentialStore.h>
@@ -17,6 +21,7 @@ class Esp8266EepromBlobBank {
 public:
     Esp8266EepromBlobBank();
 
+    bool usesIndependentAtomicBank() const;
     Result begin();
     void end();
 

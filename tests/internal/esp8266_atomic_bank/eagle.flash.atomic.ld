@@ -1,0 +1,11 @@
+/* New empty-media reference only. Old FS must never be reused. */
+MEMORY { dport0_0_seg : org  =  0x3FF00000, len  =  0x10
+ dram0_0_seg : org  =  0x3FFE8000, len  =  0x14000
+ irom0_0_seg : org  =  0x40201010, len  =  0xe9ff0 }
+PROVIDE ( _FS_start = 0x402EB000 ); PROVIDE ( _FS_end = 0x402F7000 );
+PROVIDE ( _FS_page = 0x100 ); PROVIDE ( _FS_block = 0x1000 );
+PROVIDE ( _SPIFFS_start = 0x402EB000 ); PROVIDE ( _SPIFFS_end = 0x402F7000 );
+PROVIDE ( _SPIFFS_page = 0x100 ); PROVIDE ( _SPIFFS_block = 0x1000 );
+PROVIDE ( _blinker_task_slot0 = 0x402F9000 ); PROVIDE ( _blinker_task_slot1 = 0x402FA000 );
+PROVIDE ( _EEPROM_start = 0x402FB000 );
+INCLUDE "local.eagle.app.v6.common.ld"

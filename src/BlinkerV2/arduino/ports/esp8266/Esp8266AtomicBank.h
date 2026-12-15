@@ -25,6 +25,8 @@ public:
  enum:size_t { sectorSize=4096,maximumSnapshotSize=1024,recordSize=maximumSnapshotSize+20 };
  Esp8266AtomicBank(IEsp8266TaskFlash& flash,Esp8266AtomicBankLayout layout)
  :flash_(flash),layout_(layout),a_(),b_(),encoded_(),busy_(false),failed_(false){}
+ Esp8266AtomicBank(const Esp8266AtomicBank&)=delete;
+ Esp8266AtomicBank& operator=(const Esp8266AtomicBank&)=delete;
  Result load(MutableByteSpan output,size_t& written)override{
   written=0;Guard g(*this);if(!g.ok)return fail(ErrorCode::StateConflict);
   int selected=-1;uint32_t generation=0;size_t length=0;Result r=select(selected,generation,length);
