@@ -26,15 +26,19 @@ void interruptedCountdown(){
  fake_preferences::reset();Env e;Target t;
  {Boot b(e,t);CHECK(b.engine.begin().code()==ErrorCode::NotFound);CHECK(b.engine.initializeVerified(testAuthority()).code()==ErrorCode::WouldBlock);e.advance(100);CHECK(b.engine.initializeVerified(testAuthority()));b.mutate(create());b.mutate(start());e.advance(400);CHECK(b.at().progress==TaskProgress::CountdownArmed);CHECK(t.calls==0);}
  fake_preferences::reboot();e.now=0;e.trusted=false;
- {Boot b(e,t);CHECK(b.engine.begin());CHECK(b.at().progress==TaskProgress::Interrupted);TaskPollReport r;e.advance(10000);CHECK(b.engine.poll(r));CHECK(!r.callbackInvoked);CHECK(t.calls==0);CHECK(b.at().progress==TaskProgress::Interrupted);}
+ {Boot b(e,t);CHECK(b.engine.begin());CHECK(b.at().progress==TaskProgress::Interrupted);TaskPollReport r;e.advance(10000);CHECK(b.engine.poll(r));CHECK(!r.callbackInvoked);CHECK(t.calls==0);CHECK(b.at().progress==TaskProgress::Interrupted);e.trusted=true;e.advance(10000);CHECK(b.engine.poll(r));CHECK(!r.callbackInvoked);CHECK(t.calls==0);CHECK(b.at().progress==TaskProgress::Interrupted);}
 
 }
 
 void claimedNeverReplays(){
  fake_preferences::reset();Env e;Target t;
  {Boot b(e,t);CHECK(b.engine.begin().code()==ErrorCode::NotFound);CHECK(b.engine.initializeVerified(testAuthority()).code()==ErrorCode::WouldBlock);e.advance(100);CHECK(b.engine.initializeVerified(testAuthority()));b.mutate(create());b.mutate(start());TaskSnapshotHeader h;TaskSnapshotRecord records[4];size_t count=0;CHECK(b.store.load(h,records,4,count));CHECK(count==1);records[0].progress=TaskProgress::Claimed;CHECK(b.store.replace(h,records,count));}
- fake_preferences::reboot();e.now=0;
- {Boot b(e,t);CHECK(b.engine.begin());CHECK(b.at().progress==TaskProgress::Claimed);e.advance(10000);TaskPollReport report;CHECK(b.engine.poll(report));CHECK(!report.callbackInvoked);CHECK(t.calls==0);CHECK(b.at().progress==TaskProgress::Claimed);}
+ // Unknown outcome must stay non-replayable across repeated loss/reacquisition of time.
+ for(bool trusted : {false,true}){
+  fake_preferences::reboot();e.now=0;e.trusted=trusted;
+  {Boot b(e,t);CHECK(b.engine.begin());CHECK(b.at().progress==TaskProgress::Claimed);e.advance(10000);TaskPollReport report;CHECK(b.engine.poll(report));CHECK(!report.callbackInvoked);CHECK(t.calls==0);CHECK(b.at().progress==TaskProgress::Claimed);}
+ }
+
 }
 void uncertainCreateColdRecovery(){
  for(bool applied : {false,true}){
@@ -44,4 +48,12 @@ void uncertainCreateColdRecovery(){
   {Boot b(e,t);CHECK(b.engine.begin());CHECK(b.engine.count()==(applied?1U:0U));e.advance(10000);TaskPollReport report;CHECK(b.engine.poll(report));CHECK(!report.callbackInvoked);CHECK(t.calls==0);}
  }
 }
-int main(){interruptedCountdown();claimedNeverReplays();uncertainCreateColdRecovery();std::cout<<"UNO real journal/codec/engine cold recovery: interrupted countdown, claimed no replay, before/after-commit failure\n";}
+void completedCountdownNeverRearms(){
+ fake_preferences::reset();Env e;Target t;
+ {Boot b(e,t);CHECK(b.engine.begin().code()==ErrorCode::NotFound);CHECK(b.engine.initializeVerified(testAuthority()).code()==ErrorCode::WouldBlock);e.advance(100);CHECK(b.engine.initializeVerified(testAuthority()));b.mutate(create());b.mutate(start());e.advance(1000);TaskPollReport report;CHECK(b.engine.poll(report));CHECK(report.callbackInvoked);CHECK(t.calls==1);CHECK(b.at().progress==TaskProgress::Completed);}
+ for(bool trusted : {false,true,false}){
+  fake_preferences::reboot();e.now=0;e.trusted=trusted;
+  {Boot b(e,t);CHECK(b.engine.begin());CHECK(b.at().progress==TaskProgress::Completed);e.advance(10000);TaskPollReport report;CHECK(b.engine.poll(report));CHECK(!report.callbackInvoked);CHECK(t.calls==1);CHECK(b.at().progress==TaskProgress::Completed);}
+ }
+}
+int main(){interruptedCountdown();claimedNeverReplays();uncertainCreateColdRecovery();completedCountdownNeverRearms();std::cout<<"UNO real journal/codec/engine cold recovery: interrupted countdown, claimed no replay, before/after-commit failure\n";}
