@@ -10,6 +10,7 @@ Debug/
 /.tmp-*/
 /tests/arduino/build-*/
 /tests/arduino/build/
+/tests/arduino/CompileSignedOta/LocalOtaPolicy.h
 /tests/golden/build-*/
 /tests/host/build-*/
 __pycache__/

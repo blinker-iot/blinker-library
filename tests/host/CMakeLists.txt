@@ -106,6 +106,7 @@ blinker_strict_warnings(blinker_interaction_compile)
 
 blinker_test(blinker_diagnostics_output_tests test_diagnostics_output_main.cpp)
 blinker_test(blinker_firmware_trial_proof_tests test_firmware_trial_proof_main.cpp)
+blinker_test(blinker_signed_ota_tests test_signed_ota.cpp)
 target_include_directories(blinker_diagnostics_output_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/stubs/diagnostics")
 
@@ -452,6 +453,7 @@ endforeach()
 
 add_test(NAME blinker_diagnostics_output_tests COMMAND blinker_diagnostics_output_tests)
 add_test(NAME blinker_firmware_trial_proof_tests COMMAND blinker_firmware_trial_proof_tests)
+add_test(NAME blinker_signed_ota_tests COMMAND blinker_signed_ota_tests)
 add_test(NAME blinker_initial_provisioning_intent_tests COMMAND blinker_initial_provisioning_intent_tests)
 add_test(NAME blinker_endpoint_integer_step_tests COMMAND blinker_endpoint_integer_step_tests)
 add_test(NAME blinker_wall_clock_tests COMMAND blinker_wall_clock_tests)
