@@ -67,7 +67,8 @@ Result UnoSecureCarrierParticipant::start(uno_carrier::Mode mode,ByteView instan
     Metadata m;if(r)r=metadata(f,m);
     if(r && (m.state!=State::Advertising || m.session!=0U))r=Result::failure(ErrorCode::ProtocolError);
     secureZero(MutableByteSpan(cell_,sizeof(cell_)));
-    if(!r)fail(r.code(),uncertain_);return r;
+    if(!r)fail(r.code(),uncertain_);
+    return r;
 }
 bool UnoSecureCarrierParticipant::containsResponse(ByteView v)const{
     if(!v.data || !v.size || v.size>uno_carrier::responseLimit(mode_))return false;
@@ -78,7 +79,8 @@ void UnoSecureCarrierParticipant::handleRequest(){
     uint8_t digest[32]={};
     Result r=sha256(ByteView(request_,inputSize_),MutableByteSpan(digest,32));
     if(r && !constantTimeEqual(ByteView(digest,32),ByteView(inputDigest_,32)))r=Result::failure(ErrorCode::InvalidEncoding);
-    if(r)r=live();ByteView response;
+    if(r)r=live();
+    ByteView response;
     if(r){handled_=message_;r=app_.handle(ByteView(request_,inputSize_),MutableByteSpan(workspace_,sizeof(workspace_)),
         MutableByteSpan(response_,sizeof(response_)),response);}
     secureZero(MutableByteSpan(request_,sizeof(request_)));secureZero(MutableByteSpan(workspace_,sizeof(workspace_)));
@@ -168,7 +170,8 @@ void UnoSecureCarrierParticipant::stop(){
     if(closeAttempted_){app_.endSession();running_=false;return;}
     closeAttempted_=true;
     if(openAttempted_){Frame f;Metadata m;Result r=rpc(Op::Close,ByteView(),f,true);
-        if(r)r=metadata(f,m);closed_=r.ok() && m.state==State::Closed;
+        if(r)r=metadata(f,m);
+        closed_=r.ok() && m.state==State::Closed;
         if(!closed_){uncertain_=true;if(error_==ErrorCode::Ok)error_=!r?r.code():ErrorCode::ProtocolError;}}
     app_.endSession();running_=false;
     secureZero(MutableByteSpan(request_,sizeof(request_)));secureZero(MutableByteSpan(response_,sizeof(response_)));
