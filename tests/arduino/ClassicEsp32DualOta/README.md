@@ -1,0 +1,99 @@
+# Classic ESP32 dual OTA capacity experiment
+
+Offline test fixture for a **4 MiB classic ESP32**. It uses real Wi-Fi, NimBLE,
+the dual provisioning profile, four tasks, a software power property, uptime
+and the signed OTA receiver. It has no board pin map. This fixture does not
+modify the Arduino release, default partition scheme, IDF configuration or any
+connected board. Do not install its artifacts.
+
+## Reproduce on Windows
+
+Use Node, Python 3.12 and the trusted retained classic NimBLE reference from
+2026-12-08 (recipe `9ce5cebd`, Arduino-ESP32 3.3.11, IDF 5.5.5, Xtensa GCC
+14.2). The runner takes two local directories. `$sdk` contains `gcc`,
+`build/project`, `build/library` and `build/target-short` including Ninja's
+compile database, response files and archives. `$reference` contains
+`deps/esp-idf`, the matching component sources and `tools-idf555`. Keep their
+original paths since Ninja recorded absolute paths. Use a fresh short output
+path without spaces on every run. The runner consumes trusted compiler inputs,
+so do not substitute an untrusted build tree.
+
+```powershell
+$test = 'tests/arduino/ClassicEsp32DualOta'
+python -I -B "$test/test_check.py"
+node "$test/run.cjs" --sdk "$sdk" --reference "$reference" --mode app --output "$newOutput"
+```
+
+| Mode | Recompiled inputs | Optimization |
+| --- | --- | --- |
+| `stock` | All 17 current Blinker implementation files and this main | Inherited `-Og` |
+| `app` | Same 18 inputs | `-Oz` on those C++ files |
+| `full` | All 1,724 IDF component compilation units including these 18 | `-Oz` on C and C++, assembly flags retained |
+
+The reference target keeps the 29 Blinker definitions, profile checks, TLS,
+proof and grant checks, NVS preservation and linker wrappers. The library copy
+uses current source, the pinned public server configuration from that target
+and a regenerated library identity. The runner rebuilds component archives in
+the output directory and retains their member order, including repeated
+basenames. It never rebuilds the bootloader, RF blobs, prebuilt toolchain
+libraries or generated linker scripts. This is an application rebuild against
+a fixed local SDK stage, not a clean SDK bootstrap. The control and app runs
+reuse unmodified SDK archives.
+
+The script requires a new output directory. It generates one throwaway P-256
+key in memory and a synthetic target. Only the public test policy goes into
+the image. The test sketch arms one receiver window on first Wi-Fi connection
+to retain that code in the link. A compile guard confines this behavior to
+the experimental build. The host checks the embedded key and signs/verifies
+in memory. Nothing is sent. Hashes differ across runs due to ephemeral keys.
+`profile.json` covers source, compiled count, linked symbols, image size and
+both application slots. `verification.json` records the host signature check.
+Neither receipt verifies a board boot, device signature check, live transfer,
+BLE operation, task persistence, rollback or safe migration.
+
+## Measurements
+
+These images use the same current library identity, source sketch, feature
+definitions and SDK inputs. The host verified all three with disposable keys.
+IDF rejected both 0x140000 slots for every image. The optional table passed
+the IDF size check and the independent two-slot check in every case.
+
+| Mode | Application bytes | Excess over 1.25 MiB | Free per proposed slot | Free after sector rounding |
+| --- | ---: | ---: | ---: | ---: |
+| `stock` | 1,567,264 | 256,544 | 202,208 | 200,704 |
+| `app` | 1,534,864 | 224,144 | 234,608 | 233,472 |
+| `full` | 1,413,792 | 103,072 | 355,680 | 352,256 |
+
+Size optimization alone left a 103,072-byte deficit on the original layout.
+The optional layout also fits the control build, so it does not require
+changing optimization levels. The full build changes code generation across
+IDF components and needs separate runtime and timing validation.
+
+## Layout and migration constraints
+
+| Region | Arduino 3.3.11 default offset / size | Optional offset / size |
+| --- | --- | --- |
+| NVS | 0x9000 / 0x5000 | unchanged |
+| OTA metadata | 0xe000 / 0x2000 | unchanged |
+| app0 | 0x10000 / 0x140000 | 0x10000 / 0x1b0000 |
+| app1 | 0x150000 / 0x140000 | 0x1c0000 / 0x1b0000 |
+| SPIFFS | 0x290000 / 0x160000 | 0x370000 / 0x80000 |
+| coredump | 0x3f0000 / 0x10000 | unchanged |
+
+The proposed slots are each 1,769,472 bytes. This costs 896 KiB of the default
+SPIFFS allocation, leaving 512 KiB. IDF generates the binary partition table
+and checks the app size. The independent check requires the exact table,
+checksum, classic ESP32 DIO 40 MHz 4 MiB header and room in **both** slots
+after sector rounding. These sizes apply only to this build profile. A prior
+1.90 MB image has no evidence of fit here.
+
+**Changing layouts requires a separately planned installation.** App0 overlaps
+the old app1 and the new app1 overlaps the old filesystem. Normal application
+OTA cannot perform this migration. Before any physical change, confirm board
+identity and capacity, current partition table and active slot, bootloader,
+flash encryption and secure boot requirements. Allow for any additional
+signing/padding overhead, preserve a verified full backup and recovery plan,
+check filesystem usage and migrate its data. Preserve NVS and explicitly
+handle boot selection metadata. Use an authorized board-specific installation
+plan and a separate production signing policy. This directory provides no
+flash, serial, network or deployment action.
