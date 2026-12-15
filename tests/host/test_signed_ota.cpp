@@ -98,12 +98,13 @@ struct Station {
     static bool connected, waiting, listenerOk;
     static size_t probes, opens, accepts, replies, clientCloses, serverCloses;
     static Client group;
+    static const char* lastReply;
     explicit Station(uint16_t port) { CHECK(port == 3233); }
     bool online() { ++probes; return connected; }
     bool listen() { ++opens; return listenerOk; }
     bool accept() { ++accepts; return waiting; }
     Client& client() { return group; }
-    void reply(bool staged) { CHECK(staged); ++replies; }
+    void reply(const char* reply) { lastReply = reply; ++replies; }
     void closeClient() { ++clientCloses; }
     void stop() { ++serverCloses; }
 };
@@ -111,6 +112,7 @@ bool Station::connected = false, Station::waiting = false, Station::listenerOk =
 size_t Station::probes, Station::opens, Station::accepts, Station::replies;
 size_t Station::clientCloses, Station::serverCloses;
 Client Station::group;
+const char* Station::lastReply = "";
 
 void wifiMaintenanceWindow() {
     Fixture f;
@@ -161,8 +163,48 @@ void wifiMaintenanceWindow() {
     CHECK(window.arm(f.policy, 40000));
     for (uint32_t i = 0; i < 10 && window.active(); ++i) window.poll(40001+i);
     CHECK(window.state() == State::Staged && Port::commits == 1 && Station::replies == 1);
+    CHECK(!std::strcmp(Station::lastReply, "STAGED\n"));
     CHECK(!window.active() && !window.arm(f.policy, 40012));
     CHECK(Station::clientCloses == 3 && Station::serverCloses == 4);
+}
+
+void uncertainCommit() {
+    for (bool fromGateway : {false, true}) {
+        Fixture f;
+        Port::badCommit = true;
+        const ByteView manifest(f.stream.data.data() + 1, 62);
+        if (fromGateway) {
+            CHECK(f.receiver.start(f.policy, 0, manifest, 2500));
+            f.stream.offset = 63;
+        } else CHECK(f.receiver.start(f.policy, 0));
+        CHECK(f.drain() == State::CommitFailed);
+        CHECK(!f.receiver.start(f.policy, 4100));
+        CHECK(!f.receiver.start(f.policy, 4200, manifest, 2500));
+        CHECK(!f.receiver.start(ota::Policy{}, 4300));
+        CHECK(f.receiver.cancel() == State::CommitFailed);
+        CHECK(f.receiver.poll(f.stream, 4400) == State::CommitFailed);
+        CHECK(f.receiver.releaseSequence() == 13 && f.receiver.received() == f.image.size());
+        CHECK(Port::begins == 1 && Port::commits == 1 && !Port::aborts);
+    }
+    for (bool commitFailure : {false, true}) {
+        Fixture f;
+        ota::detail::MaintenanceWindow<Station,Receiver> window;
+        Station::connected = Station::waiting = Station::listenerOk = true;
+        Station::group = f.stream;
+        Station::group.chunk = 1024;
+        if (!commitFailure) Station::group.data[0] = 0;
+        Port::badCommit = commitFailure;
+        const size_t replies = Station::replies, closes = Station::clientCloses;
+        CHECK(window.arm(f.policy, 0));
+        for (uint32_t n=1; n<20 && window.active(); ++n) window.poll(n);
+        CHECK(!window.active() && Station::replies == replies + 1 && Station::clientCloses == closes + 1);
+        CHECK(!std::strcmp(Station::lastReply, commitFailure ? "OUTCOME_UNKNOWN\n" : "NOT_STAGED\n"));
+        if (commitFailure) {
+            CHECK(!window.arm(f.policy, 20) && window.cancel() == State::CommitFailed);
+            CHECK(window.releaseSequence() == 13 && window.received() == f.image.size());
+            CHECK(Port::commits == 1 && !Port::aborts);
+        } else CHECK(!Port::begins && !Port::commits);
+    }
 }
 
 void rejectBeforeFlash() {
@@ -255,6 +297,7 @@ void failedFrames() {
 
 int main() {
     wifiMaintenanceWindow();
+    uncertainCommit();
     rejectBeforeFlash();
     successfulFrames();
     failedFrames();

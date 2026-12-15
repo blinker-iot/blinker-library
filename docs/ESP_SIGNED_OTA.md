@@ -61,6 +61,7 @@ node tools/signed-ota.cjs check --public signer.spki.der --chip esp32s3 --marker
 ## 边界和恢复
 
 - 局域网示例使用 TCP 3233，先发送 1 字节清单长度，再发清单和定长镜像。签名提供来源与完整性验证，不加密局域网内容，传输回执也不提供设备身份认证。仅限受控网络，避免将秘密嵌入固件。
+- 新版回执分为 `STAGED`、`NOT_STAGED` 和 `OUTCOME_UNKNOWN`，均以换行符结束。仅在提交前确定失败时发送 `NOT_STAGED`，投递工具将其报告为 `REJECTED`。底层提交失败时，启动槽可能已经改变。接收器保留 `CommitFailed`、原序号和字节数，并拒绝本次实例再次接收。旧版回执 `REJECTED` 无法排除提交时失败，因此投递工具也按 `OUTCOME_UNKNOWN` 处理。保留原操作、序号和镜像摘要，先核实实际运行槽和启动槽，禁止通过新建实例、重启或再次投递来消除不确定状态。
 - 清单复用网关 `firmware-trial-release.js`。前 54 字节依次为标记 8 字节、序号和长度各 4 字节大端、MAC 6 字节、SHA-256 32 字节，其后为 ECDSA P-256/SHA-256 的 DER 签名。网关已授权的 HTTP 路径可将成功响应的 X-Blinker-Firmware-Manifest 解码后和精确 Content-Length 一起传入 `start(policy, now, ByteView, contentLength)`，再轮询响应正文。账户授权、试点准入、令牌、启动证明沿用网关独立流程。此次不改变现有网关的 S3/C3 试点范围。
 - 签名、序号、MAC、布局标记、容量、镜像芯片和 Flash 规格满足后才开始写应用区。最后一块校验通过后才交给 Update，随后才调用 end(false)。失败时暂存区域可能已经部分改写。不要把本地序号当作持久防回滚计数器。需要跨重启抑制重复尝试的产品，应将 sequenceFloor 设为已运行和已持久化尝试序号中的较大者。
 - ESP32 检查非当前的 OTA 分区、启动分区一致性、未确认的镜像状态。未提供第二应用区的分区表不能直接升级。需由产品验证实际双分区布局与启动器回滚配置。ESP8266 使用当前草稿和文件系统之间的 Arduino 暂存空间，禁止在该区域自行保留业务数据。eboot 会在重启时复制应用，不提供双槽自动回滚。更新期间不要断电。

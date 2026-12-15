@@ -53,7 +53,8 @@ public:
         const State result = receiver_.poll(transport_.client(), now);
         if (!receiver_.busy()) {
             if (result != State::Disconnected && result != State::Timeout)
-                transport_.reply(result == State::Staged);
+                transport_.reply(result == State::Staged ? "STAGED\n" :
+                    result == State::CommitFailed ? "OUTCOME_UNKNOWN\n" : "NOT_STAGED\n");
             transport_.closeClient();
             close();
         }

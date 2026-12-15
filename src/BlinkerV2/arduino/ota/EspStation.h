@@ -34,9 +34,8 @@ public:
 
     // Best effort only. A slow or dead peer must not hold the product loop in
     // the default socket write retries or the ESP8266 multi-second flush.
-    void reply(bool staged) {
-        const char* text = staged ? "STAGED\n" : "REJECTED\n";
-        const size_t length = staged ? 7U : 9U;
+    void reply(const char* text) {
+        const size_t length = strlen(text);
 #if defined(ARDUINO_ARCH_ESP8266)
         if (client_.availableForWrite() < int(length)) return;
         client_.setSync(false);

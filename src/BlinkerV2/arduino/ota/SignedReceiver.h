@@ -60,7 +60,9 @@ public:
     // LAN: one unsigned byte containing the manifest length, then the signed
     // manifest and exactly the signed image length. One transfer per stream.
     bool start(const Policy& policy, uint32_t now) {
-        if (busy() || state_ == State::Staged) return false;
+        // Both start overloads share this latch. Update.end() can fail after
+        // changing boot metadata. Do not clear the evidence or retry in place.
+        if (busy() || state_ == State::Staged || state_ == State::CommitFailed) return false;
         sequence_ = received_ = length_ = 0;
         if (!configured(policy)) {
             state_ = State::InvalidPolicy;

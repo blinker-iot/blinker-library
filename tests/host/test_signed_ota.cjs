@@ -97,7 +97,10 @@ test('single LAN delivery, no network on identity failure, no replay on partial 
         assert.equal(chunks[0][0], release.manifest.length);
         assert.ok(chunks[1].equals(release.manifest));
         assert.ok(chunks[2].equals(image));
-        queueMicrotask(() => { sock.emit('data',Buffer.from(answer)); sock.emit('close'); });
+        queueMicrotask(() => {
+          for (const part of [].concat(answer)) sock.emit('data',Buffer.from(part));
+          sock.emit('close');
+        });
       }
     };
     sock.destroy = () => {};
@@ -111,9 +114,13 @@ test('single LAN delivery, no network on identity failure, no replay on partial 
   await assert.rejects(send('example.invalid'), /private/);
   assert.equal(connections,0);
   assert.equal((await send()).result,'STAGED');
-  answer = 'REJECTED\n';
+  answer = 'NOT_STAGED\n';
   await assert.rejects(send(),/REJECTED/);
+  answer = 'REJECTED\n';
+  await assert.rejects(send(),/OUTCOME_UNKNOWN/);
+  answer = ['OUTCOME_', 'UNKNOWN\n'];
+  await assert.rejects(send(),/OUTCOME_UNKNOWN/);
   answer = 'STAG';
   await assert.rejects(send(),/OUTCOME_UNKNOWN/);
-  assert.equal(connections,3);
+  assert.equal(connections,5);
 });

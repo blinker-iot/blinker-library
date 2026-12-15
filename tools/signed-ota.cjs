@@ -118,10 +118,13 @@ function send(host, {manifest, image}) {
       socket.write(image);
     });
     socket.on('data', chunk => {
-      if (chunk.length + reply.length > 12) return finish('OUTCOME_UNKNOWN');
+      if (chunk.length + reply.length > 'OUTCOME_UNKNOWN\n'.length) return finish('OUTCOME_UNKNOWN');
       reply += chunk.toString('latin1');
       if (reply === 'STAGED\n') finish('STAGED');
-      else if (reply === 'REJECTED\n') finish('REJECTED');
+      else if (reply === 'NOT_STAGED\n') finish('REJECTED');
+      // Legacy REJECTED also covered a failed commit after the boot slot
+      // might have changed. It cannot prove the old application is selected.
+      else if (reply === 'OUTCOME_UNKNOWN\n' || reply === 'REJECTED\n') finish('OUTCOME_UNKNOWN');
     });
     socket.once('error', () => finish(sent ? 'OUTCOME_UNKNOWN' : 'NOT_SENT'));
     socket.once('close', () => finish(sent ? 'OUTCOME_UNKNOWN' : 'NOT_SENT'));
