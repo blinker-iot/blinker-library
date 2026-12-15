@@ -11,6 +11,7 @@ const options = {chip:'esp32s3', mac:'020102030405', sequence:'12', marker:'BLKS
 const image = Buffer.alloc(4096, 0x55);
 image[0] = 0xe9;
 image[1] = 5;
+image[3] = 0x4f;
 image.writeUInt16LE(9, 12);
 image.writeUInt32LE(0xabcd5432, 32);
 
@@ -41,6 +42,13 @@ test('reject invalid policies, multicast, bootloader and mismatched families', (
   const bootloader = Buffer.from(image);
   bootloader.writeUInt32LE(0, 32);
   assert.throws(() => sign(options,bootloader,spki,privateKey));
+  const wrongFlash = Buffer.from(image);
+  wrongFlash[3] = 0x2f;
+  assert.throws(() => sign(options,wrongFlash,spki,privateKey), /trial layout/);
+  assert.throws(() => sign({...options,marker:'BLKC3O02'},image,spki,privateKey), /trial layout/);
+  wrongFlash.writeUInt16LE(5,12);
+  assert.throws(() => sign({...options,marker:'BLKC3O02',chip:'esp32c3'},
+    Buffer.concat([wrongFlash, Buffer.alloc(0x198000)]),spki,privateKey), /trial layout/);
 });
 
 test('Arduino 8266 raw sketch and all supported IDF chip IDs', () => {
@@ -51,10 +59,11 @@ test('Arduino 8266 raw sketch and all supported IDF chip IDs', () => {
   esp8266.writeUInt16LE(0x4010, 10);
   const target = {...options, chip:'esp8266', marker:'E8266A01'};
   assert.equal(verify(target, sign(target,esp8266,spki,privateKey), spki).bytes, 8192);
-  for (const [chip,id] of Object.entries({esp32:0,esp32s2:2,esp32s3:9,esp32c3:5,esp32c5:23,esp32c6:13,esp32h2:16,esp32p4:18})) {
+  for (const [chip,id] of Object.entries({esp32:0,esp32s2:2,esp32s3:9,esp32c3:5,esp32c5:23,esp32c6:13,
+    esp32h2:16,esp32p4:18,esp32c2:12,esp32c61:20,esp32h21:25,esp32h4:28})) {
     const sample = Buffer.from(image);
     sample.writeUInt16LE(id,12);
-    const opts = {...options, chip};
+    const opts = {...options, chip, marker:'TESTONLY'};
     assert.equal(verify(opts, sign(opts,sample,spki,privateKey), spki).chip,chip);
   }
 });

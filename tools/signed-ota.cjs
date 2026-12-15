@@ -8,8 +8,15 @@ const crypto = require('node:crypto');
 const net = require('node:net');
 const {parseArgs} = require('node:util');
 
+// esp_app_format.h chip IDs. Being able to inspect a file does not imply
+// this workstation has a corresponding board package or network hardware.
 const ids = new Map(Object.entries({esp32: 0, esp32s2: 2, esp32c3: 5, esp32s3: 9,
-  esp32c6: 13, esp32h2: 16, esp32p4: 18, esp32c5: 23}));
+  esp32c2: 12, esp32c6: 13, esp32h2: 16, esp32p4: 18, esp32c61: 20,
+  esp32c5: 23, esp32h21: 25, esp32h4: 28}));
+const pilotLayouts = new Map([
+  ['BLKS3O01', {chip:'esp32s3', flash:4, maxBytes:0x300000}],
+  ['BLKC3O02', {chip:'esp32c3', flash:2, maxBytes:0x198000}]
+]);
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest();
 const requireTrue = (condition, message) => { if (!condition) throw new Error(message); };
 
@@ -53,6 +60,9 @@ function prefix(options, image, spki) {
     'MAC must be 12 lowercase hex digits, nonzero unicast');
   requireTrue(image.length >= 256 && image.length <= 0x1000000 && image[0] === 0xe9 &&
     image[1] >= 1 && image[1] <= 16, 'invalid application image');
+  const layout = pilotLayouts.get(marker);
+  if (layout) requireTrue(chip === layout.chip && (image[3] >>> 4) === layout.flash &&
+    image.length <= layout.maxBytes, 'incompatible firmware trial layout');
   if (chip === 'esp8266') {
     requireTrue(image.length > 4096 && image[4096] === 0xe9 &&
       image.readUInt16LE(6) === 0x4010 && image.readUInt16LE(10) === 0x4010, 'expected Arduino ESP8266 image');
