@@ -21,11 +21,28 @@ class WiFiProvOptionsSource(unittest.TestCase):
             source = (ROOT / 'src/BlinkerV2/arduino/platform/esp32' / name).read_text(encoding='utf8')
             with self.subTest(product=name):
                 self.assertIn('#include <' + HEADER + '>', source)
-                self.assertRegex(source, r'esp32SoftApWifiProvConfig\(\s*serviceName,\s*'
-                                 r'official::wifiProvProofOfPossession\(\),\s*nullptr\)')
-                self.assertRegex(source, r'esp32BleWifiProvConfig\(\s*serviceName,\s*'
-                                 r'official::wifiProvProofOfPossession\(\)\)')
-                self.assertEqual(source.count('official::wifiProvProofOfPossession()'), 2)
+                softap = (r'esp32SoftApWifiProvConfig\(\s*serviceName,\s*'
+                          r'official::wifiProvProofOfPossession\(\),\s*nullptr\)')
+                ble = (r'esp32BleWifiProvConfig\(\s*serviceName,\s*'
+                       r'official::wifiProvProofOfPossession\(\)\)')
+                dual = name == 'Esp32WiFiBLEProduct.h'
+                count = 2 if dual else 1
+                for bearer, pattern in [('SoftAp', softap), ('Ble', ble)]:
+                    self.assertEqual(len(re.findall(pattern, source)), count)
+                    self.assertEqual(len(re.findall(r'esp32' + bearer + r'WifiProvConfig\s*\(', source)), count)
+                self.assertEqual(source.count('official::wifiProvProofOfPossession()'), 2 * count)
+                # Pin the original fixed-bearer selection too. A valid call in
+                # the new runtime branch must not hide a missing fixed call.
+                fixed = (r'defined\(BLINKER_ESP32_PROVISIONING_SOFTAP\)\s+return ' +
+                         softap + r';\s*#else\s+return ' + ble + r';\s*#endif')
+                if dual:
+                    self.assertRegex(source,
+                        r'#if defined\(BLINKER_ESP32_PROVISIONING_DUAL\)\s+'
+                        r'if \(transport == ProvisioningTransport::Ble\)\s+return ' + ble +
+                        r';\s+if \(transport == ProvisioningTransport::SoftAp\)\s+return ' + softap +
+                        r';\s+return Esp32WifiProvConfig\(\);\s+#elif ' + fixed)
+                else:
+                    self.assertRegex(source, r'#if ' + fixed)
                 self.assertNotIn('BLINKER_V2_WIFI_PROV_POP', source)
 
     def test_adapter_keeps_explicit_empty_and_length_validation_and_security1(self):

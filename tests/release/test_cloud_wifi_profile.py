@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import ssl
@@ -155,11 +156,11 @@ class CloudProfile(unittest.TestCase):
 
 def preprocessor():
     # A finite header check, not an ESP32 SDK build/link or runtime admission.
+    data = Path(os.environ.get('ARDUINO_DIRECTORIES_DATA') or Path.home() / 'AppData/Local/Arduino15')
     for candidate in (shutil.which('g++'), shutil.which('clang++'),
-                      'C:/Users/LENOVO/AppData/Local/Arduino15/packages/arduino/tools/'
-                      'arm-none-eabi-gcc/7-2017q4/bin/arm-none-eabi-g++.exe'):
+                      data / 'packages/arduino/tools/arm-none-eabi-gcc/7-2017q4/bin/arm-none-eabi-g++.exe'):
         if candidate and Path(candidate).is_file():
-            return candidate
+            return str(candidate)
     return None
 
 

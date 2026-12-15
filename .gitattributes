@@ -1,0 +1,4 @@
+# The LOC-2 verifier checks the original Git blob bytes, including line endings.
+/profiles/cloud-beta.json text eol=lf
+/tests/arduino/CompileCloudLocation/CompileCloudLocation.ino text eol=lf
+/tests/arduino/CompileCloudLocation/Schema.h text eol=lf

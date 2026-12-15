@@ -1,6 +1,7 @@
 """Finite public identity and native preprocessing checks; no firmware build."""
 import copy
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,7 +15,8 @@ sys.path.insert(0, str(ROOT / "tools"))
 import arduino_release_profile as profile
 import prepare_r4_restricted_release as release
 
-COMPILER = Path("C:/Users/LENOVO/AppData/Local/Arduino15/packages/arduino/tools/arm-none-eabi-gcc/7-2017q4/bin")
+ARDUINO_DATA = Path(os.environ.get("ARDUINO_DIRECTORIES_DATA") or Path.home() / "AppData/Local/Arduino15")
+COMPILER = ARDUINO_DATA / "packages/arduino/tools/arm-none-eabi-gcc/7-2017q4/bin"
 LANGUAGES = ("c", "c++", "assembler-with-cpp")
 CONTRACT = "BlinkerV2/arduino/ports/uno_r4/UnoR4TaskBuildContract.h"
 MISMATCH = "R4 maintenance profile/library mismatch"

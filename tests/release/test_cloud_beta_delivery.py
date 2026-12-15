@@ -135,7 +135,10 @@ class CloudBetaDelivery(unittest.TestCase):
         self.assertEqual(permissions.strip(), 'contents: read')
         caller = quality.split('\n  cloud-beta-candidate:\n', 1)[1]
         caller = re.split(r'^  [a-z0-9-]+:', caller, maxsplit=1, flags=re.MULTILINE)[0]
-        self.assertEqual([line.strip() for line in caller.splitlines() if line.strip()], [
+        # The next job may have a full-line comment before its key. Compare
+        # every executable line, keeping inline syntax and conditions exact.
+        self.assertEqual([line.strip() for line in caller.splitlines()
+                          if line.strip() and not line.lstrip().startswith('#')], [
             'needs: [host-quality, package-boundary]',
             "if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/device_v2' }}",
             'uses: ./.github/workflows/device-v2-cloud-beta.yml',
