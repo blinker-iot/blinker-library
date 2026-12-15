@@ -49,6 +49,9 @@
 #include <BlinkerV2/runtime/DeferredProvisioningShutdown.h>
 #include <BlinkerV2/runtime/InitialProvisioningWindowIntent.h>
 #include <BlinkerV2/security/ControllerHmacSha256Authorizer.h>
+#if defined(BLINKER_ENABLE_GATEWAY_FIRMWARE_TRIAL)
+#include <BlinkerV2/control/FirmwareTrialProof.h>
+#endif
 #include <BlinkerV2/security/P256ServerKeyRingVerifier.h>
 #include <BlinkerV2/transport/BleFrameTransport.h>
 #include <BlinkerV2/arduino/config/TaskConfig.h>
@@ -241,6 +244,14 @@ public:
 
     IProductLifecycle& lifecycle() { return extension_.lifecycle(*this); }
     Extension& extension() { return extension_; }
+
+#if defined(BLINKER_ENABLE_GATEWAY_FIRMWARE_TRIAL)
+    Result firmwareTrialProof(const FirmwareTrialProofRequest& request, FirmwareTrialProof& output) {
+        auto& provider = stack_.sessionProvider();
+        return signFirmwareTrialProof(stack_.deviceKeySource(), stack_.deviceInstance(), provider.proofSessionId(),
+                                      provider.authenticatedCredentialVersion(), request, output);
+    }
+#endif
 
     // Explicit internal maintenance preparation BEFORE the first attach.
     // It preserves all durable roots/network/tasks; ordinary boot is unchanged.

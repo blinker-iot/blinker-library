@@ -55,13 +55,25 @@ bool ManagedMqttTransport::canHoldCurrentSession() const {
         mqttTransport_.state() == TransportState::Online && sessionProvider_.canDeferRefresh();
 }
 
+bool ManagedMqttTransport::beforeCredentialCommit(void* context) {
+    CommitContext& commit = *static_cast<CommitContext*>(context);
+    ManagedMqttTransport& self = commit.owner;
+    if (self.canHoldCurrentSession()) {
+        const uint32_t receiveBudget = commit.remainingBudget / 2U;
+        self.mqttTransport_.poll(receiveBudget);
+        commit.remainingBudget -= receiveBudget;
+    }
+    if (!self.started_ || !self.networkAvailable_) return true;
+    return commit.gate != nullptr && commit.gate(commit.gateContext);
+}
+
 void ManagedMqttTransport::poll(uint32_t budgetMicros, SessionRefreshGate gate, void* context) {
     if (!started_ || !networkAvailable_) return;
     const uint32_t controlBudget = budgetMicros / 2U;
     uint32_t transportBudget = budgetMicros - controlBudget;
-    if (gate != nullptr && canHoldCurrentSession()) {
+    if (canHoldCurrentSession()) {
         // Deliver already queued RX before deciding to rotate credentials.
-        // A boolean sampled by the decorator before poll misses this window.
+        // Ordinary callers need this too, even without a management gate.
         const uint32_t receiveBudget = transportBudget / 2U;
         mqttTransport_.poll(receiveBudget);
         transportBudget -= receiveBudget;
@@ -72,7 +84,9 @@ void ManagedMqttTransport::poll(uint32_t budgetMicros, SessionRefreshGate gate, 
     const bool requested = gate != nullptr && gate(context);
     if (!started_ || !networkAvailable_) return;
     const bool defer = requested && canHoldCurrentSession();
-    if (!defer) sessionProvider_.poll(controlBudget);
+    CommitContext commit = {*this, transportBudget, gate, context};
+    if (!defer) sessionProvider_.pollWithCommitGate(controlBudget, &beforeCredentialCommit, &commit);
+    if (!started_ || !networkAvailable_) return;
 
     if (sessionProvider_.state() == SessionProviderState::Failed) {
         mqttTransport_.stop();

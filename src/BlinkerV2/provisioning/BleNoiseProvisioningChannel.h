@@ -97,6 +97,8 @@ public:
     noise::NoiseNnPattern pattern() const { return config_.pattern; }
     uint32_t activeSessionId() const { return activeSessionId_; }
     security::NoiseSessionState noiseState() const { return noise_.state(); }
+    uint32_t sentRecordCount() const { return records_.sentRecordCount(); }
+    size_t queuedRecordCount() const { return records_.queuedRecordCount(); }
 
     void setReceiver(BleNoisePayloadReceiver receiver, void* context);
     void setSessionHandlers(FrameSessionHandler connected,

@@ -173,6 +173,8 @@ void MqttFrameTransport::poll(uint32_t budgetMicros) {
     }
 
     mqtt_.poll(budgetMicros);
+    // RX callbacks may stop this transport or close its network gate.
+    if (!started_ || !networkAvailable_) return;
     const uint32_t now = clock_.monotonicMillis();
 
     if (state_ == TransportState::Online && !mqtt_.connected()) {

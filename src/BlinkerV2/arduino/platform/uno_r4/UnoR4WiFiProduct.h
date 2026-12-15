@@ -15,17 +15,32 @@
 #include "../../ports/uno_r4/UnoR4TaskBuildContract.h"
 #include "UnoR4WiFiTaskExtension.h"
 #endif
+#if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER) && BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER
+#include "UnoR4SecureCarrierExtension.h"
+#elif defined(BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) && BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN
+#include "UnoR4WifiAdminExtension.h"
+#endif
 
 namespace blinker {
 namespace integration {
 namespace official_detail {
 
 #if defined(BLINKER_ENABLE_TASKS) && BLINKER_ENABLE_TASKS
-typedef DeviceKeyWifiProduct<RenesasUnoWifiNetworkPlatform,
-    RenesasUnoWifiTaskExtension<DeviceKeyWifiStack<RenesasUnoWifiNetworkPlatform>, BLINKER_TASK_CAPACITY>>
+typedef RenesasUnoWifiTaskExtension<DeviceKeyWifiStack<RenesasUnoWifiNetworkPlatform>,
+    BLINKER_TASK_CAPACITY> RenesasUnoSelectedBaseExtension;
 #else
-typedef DeviceKeyWifiProduct<RenesasUnoWifiNetworkPlatform>
+typedef NoWifiProductExtension RenesasUnoSelectedBaseExtension;
 #endif
+#if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER) && BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER
+typedef RenesasUnoSecureCarrierExtension<DeviceKeyWifiStack<RenesasUnoWifiNetworkPlatform>,
+    RenesasUnoSelectedBaseExtension> RenesasUnoSelectedExtension;
+#elif defined(BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) && BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN
+typedef RenesasUnoWifiAdminExtension<DeviceKeyWifiStack<RenesasUnoWifiNetworkPlatform>,
+    RenesasUnoSelectedBaseExtension> RenesasUnoSelectedExtension;
+#else
+typedef RenesasUnoSelectedBaseExtension RenesasUnoSelectedExtension;
+#endif
+typedef DeviceKeyWifiProduct<RenesasUnoWifiNetworkPlatform,RenesasUnoSelectedExtension>
     RenesasUnoDeviceKeyWifiProduct;
 
 inline RenesasUnoDeviceKeyWifiProduct& renesasUnoWifiProduct() {

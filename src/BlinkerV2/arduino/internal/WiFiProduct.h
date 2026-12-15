@@ -2,6 +2,9 @@
 #define BLINKER_V2_ARDUINO_WIFI_PRODUCT_H
 
 #include "ArduinoRuntime.h"
+#if (defined(BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) && BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) || (defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER) && BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
+#include <BlinkerV2/provisioning/UnoWifiProfileStartup.h>
+#endif
 
 #include "../ports/arduino/ArduinoClientHttp.h"
 #include "../ports/arduino/HardwareRandom.h"
@@ -374,7 +377,11 @@ private:
                                          : WifiAuthentication::Wpa2Personal;
             network.credential = ByteView(
                 setupCredential_, setupCredentialSize_);
+#if (defined(BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) && BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) || (defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER) && BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
+            result = prepareUnoWifiStoredProfile(stack_.platform().wifiCredentials(),network);
+#else
             result = stack_.platform().wifiCredentials().commit(network);
+#endif
         }
         clearNetworkSetup();
         if (!result) {

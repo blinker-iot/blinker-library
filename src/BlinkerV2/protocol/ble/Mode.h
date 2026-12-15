@@ -35,14 +35,15 @@ enum ModeCapability : uint16_t {
     ModeCapabilityWifiConfigV1 = 1U << 3U,
     ModeCapabilityDirectBbp2 = 1U << 4U,
     ModeCapabilityNoiseNnPsk0 = 1U << 5U,
-    ModeCapabilityAuthorizedPresenceV1 = 1U << 6U
+    ModeCapabilityAuthorizedPresenceV1 = 1U << 6U,
+    ModeCapabilityUnoWifiAdminV1 = 1U << 7U
 };
 
 static const uint16_t kKnownModeCapabilities =
     ModeCapabilityFragmentedRecords | ModeCapabilityNoiseNn |
     ModeCapabilityEnrollmentV2 | ModeCapabilityWifiConfigV1 |
     ModeCapabilityDirectBbp2 | ModeCapabilityNoiseNnPsk0 |
-    ModeCapabilityAuthorizedPresenceV1;
+    ModeCapabilityAuthorizedPresenceV1 | ModeCapabilityUnoWifiAdminV1;
 
 struct ModeProfile {
     ApplicationMode mode;
@@ -63,6 +64,8 @@ ModeProfile makeProvisioningModeProfile(ByteView setupSessionLocator,
                                         bool acceptsWifiConfig);
 ModeProfile makePskProvisioningModeProfile(ByteView setupSessionLocator,
                                            bool acceptsWifiConfig);
+// Explicit local Admin WiFi application; never an Enrollment/Direct/PSK profile.
+ModeProfile makeUnoWifiAdminModeProfile(ByteView setupSessionLocator);
 Result provisioningNoisePattern(const ModeProfile& profile,
                                 noise::NoiseNnPattern& pattern);
 

@@ -1383,6 +1383,7 @@ void testBleLocalProvisioningEndpointFlowAndBackpressure() {
         app,
         blinker::noise::LocalSecureRecordType::ResponderHandshake,
         1U);
+    CHECK_EQ(static_cast<uint32_t>(1U), fixture.channel.sentRecordCount());
     CHECK_TRUE(app.session.ready());
     CHECK_TRUE(fixture.channel.ready());
     CHECK_EQ(static_cast<uint32_t>(1U), application.secureCalls);
@@ -1403,6 +1404,7 @@ void testBleLocalProvisioningEndpointFlowAndBackpressure() {
     CHECK_TRUE(!endpoint.responsePending());
     endpoint.poll(1000U);
     CHECK_EQ(static_cast<size_t>(0U), fixture.link.sentCount);
+    CHECK_EQ(static_cast<uint32_t>(1U), fixture.channel.sentRecordCount());
 
     const uint8_t secondRequest[] = {0x20U, 0x21U, 0x22U};
     injectEndpointTransportRequest(
@@ -1434,12 +1436,20 @@ void testBleLocalProvisioningEndpointFlowAndBackpressure() {
     CHECK_EQ(static_cast<uint32_t>(3U), endpoint.metrics().responses);
     CHECK_TRUE(endpoint.metrics().backpressureEvents >= 2U);
 
+    CHECK_EQ(static_cast<uint32_t>(3U), fixture.channel.sentRecordCount());
+    fixture.link.blockSends = true;
+    const uint8_t cancelledRequest[] = {0x30U, 0x31U};
+    injectEndpointTransportRequest(fixture, app, blinker::ByteView(cancelledRequest, sizeof(cancelledRequest)));
+    endpoint.poll(1000U);
+    CHECK_EQ(static_cast<size_t>(1U), fixture.channel.queuedRecordCount());
     fixture.link.connect(99U);
     CHECK_TRUE(!endpoint.recoveryRequired());
     CHECK_EQ(
         static_cast<uint32_t>(1U),
         endpoint.metrics().ignoredForeignSessionEvents);
     endpoint.stop();
+    CHECK_EQ(static_cast<size_t>(0U), fixture.channel.queuedRecordCount());
+    CHECK_EQ(static_cast<uint32_t>(3U), fixture.channel.sentRecordCount());
     CHECK_TRUE(!application.active);
     CHECK_TRUE(bytesAreZero(operation, sizeof(operation)));
     CHECK_TRUE(bytesAreZero(response, sizeof(response)));

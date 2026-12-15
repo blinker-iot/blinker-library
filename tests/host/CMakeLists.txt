@@ -105,6 +105,7 @@ target_include_directories(blinker_interaction_compile PRIVATE
 blinker_strict_warnings(blinker_interaction_compile)
 
 blinker_test(blinker_diagnostics_output_tests test_diagnostics_output_main.cpp)
+blinker_test(blinker_firmware_trial_proof_tests test_firmware_trial_proof_main.cpp)
 target_include_directories(blinker_diagnostics_output_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/stubs/diagnostics")
 
@@ -450,6 +451,7 @@ foreach(target IN ITEMS
 endforeach()
 
 add_test(NAME blinker_diagnostics_output_tests COMMAND blinker_diagnostics_output_tests)
+add_test(NAME blinker_firmware_trial_proof_tests COMMAND blinker_firmware_trial_proof_tests)
 add_test(NAME blinker_initial_provisioning_intent_tests COMMAND blinker_initial_provisioning_intent_tests)
 add_test(NAME blinker_endpoint_integer_step_tests COMMAND blinker_endpoint_integer_step_tests)
 add_test(NAME blinker_wall_clock_tests COMMAND blinker_wall_clock_tests)
@@ -545,3 +547,16 @@ if(BLINKER_BUILD_FUZZ_SMOKE AND NOT BLINKER_USE_LIBFUZZER)
     add_test(NAME blinker_device_v2_protocol_fuzz_smoke
         COMMAND blinker_device_v2_protocol_fuzz --iterations 20000)
 endif()
+
+# Real UNO journal + generic engine cold-start integration; SDK boundary only is substituted.
+blinker_test(blinker_uno_r4_task_cold_engine_tests
+    test_uno_r4_task_cold_engine_main.cpp "${UNO_R4_STORAGE_FRAGMENT}")
+target_compile_definitions(blinker_uno_r4_task_cold_engine_tests PRIVATE ARDUINO_ARCH_RENESAS_UNO=1)
+target_include_directories(blinker_uno_r4_task_cold_engine_tests PRIVATE stubs/renesas_preferences "${BLINKER_SOURCE_ROOT}/BlinkerV2/arduino/ports/uno_r4")
+add_test(NAME blinker_uno_r4_task_cold_engine_tests COMMAND blinker_uno_r4_task_cold_engine_tests)
+
+blinker_test(blinker_uno_wifi_admin_tests test_uno_wifi_admin_main.cpp)
+blinker_test(blinker_uno_secure_carrier_tests test_uno_secure_carrier_main.cpp)
+add_test(NAME blinker_uno_secure_carrier_tests COMMAND blinker_uno_secure_carrier_tests)
+add_test(NAME blinker_uno_wifi_admin_tests COMMAND blinker_uno_wifi_admin_tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/../golden/uno_wifi_admin_v1.properties)

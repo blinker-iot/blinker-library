@@ -61,6 +61,7 @@ public:
     Result requestRefresh() override;
     void setNetworkAvailable(bool available) override;
     void poll(uint32_t budgetMicros) override;
+    void pollWithCommitGate(uint32_t budgetMicros, SessionCommitGate gate, void* context) override;
     SessionProviderState state() const override { return state_; }
     ErrorCode lastError() const override { return lastError_; }
     uint32_t credentialGeneration() const override {
@@ -94,9 +95,9 @@ private:
     Result beginChallenge(bool createTransaction);
     Result beginSession();
     Result startHttp(StringView target, ByteView body);
-    void processResponse();
+    void processResponse(SessionCommitGate gate, void* context);
     void processChallengeSuccess(ByteView body);
-    void processSessionSuccess(ByteView body);
+    void processSessionSuccess(ByteView body, SessionCommitGate gate, void* context);
     void processError(uint16_t statusCode, ByteView body);
     void scheduleRetry(ErrorCode error, uint32_t delayMs = 0U);
     void restartChallenge();

@@ -128,6 +128,9 @@ public:
         return false;
 #endif
     }
+    // Only successful final fragment consumption increments this counter.
+    // Dropping/cancelling a queued record never looks like a completed send.
+    uint32_t sentRecordCount() const { return sentRecords_; }
 
 private:
     struct RxSession {
@@ -270,6 +273,7 @@ private:
     void* faultContext_;
     uint32_t droppedFragments_;
     uint32_t completedRecords_;
+    uint32_t sentRecords_;
     bool started_;
 };
 

@@ -1,5 +1,6 @@
 #include <BlinkerV2/control/HttpDeviceKeySessionProvider.h>
 #include <BlinkerV2/protocol/bbp2/Frame.h>
+#include <BlinkerV2/protocol/bbp2/Messages.h>
 #include <BlinkerV2/transport/ManagedMqttTransport.h>
 #include <BlinkerV2/runtime/LocalAccessCloudTransport.h>
 
@@ -94,7 +95,7 @@ public:
           status(0U),
           responseSize(0U),
           startCalls(0U),
-          stopCalls(0U) {}
+          stopCalls(0U), onPoll(nullptr), onPollContext(nullptr) {}
 
     blinker::Result start(const blinker::HttpRequest& value) override {
         ++startCalls;
@@ -103,7 +104,12 @@ public:
         error = blinker::ErrorCode::Ok;
         return blinker::Result::success();
     }
-    void poll(uint32_t) override {}
+    void poll(uint32_t) override {
+        if (onPoll == nullptr) return;
+        void (*callback)(void*) = onPoll;
+        onPoll = nullptr;
+        callback(onPollContext);
+    }
     blinker::HttpClientState state() const override { return currentState; }
     blinker::Result response(blinker::HttpResponse& output) const override {
         if (currentState != blinker::HttpClientState::Complete) {
@@ -118,6 +124,7 @@ public:
     void stop() override {
         ++stopCalls;
         currentState = blinker::HttpClientState::Idle;
+        onPoll = nullptr;
     }
     void complete(uint16_t statusCode, blinker::ByteView body) {
         CHECK_TRUE(body.data != nullptr &&
@@ -135,6 +142,8 @@ public:
     size_t responseSize;
     uint32_t startCalls;
     uint32_t stopCalls;
+    void (*onPoll)(void*);
+    void* onPollContext;
 };
 
 class FakeMqttClient final : public blinker::IMqttClient {
@@ -151,19 +160,22 @@ public:
           subscribeCalls(0U),
           publishCalls(0U),
           disconnectCalls(0U),
-          connectedState(false), failPublish(false) {}
+          connectedState(false), failPublish(false),
+          connectError(blinker::ErrorCode::Ok), queuedTopic(), queuedPayload(), polledBudget(0U) {}
 
     blinker::Result connect(
         const blinker::MqttConnectOptions& options) override {
         connectOptions = options;
         ++connectCalls;
-        connectedState = true;
-        return blinker::Result::success();
+        connectedState = connectError == blinker::ErrorCode::Ok;
+        return blinker::Result(connectError);
     }
 
     void disconnect() override {
         ++disconnectCalls;
         connectedState = false;
+        queuedTopic = blinker::StringView();
+        queuedPayload = blinker::ByteView();
     }
 
     bool connected() const override { return connectedState; }
@@ -197,7 +209,21 @@ public:
         return blinker::Result::success();
     }
 
-    void poll(uint32_t) override {}
+    void poll(uint32_t budget) override {
+        polledBudget += budget;
+        if (!connectedState || queuedPayload.empty()) return;
+        const blinker::StringView topic = queuedTopic;
+        const blinker::ByteView payload = queuedPayload;
+        queuedTopic = blinker::StringView();
+        queuedPayload = blinker::ByteView();
+        inject(topic, payload);
+    }
+
+    void queue(blinker::StringView topic, blinker::ByteView payload) {
+        CHECK_TRUE(queuedPayload.empty());
+        queuedTopic = topic;
+        queuedPayload = payload;
+    }
 
     void setMessageHandler(
         blinker::MqttMessageHandler next,
@@ -229,6 +255,10 @@ public:
     uint32_t disconnectCalls;
     bool connectedState;
     bool failPublish;
+    blinker::ErrorCode connectError;
+    blinker::StringView queuedTopic;
+    blinker::ByteView queuedPayload;
+    uint32_t polledBudget;
 };
 
 struct FrameCapture {
@@ -482,7 +512,8 @@ void completeError(
     Fixture& fixture,
     uint16_t status,
     blinker::DeviceKeySessionWireError error,
-    blinker::DeviceKeySessionRetryClass retryClass) {
+    blinker::DeviceKeySessionRetryClass retryClass,
+    bool process = true) {
     blinker::DeviceKeySessionErrorBody body;
     body.error = error;
     body.retryClass = retryClass;
@@ -491,7 +522,7 @@ void completeError(
     CHECK_TRUE(blinker::encodeDeviceKeySessionErrorBody(
         body, blinker::MutableByteSpan(buffer, sizeof(buffer)), encoded));
     fixture.http.complete(status, encoded);
-    fixture.provider.poll(1000U);
+    if (process) fixture.provider.poll(1000U);
 }
 
 void testSuccessfulExchangeAndRefresh() {
@@ -805,7 +836,294 @@ void testDeviceKeyToMqttDataPlane() {
     CHECK_TRUE(!mqtt.connected());
 }
 
+void testBrokerAuthenticationRefreshRecovers() {
+    using namespace blinker;
+    for (unsigned failure = 0U; failure < 2U; ++failure) {
+        Fixture f;
+        FakeMqttClient mqtt;
+        MqttFrameTransport raw(mqtt, f.clock);
+        ManagedMqttTransport cloud(f.provider, raw);
+        const DeviceKey originalKey = f.keySource.key;
+        CHECK_TRUE(cloud.start());
+        const auto first = readChallengeRequest(f);
+        completeChallenge(f, first);
+        completeSession(f, first);
+        mqtt.connectError = ErrorCode::AuthenticationRequired;
+        cloud.poll(2000U);
+        CHECK_EQ(1U, mqtt.connectCalls);
+        CHECK_EQ(0U, mqtt.subscribeCalls);
+        CHECK_EQ(SessionProviderState::Requesting, f.provider.state());
+        const auto refresh = readChallengeRequest(f);
+        CHECK_TRUE(std::memcmp(first.requestId, refresh.requestId,
+            sizeof(first.requestId)) != 0);
+
+        // A broker refusal followed by a temporary HTTP failure must not
+        // leave the managed transport latched in its MQTT Error state.
+        if (failure == 0U) {
+            f.http.currentState = HttpClientState::Failed;
+            f.http.error = ErrorCode::TruncatedInput;
+        } else {
+            static const uint8_t unavailable[] = {'{', '}'};
+            f.http.complete(503U, ByteView(unavailable, sizeof(unavailable)));
+        }
+        cloud.poll(2000U);
+        CHECK_EQ(SessionProviderState::Backoff, f.provider.state());
+        CHECK_EQ(TransportState::Backoff, cloud.state());
+        const auto starts = f.http.startCalls;
+        for (unsigned i = 0U; i < 20U; ++i) cloud.poll(2000U);
+        CHECK_EQ(starts, f.http.startCalls);
+        CHECK_EQ(1U, mqtt.connectCalls);
+        f.clock.advance(f.config.initialRetryMs);
+        cloud.poll(2000U);
+        const auto retry = readChallengeRequest(f);
+        CHECK_TRUE(std::memcmp(refresh.requestId, retry.requestId,
+            sizeof(refresh.requestId)) == 0);
+        completeChallenge(f, retry);
+        (void)verifySessionRequest(f, retry);
+        completeSession(f, retry, 7U, 0xB1U, 120U, false);
+        mqtt.connectError = ErrorCode::Ok;
+        cloud.poll(2000U);
+        CHECK_EQ(2U, f.provider.credentialGeneration());
+        CHECK_EQ(TransportState::Online, cloud.state());
+        CHECK_EQ(ErrorCode::Ok, cloud.lastError());
+        CHECK_EQ(2U, mqtt.connectCalls);
+        CHECK_EQ(1U, mqtt.subscribeCalls);
+        CHECK_TRUE(std::memcmp(originalKey.bytes, f.keySource.key.bytes,
+            sizeof(originalKey.bytes)) == 0);
+        cloud.stop();
+    }
+}
+
+void testManagedRefreshSurvivesWifiLossAndExpiry() {
+    using namespace blinker;
+    Fixture f;
+    FakeMqttClient mqtt;
+    MqttFrameTransport raw(mqtt, f.clock);
+    ManagedMqttTransport cloud(f.provider, raw);
+    CHECK_TRUE(cloud.start());
+    const auto first = readChallengeRequest(f);
+    completeChallenge(f, first);
+    completeSession(f, first);
+    cloud.poll(2000U);
+    CHECK_EQ(TransportState::Online, cloud.state());
+    f.clock.advance(60000U);
+    cloud.poll(2000U);
+    const auto refresh = readChallengeRequest(f);
+    completeChallenge(f, refresh);
+    cloud.setNetworkAvailable(false);
+    const auto starts = f.http.startCalls;
+    const auto connects = mqtt.connectCalls;
+    f.clock.advance(180000U);
+    cloud.poll(2000U);
+    CHECK_EQ(starts, f.http.startCalls);
+    CHECK_EQ(connects, mqtt.connectCalls);
+    CHECK_TRUE(!mqtt.connected());
+    CHECK_EQ(TransportState::Starting, cloud.state());
+
+    // Both the old session and challenge expired while WiFi was unavailable.
+    mqtt.connectError = ErrorCode::AuthenticationRequired;
+    cloud.setNetworkAvailable(true);
+    cloud.poll(2000U);
+    const auto recovered = readChallengeRequest(f);
+    CHECK_TRUE(std::memcmp(refresh.requestId, recovered.requestId,
+        sizeof(refresh.requestId)) != 0);
+    completeChallenge(f, recovered);
+    (void)verifySessionRequest(f, recovered);
+    completeSession(f, recovered, 7U, 0xB1U, 120U, false);
+    mqtt.connectError = ErrorCode::Ok;
+    cloud.poll(2000U);
+    CHECK_EQ(2U, f.provider.credentialGeneration());
+    CHECK_EQ(TransportState::Online, cloud.state());
+    CHECK_EQ(ErrorCode::Ok, cloud.lastError());
+    CHECK_EQ(2U, mqtt.subscribeCalls);
+    cloud.stop();
+}
+
+void testManagedRevocationStaysClosedAcrossWifiRecovery() {
+    using namespace blinker;
+    Fixture f;
+    FakeMqttClient mqtt;
+    MqttFrameTransport raw(mqtt, f.clock);
+    ManagedMqttTransport cloud(f.provider, raw);
+    CHECK_TRUE(cloud.start());
+    const auto first = readChallengeRequest(f);
+    completeChallenge(f, first);
+    completeSession(f, first);
+    cloud.poll(2000U);
+    f.clock.advance(60000U);
+    cloud.poll(2000U);
+    completeError(f, 403U, DeviceKeySessionWireError::CredentialRevoked,
+        DeviceKeySessionRetryClass::AuthorizationRequired);
+    cloud.poll(2000U);
+    CHECK_EQ(TransportState::Error, cloud.state());
+    CHECK_EQ(ErrorCode::AuthenticationRequired, cloud.lastError());
+    CHECK_TRUE(!mqtt.connected());
+    const auto starts = f.http.startCalls;
+    const auto connects = mqtt.connectCalls;
+    cloud.setNetworkAvailable(false);
+    f.clock.advance(180000U);
+    cloud.setNetworkAvailable(true);
+    for (unsigned i = 0U; i < 20U; ++i) cloud.poll(2000U);
+    CHECK_EQ(SessionProviderState::Failed, f.provider.state());
+    CHECK_EQ(TransportState::Error, cloud.state());
+    CHECK_EQ(starts, f.http.startCalls);
+    CHECK_EQ(connects, mqtt.connectCalls);
+    CHECK_TRUE(!mqtt.connected());
+    cloud.stop();
+}
+
 bool holdSessionRefresh(void*) { return true; }
+
+bool allowSessionRefresh(void*) { return false; }
+
+void testManagedRefreshServicesQueuedRxBeforeRotation() {
+    using namespace blinker;
+    for (const bool duringHttpPoll : {false, true})
+    for (unsigned action = 0U; action < 5U; ++action) {
+        Fixture f; FakeMqttClient mqtt;
+        MqttFrameTransport raw(mqtt, f.clock); ManagedMqttTransport cloud(f.provider, raw);
+        CHECK_TRUE(cloud.start());
+        const auto first = readChallengeRequest(f);
+        completeChallenge(f, first); completeSession(f, first); cloud.poll(2000U);
+        CHECK_EQ(TransportState::Online, cloud.state());
+        f.clock.advance(60000U); cloud.poll(2000U);
+        const auto refresh = readChallengeRequest(f);
+        completeChallenge(f, refresh); completeSession(f, refresh, 7U, 0xB1U, 120U, false);
+        const uint32_t disconnects = mqtt.disconnectCalls;
+        struct Capture {
+            ManagedMqttTransport* cloud;
+            HttpDeviceKeySessionProvider* provider;
+            FakeMqttClient* mqtt;
+            uint32_t calls, generation, disconnects;
+            unsigned action;
+        } capture = {&cloud, &f.provider, &mqtt, 0U, 0U, 0U, action};
+        cloud.setReceiver([](void* context, ByteView frame, const RxContext&) {
+            Capture& c = *static_cast<Capture*>(context);
+            ++c.calls; c.generation = c.provider->credentialGeneration();
+            c.disconnects = c.mqtt->disconnectCalls;
+            if (c.action == 2U) { c.cloud->stop(); return; }
+            if (c.action == 3U) { c.cloud->setNetworkAvailable(false); return; }
+            if (c.action == 4U) { c.cloud->stop(); CHECK_TRUE(c.cloud->start()); return; }
+            bbp2::FrameView request; CHECK_TRUE(bbp2::parseFrame(frame, request));
+            uint8_t wire[32U]; ByteView body; bbp2::AckBody ack;
+            ack.acknowledgedSequence = request.header.sequence;
+            CHECK_TRUE(bbp2::encodeAckBody(ack,
+                MutableByteSpan(wire + bbp2::kBaseHeaderSize, sizeof(wire) - bbp2::kBaseHeaderSize), body));
+            bbp2::FrameHeader header; header.kind = static_cast<uint8_t>(bbp2::MessageKind::Ack);
+            header.flags = bbp2::FlagIsResponse; header.sequence = request.header.sequence;
+            header.bodyLength = static_cast<uint16_t>(body.size);
+            CHECK_TRUE(bbp2::encodeHeader(header, MutableByteSpan(wire, sizeof(wire))));
+            SendTarget target; CHECK_TRUE(c.cloud->send(ByteView(wire, bbp2::kBaseHeaderSize + body.size), target));
+        }, &capture);
+        uint8_t request[bbp2::kBaseHeaderSize]; bbp2::FrameHeader header;
+        header.kind = static_cast<uint8_t>(bbp2::MessageKind::Hello);
+        header.flags = bbp2::FlagAckRequired; header.sequence = 7U;
+        CHECK_TRUE(bbp2::encodeHeader(header, MutableByteSpan(request, sizeof(request))));
+        struct Arrival { FakeMqttClient* mqtt; StringView topic; ByteView frame; }
+            arrival = {&mqtt, mqtt.subscribedTopic, ByteView(request, sizeof(request))};
+        if (duringHttpPoll) {
+            f.http.onPollContext = &arrival;
+            f.http.onPoll = [](void* context) {
+                Arrival& a = *static_cast<Arrival*>(context);
+                a.mqtt->queue(a.topic, a.frame);
+            };
+        } else mqtt.queue(arrival.topic, arrival.frame);
+        const uint32_t budgetBefore = mqtt.polledBudget;
+        if (action == 1U) cloud.poll(2000U, &allowSessionRefresh, nullptr);
+        else cloud.poll(2000U);
+        CHECK_TRUE(mqtt.polledBudget - budgetBefore <= 1000U);
+        CHECK_EQ(1U, capture.calls);
+        CHECK_EQ(1U, capture.generation);
+        CHECK_EQ(disconnects, capture.disconnects);
+        if (action < 2U) {
+            CHECK_EQ(1U, mqtt.publishCalls);
+            bbp2::FrameView response; bbp2::AckBody ack;
+            CHECK_TRUE(bbp2::parseFrame(ByteView(mqtt.published, mqtt.publishedSize), response));
+            CHECK_TRUE(bbp2::decodeAckBody(response.body, ack)); CHECK_EQ(7U, ack.acknowledgedSequence);
+            CHECK_EQ(2U, f.provider.credentialGeneration()); CHECK_EQ(2U, mqtt.connectCalls);
+            CHECK_EQ(TransportState::Online, cloud.state());
+        } else if (action == 2U) {
+            CHECK_EQ(SessionProviderState::Stopped, f.provider.state());
+            CHECK_EQ(TransportState::Stopped, cloud.state()); CHECK_EQ(1U, mqtt.connectCalls);
+        } else if (action == 3U) {
+            CHECK_EQ(1U, f.provider.credentialGeneration()); CHECK_EQ(1U, mqtt.connectCalls);
+            CHECK_TRUE(!cloud.networkAvailable()); CHECK_TRUE(!mqtt.connected());
+        } else {
+            CHECK_EQ(0U, f.provider.credentialGeneration()); CHECK_EQ(1U, mqtt.connectCalls);
+            CHECK_EQ(SessionProviderState::Requesting, f.provider.state());
+            CHECK_EQ(TransportState::Starting, cloud.state()); CHECK_TRUE(!mqtt.connected());
+        }
+        cloud.stop();
+    }
+}
+
+void testLateCommitGatePreservesOldArenaWithoutExtendingExpiry() {
+    using namespace blinker;
+    for (const bool expire : {false, true}) {
+        Fixture f; FakeMqttClient mqtt;
+        MqttFrameTransport raw(mqtt, f.clock); ManagedMqttTransport cloud(f.provider, raw);
+        CHECK_TRUE(cloud.start());
+        const auto first = readChallengeRequest(f);
+        completeChallenge(f, first); completeSession(f, first); cloud.poll(2000U);
+        f.clock.advance(60000U); cloud.poll(2000U);
+        const auto refresh = readChallengeRequest(f);
+        completeChallenge(f, refresh); completeSession(f, refresh, 7U, 0xB1U, 120U, false);
+        char originalArena[sizeof(f.credentialArena)];
+        std::memcpy(originalArena, f.credentialArena, sizeof(originalArena));
+        struct Pending { bool hold; unsigned received; } pending = {false, 0U};
+        const auto gate = [](void* context) { return static_cast<Pending*>(context)->hold; };
+        cloud.setReceiver([](void* context, ByteView, const RxContext&) {
+            Pending& p = *static_cast<Pending*>(context); p.hold = true; ++p.received;
+        }, &pending);
+        uint8_t request[bbp2::kBaseHeaderSize]; bbp2::FrameHeader header;
+        header.kind = static_cast<uint8_t>(bbp2::MessageKind::Hello);
+        CHECK_TRUE(bbp2::encodeHeader(header, MutableByteSpan(request, sizeof(request))));
+        struct Arrival { FakeMqttClient* mqtt; ByteView frame; }
+            arrival = {&mqtt, ByteView(request, sizeof(request))};
+        f.http.onPollContext = &arrival;
+        f.http.onPoll = [](void* context) {
+            Arrival& a = *static_cast<Arrival*>(context);
+            a.mqtt->queue(a.mqtt->subscribedTopic, a.frame);
+        };
+        cloud.poll(2000U, gate, &pending);
+        CHECK_EQ(1U, pending.received); CHECK_TRUE(pending.hold);
+        CHECK_EQ(1U, f.provider.credentialGeneration()); CHECK_EQ(1U, mqtt.connectCalls);
+        CHECK_EQ(0x91U, f.provider.proofSessionId().data[0]);
+        CHECK_TRUE(std::memcmp(originalArena, f.credentialArena, sizeof(originalArena)) == 0);
+        const uint32_t starts = f.http.startCalls;
+        f.clock.advance(59999U); cloud.poll(2000U, gate, &pending);
+        CHECK_EQ(1U, f.provider.credentialGeneration()); CHECK_EQ(starts, f.http.startCalls);
+        if (expire) f.clock.advance(1U);
+        else pending.hold = false;
+        cloud.poll(2000U, gate, &pending);
+        CHECK_EQ(2U, f.provider.credentialGeneration()); CHECK_EQ(2U, mqtt.connectCalls);
+        CHECK_EQ(0xB1U, f.provider.proofSessionId().data[0]); CHECK_EQ(starts, f.http.startCalls);
+        cloud.stop();
+    }
+}
+
+void testCommitGateCannotHideRejectedSessionResponse() {
+    using namespace blinker;
+    for (unsigned failure = 0U; failure < 3U; ++failure) {
+        Fixture f; FakeMqttClient mqtt;
+        MqttFrameTransport raw(mqtt, f.clock); ManagedMqttTransport cloud(f.provider, raw);
+        CHECK_TRUE(cloud.start()); const auto first = readChallengeRequest(f);
+        completeChallenge(f, first); completeSession(f, first); cloud.poll(2000U);
+        f.clock.advance(60000U); cloud.poll(2000U);
+        const auto refresh = readChallengeRequest(f); completeChallenge(f, refresh);
+        if (failure == 0U) completeError(f, 403U, DeviceKeySessionWireError::CredentialRevoked,
+            DeviceKeySessionRetryClass::AuthorizationRequired, false);
+        else if (failure == 1U) {
+            const uint8_t malformed[] = {0xa1U}; f.http.complete(200U, ByteView(malformed, sizeof(malformed)));
+        } else completeSession(f, refresh, 8U, 0xB1U, 120U, false);
+        unsigned commits = 0U;
+        f.provider.pollWithCommitGate(1000U, [](void* context) { ++*static_cast<unsigned*>(context); return true; }, &commits);
+        CHECK_EQ(0U, commits); CHECK_EQ(SessionProviderState::Failed, f.provider.state());
+        CHECK_TRUE(f.provider.proofSessionId().empty());
+        cloud.poll(2000U); CHECK_EQ(TransportState::Error, cloud.state()); CHECK_TRUE(!mqtt.connected());
+        cloud.stop();
+    }
+}
 
 void testRefreshDeferralUsesActualCredentialLifetime() {
     using namespace blinker;
@@ -1181,6 +1499,12 @@ int main() {
     testCompletedMalformedCborDoesNotRetry();
     testExpiredSessionDuringOutageKeepsRetrying();
     testDeviceKeyToMqttDataPlane();
+    testBrokerAuthenticationRefreshRecovers();
+    testManagedRefreshSurvivesWifiLossAndExpiry();
+    testManagedRevocationStaysClosedAcrossWifiRecovery();
+    testManagedRefreshServicesQueuedRxBeforeRotation();
+    testLateCommitGatePreservesOldArenaWithoutExtendingExpiry();
+    testCommitGateCannotHideRejectedSessionResponse();
     testRefreshDeferralUsesActualCredentialLifetime();
     testLocalControlForwardsRefreshDeferral();
     testLocalCloudControlComposition();

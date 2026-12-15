@@ -350,6 +350,10 @@ Result HttpDeviceKeySessionProvider::startHttp(
 }
 
 void HttpDeviceKeySessionProvider::poll(uint32_t budgetMicros) {
+    pollWithCommitGate(budgetMicros, nullptr, nullptr);
+}
+
+void HttpDeviceKeySessionProvider::pollWithCommitGate(uint32_t budgetMicros, SessionCommitGate gate, void* context) {
     if (!started_ || state_ == SessionProviderState::Stopped ||
         state_ == SessionProviderState::Failed) {
         return;
@@ -394,7 +398,7 @@ void HttpDeviceKeySessionProvider::poll(uint32_t budgetMicros) {
     http_.poll(budgetMicros);
     if (http_.state() == HttpClientState::InProgress) return;
     if (http_.state() == HttpClientState::Complete) {
-        processResponse();
+        processResponse(gate, context);
         return;
     }
     const ErrorCode error = http_.state() == HttpClientState::Failed
@@ -407,7 +411,7 @@ void HttpDeviceKeySessionProvider::poll(uint32_t budgetMicros) {
     }
 }
 
-void HttpDeviceKeySessionProvider::processResponse() {
+void HttpDeviceKeySessionProvider::processResponse(SessionCommitGate gate, void* context) {
     HttpResponse response;
     Result result = http_.response(response);
     if (!result) {
@@ -422,7 +426,7 @@ void HttpDeviceKeySessionProvider::processResponse() {
         if (phase_ == Phase::Challenge) {
             processChallengeSuccess(response.body);
         } else {
-            processSessionSuccess(response.body);
+            processSessionSuccess(response.body, gate, context);
         }
     } else if (response.statusCode >= 300U && response.statusCode < 400U) {
         fail(ErrorCode::UnsupportedFeature);
@@ -454,7 +458,7 @@ void HttpDeviceKeySessionProvider::processChallengeSuccess(ByteView body) {
     (void)beginSession();
 }
 
-void HttpDeviceKeySessionProvider::processSessionSuccess(ByteView body) {
+void HttpDeviceKeySessionProvider::processSessionSuccess(ByteView body, SessionCommitGate gate, void* context) {
     DeviceKeySessionResponse decoded;
     Result result = decodeDeviceKeySessionResponse(body, decoded);
     if (result && !constantTimeEqual(
@@ -468,6 +472,14 @@ void HttpDeviceKeySessionProvider::processSessionSuccess(ByteView body) {
     }
     if (result && decoded.security != config_.mqttSecurity) {
         result = Result::failure(ErrorCode::ProtocolError);
+    }
+    if (result && gate != nullptr && canDeferRefresh()) {
+        // Service the old socket before its borrowed credential arena changes.
+        const uint32_t generation = credentialGeneration_;
+        const bool hold = gate(context);
+        if (!started_ || !networkAvailable_ || state_ != SessionProviderState::Requesting ||
+            credentialGeneration_ != generation || http_.state() != HttpClientState::Complete) return;
+        if (hold && canDeferRefresh()) return;
     }
     SessionCredentials next;
     if (result) {

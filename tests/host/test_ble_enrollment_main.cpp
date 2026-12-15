@@ -2,6 +2,7 @@
 #include <BlinkerV2/core/SecureMemory.h>
 #include <BlinkerV2/identity/DeviceAccessStore.h>
 #include <BlinkerV2/provisioning/BleEnrollmentApplication.h>
+#include <BlinkerV2/provisioning/BleEnrollmentCompletionLatch.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -347,8 +348,11 @@ int main() {
         *mutations[index] ^= 1U;
     }
     signatureVerifier.calls = 0U;
+    uint32_t actualSentRecords = 0U;
+    const auto readSent = [](void* context) -> uint32_t { return *static_cast<uint32_t*>(context); };
+    blinker::BleEnrollmentCompletionLatch completed(application, access, readSent, &actualSentRecords);
     request = blinker::ByteView(exactRequest, exactRequestSize);
-    CHECK(application.handle(
+    CHECK(completed.handle(
         request,
         blinker::MutableByteSpan(workspace, sizeof(workspace)),
         blinker::MutableByteSpan(responseStorage, sizeof(responseStorage)),
@@ -438,7 +442,17 @@ int main() {
         CHECK(memcmp(storedBefore, storedAfter, beforeSize) == 0);
     }
 
-    application.endSession();
+    CHECK(completed.installed());
+    completed.observe(false, false);
+    CHECK(!completed.settled()); // Empty pending queue alone proves nothing.
+    actualSentRecords = 1U;
+    completed.observe(false, false);
+    CHECK(completed.settled());
+    CHECK(completed.verifyInstalledRoot());
+    completed.endSession(); // Same-poll disconnect clears original app, not the latch.
+    CHECK(application.state() == blinker::BleEnrollmentApplicationState::Idle);
+    CHECK(completed.installed() && completed.settled());
+    CHECK(completed.verifyInstalledRoot());
     CHECK(application.beginSession(
               blinker::ByteView(locator, sizeof(locator)))
               .code() == blinker::ErrorCode::StateConflict);
@@ -503,9 +517,18 @@ int main() {
         blinker::ByteView(controllerSecret, sizeof(controllerSecret)),
         blinker::ByteView(presenceKey, sizeof(presenceKey)),
         blinker::MutableByteSpan(requestStorage, sizeof(requestStorage)), request));
-    CHECK(application.handle(request, blinker::MutableByteSpan(workspace, sizeof(workspace)),
+    uint32_t droppedSentRecords = 0U;
+    blinker::BleEnrollmentCompletionLatch disconnected(application, access, readSent, &droppedSentRecords);
+    CHECK(disconnected.handle(request, blinker::MutableByteSpan(workspace, sizeof(workspace)),
         blinker::MutableByteSpan(responseStorage, sizeof(responseStorage)), response));
-    CHECK(application.state() == blinker::BleEnrollmentApplicationState::Enrolled);
+    CHECK(disconnected.installed());
+    disconnected.endSession();
+    CHECK(application.state() == blinker::BleEnrollmentApplicationState::Idle);
+    disconnected.observe(false, true); // Cancelled queue is not a sent receipt.
+    CHECK(disconnected.requiresRecovery() && !disconnected.settled());
+    CHECK(!disconnected.verifyInstalledRoot());
+    droppedSentRecords = 1U;disconnected.observe(false, false);
+    CHECK(disconnected.requiresRecovery() && !disconnected.settled());
     CHECK(memory.replaceCalls == 2U);
     blinker::ControllerCredential reclaimed;
     CHECK(!access.loadActive(installed.id(), installed.domain, installed.ownershipGeneration, reclaimed));

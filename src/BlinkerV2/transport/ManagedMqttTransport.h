@@ -37,6 +37,13 @@ public:
         void* context) override;
 
 private:
+    struct CommitContext {
+        ManagedMqttTransport& owner;
+        uint32_t& remainingBudget;
+        SessionRefreshGate gate;
+        void* gateContext;
+    };
+    static bool beforeCredentialCommit(void* context);
     bool canHoldCurrentSession() const;
     Result applyCredentials();
 

@@ -15,6 +15,10 @@ enum class SessionProviderState : uint8_t {
     Failed
 };
 
+// Synchronous, non-retained hook after I/O and before replacing borrowed views.
+// A supporting provider may honor true only while its old credentials are valid.
+typedef bool (*SessionCommitGate)(void* context);
+
 // Supplies short-lived MQTT session credentials without exposing how the
 // device authenticates. start() may only stage work; DNS/TCP/TLS belongs in
 // poll(). Credential views remain owned by the provider until the next
@@ -27,6 +31,11 @@ public:
     virtual Result requestRefresh() = 0;
     virtual void setNetworkAvailable(bool available) = 0;
     virtual void poll(uint32_t budgetMicros) = 0;
+    // Legacy providers keep their original one-phase polling behavior.
+    virtual void pollWithCommitGate(uint32_t budgetMicros, SessionCommitGate gate, void* context) {
+        (void)gate; (void)context;
+        poll(budgetMicros);
+    }
     virtual SessionProviderState state() const = 0;
     virtual ErrorCode lastError() const = 0;
     virtual uint32_t credentialGeneration() const = 0;

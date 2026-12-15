@@ -34,6 +34,7 @@ BleRecordTransport::BleRecordTransport(
       faultContext_(nullptr),
       droppedFragments_(0U),
       completedRecords_(0U),
+      sentRecords_(0U),
       started_(false) {}
 
 Result BleRecordTransport::start() {
@@ -842,6 +843,7 @@ void BleRecordTransport::flushTx() {
         ++packets;
         item.offset = static_cast<uint16_t>(item.offset + payloadSize);
         if (item.offset == item.recordLength) {
+            if (sentRecords_ != UINT32_MAX) ++sentRecords_;
             popTx(BleRecordSendTerminal::Sent);
         } else if (item.fragmentIndex == UINT8_MAX) {
 #if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT

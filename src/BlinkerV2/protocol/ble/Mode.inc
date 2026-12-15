@@ -91,6 +91,12 @@ ModeProfile makePskProvisioningModeProfile(
         static_cast<uint16_t>(ModeCapabilityEnrollmentV2));
 }
 
+ModeProfile makeUnoWifiAdminModeProfile(ByteView locator) {
+    return makeProvisioningProfile(locator, true,
+        static_cast<uint16_t>(ModeCapabilityNoiseNn),
+        static_cast<uint16_t>(ModeCapabilityUnoWifiAdminV1));
+}
+
 Result provisioningNoisePattern(
     const ModeProfile& profile,
     noise::NoiseNnPattern& pattern) {
@@ -120,16 +126,21 @@ Result validateModeProfile(const ModeProfile& profile) {
     if (profile.mode == ApplicationMode::Provisioning) {
         const bool enrollment =
             (profile.capabilities & ModeCapabilityEnrollmentV2) != 0U;
+        const bool unoWifi = (profile.capabilities & ModeCapabilityUnoWifiAdminV1) != 0U;
         const uint16_t required =
             static_cast<uint16_t>(ModeCapabilityFragmentedRecords);
         noise::NoiseNnPattern pattern;
         if (profile.wireVersion != kProvisioningWireVersion ||
             (profile.capabilities & required) != required ||
             (profile.capabilities & ModeCapabilityDirectBbp2) != 0U ||
-            !enrollment ||
+            enrollment == unoWifi ||
             modeLocatorIsZero) {
             return Result::failure(ErrorCode::InvalidArgument);
         }
+        if (unoWifi && profile.capabilities != static_cast<uint16_t>(
+            ModeCapabilityFragmentedRecords | ModeCapabilityNoiseNn |
+            ModeCapabilityWifiConfigV1 | ModeCapabilityUnoWifiAdminV1))
+            return Result::failure(ErrorCode::InvalidArgument);
         return provisioningNoisePattern(profile, pattern);
     }
     if (profile.mode == ApplicationMode::Direct) {
@@ -140,7 +151,7 @@ Result validateModeProfile(const ModeProfile& profile) {
             ModeCapabilityNoiseNn |
             ModeCapabilityNoiseNnPsk0 |
             ModeCapabilityEnrollmentV2 |
-            ModeCapabilityWifiConfigV1);
+            ModeCapabilityWifiConfigV1 | ModeCapabilityUnoWifiAdminV1);
         const bool legacy =
             profile.wireVersion == kDirectBbp2WireVersion &&
             profile.capabilities == required &&

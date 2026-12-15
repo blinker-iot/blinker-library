@@ -429,11 +429,20 @@ Result RenesasUnoPreferencesBlobBank::writeRecord(
     Result ready = owner.prepare();
     if (!ready) { secureZero(encoded); secureZero(verified); return ready; }
     owner.writing();
+#if BLINKER_UNO_BOUNDED_MODEM
+#if !defined(BLINKER_UNO_BOUNDED_PREFPUT_API_VERSION) || BLINKER_UNO_BOUNDED_PREFPUT_API_VERSION != 1
+#error "Bounded journal requires matching atomic PREFPUT Core"
+#endif
+    size_t accepted = 0U;
+    ready = owner.complete(modem.putBlob(slotKey, encoded.data, encodedSize, accepted) &&
+                           accepted == encodedSize);
+#else
     std::string response;
     modem.write_nowait(std::string(PROMPT(_PREF_PUT)), response,
         "%s%s,%d,%d\r\n", CMD_WRITE(_PREF_PUT), slotKey, PT_BLOB, static_cast<int>(encodedSize));
     owner.prepareWriteResponse();
     ready = owner.complete(modem.passthrough(encoded.data, encodedSize));
+#endif
     if (!ready) { secureZero(encoded); secureZero(verified); return ready; }
 
     bool present = false;
