@@ -1,0 +1,70 @@
+{
+  "schema": "ESP8266_ATOMIC_STORAGE_LOCAL_DELIVERY_V1",
+  "physicalRow": 26,
+  "sourceCommit": "5fc52687759cedab6131a04a67db36ff5ae005bf",
+  "scope": "EXPLICIT_OPT_IN_NEW_BANK_WITH_READONLY_LEGACY_MIGRATION",
+  "hostTestsPassed": 2,
+  "hostTestsFailed": 0,
+  "hostLog": "C:\\Users\\Administrator\\.codex\\worktrees\\qzl-20261215\\blinker-library\\build\\esp8266-atomic-bank-cmake\\Testing\\Temporary\\LastTest.log",
+  "hostLogSha256": "1b24a0f0a261c1aad7e78a7148c3b7bb314363b769f5365fc0c6c6e8e2a2f7a1",
+  "hostCoreLibrarySha256": "11fb22ab4b9397e4b1faf9695384adf731e3410989637d5dda5473b8abb3acee",
+  "targetRoot": "C:\\Users\\Administrator\\.codex\\worktrees\\qzl-20261215\\blinker-library\\build\\esp8266-atomic-target-c04b00f8084d4c62b8a7f8e6a207b2cc",
+  "targetResultSha256": "0b3178f2e26bee8afb3e4290dd43ba19df7d44e68739d8ee271fb1563c292d9d",
+  "targetLogSha256": "c3182d0b3e3fcc9b408ab730fe75968435796153b82cfc2ef1c13c0ca0cbe909",
+  "targetInputsSha256": "125e012bf0daca40afcf312816f7c3ce6a0ab062beea55e97f7954828ad01bcb",
+  "target": {
+    "exitCode": 0,
+    "argv": [
+      "C:/Program Files/Arduino IDE/resources/app/lib/backend/resources/arduino-cli.exe",
+      "compile",
+      "--jobs",
+      "1",
+      "--verbose",
+      "--config-file",
+      "C:\\Users\\Administrator\\.codex\\worktrees\\qzl-20261215\\blinker-library\\build\\esp8266-atomic-target-c04b00f8084d4c62b8a7f8e6a207b2cc\\cli.json",
+      "--fqbn",
+      "esp8266:esp8266:generic:eesz=1M64,FlashMode=dout,FlashFreq=40,xtal=80,wipe=none",
+      "--build-path",
+      "C:\\Users\\Administrator\\.codex\\worktrees\\qzl-20261215\\blinker-library\\build\\esp8266-atomic-target-c04b00f8084d4c62b8a7f8e6a207b2cc\\target",
+      "--build-property",
+      "compiler.cpp.extra_flags=-IC:/Users/Administrator/.codex/worktrees/qzl-20261215/blinker-library/src -IC:/Users/Administrator/.codex/worktrees/qzl-20261215/blinker-library/tests/arduino/CompileEsp8266AtomicBank -include C:/Users/Administrator/.codex/worktrees/qzl-20261215/blinker-library/tests/arduino/CompileEsp8266AtomicBank/Selection.h",
+      "--build-property",
+      "recipe.hooks.linking.prelink.2.pattern=\"{runtime.tools.python3.path}/python3\" -I \"{runtime.tools.cp}\" \"C:/Users/Administrator/.codex/worktrees/qzl-20261215/blinker-library/tests/internal/esp8266_atomic_bank/eagle.flash.atomic.ld\" \"{build.path}/ld_h/local.eagle.flash.ld.h\"",
+      "C:\\Users\\Administrator\\.codex\\worktrees\\qzl-20261215\\blinker-library\\build\\esp8266-atomic-target-c04b00f8084d4c62b8a7f8e6a207b2cc\\sketch\\CompileEsp8266AtomicBank"
+    ],
+    "hardware": false,
+    "formatOrMigrationExecuted": false,
+    "ownedInputsUnchanged": true,
+    "artifacts": [
+      {
+        "name": "CompileEsp8266AtomicBank.ino.bin",
+        "bytes": 274768,
+        "sha256": "405aa073747a25202f2f77edf55b512d59f5af1864f9eabb528dedde60841c80"
+      },
+      {
+        "name": "CompileEsp8266AtomicBank.ino.elf",
+        "bytes": 2187996,
+        "sha256": "519398c910332f59bbb802d28f2500306e5362255738ffe8e2e9f34e76e53938"
+      }
+    ],
+    "layoutMatched": true,
+    "migrationEntryLinked": true,
+    "compiled": true
+  },
+  "hostCoverage": {
+    "bankReplaceAndClearWriteCuts": 2088,
+    "bankEraseCuts": 4096,
+    "legacyMigrationWriteCuts": 1044,
+    "legacyMigrationEraseCuts": 4096,
+    "postSwitchWriteCuts": 1044,
+    "invalidLegacyNoMutation": true,
+    "legacyBytesAndCommitCountUnchanged": true
+  },
+  "defaultLegacyBackendChanged": false,
+  "hardwareAcceptance": false,
+  "uploaded": false,
+  "companyDeployed": false,
+  "githubPushed": false,
+  "note": "Default EEPROM branch remains historical; new backend requires library-wide explicit layout selection and independently proven real reservation. This reference shrinks FS and cannot be installed over an unexamined existing FS.",
+  "intermediateOutputs": "Earlier esp8266-atomic-target-* roots are diagnostic/nonfinal and preserved; no historical failure was relabelled."
+}
