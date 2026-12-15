@@ -53,6 +53,63 @@ function policy({marker, sequence}, spki) {
     sequence + 'U, {' + [...spki].join(',') + '}};\n';
 }
 
+// Arduino ESP8266 Core 3.1.2 tools/elf2bin.py emits two images. Its eboot
+// copies the staged bytes over the running sketch, without a fallback slot.
+// Validate the input file itself before signing, not just the signed transfer.
+function validateEsp8266(image) {
+  const app = 4096;
+  const sizeAt = app + 16;
+  const crcAt = sizeAt + 4;
+  const flashKiB = [512, 256, 1024, 2048, 4096, 0, 0, 0, 8192, 16384];
+  requireTrue(image.length >= 4128 && image.length % 16 === 0 &&
+    image.readUInt32LE(sizeAt) === image.length, 'invalid ESP8266 sketch length');
+  requireTrue(image[2] <= 3 && [0, 1, 2, 15].includes(image[3] & 15) &&
+    image.length <= flashKiB[image[3] >>> 4] * 1024, 'invalid ESP8266 flash configuration');
+
+  // The two CRC words are inserted *after* both section checksums and the
+  // whole-image CRC were computed. Mask in place logically, never mutate image.
+  const byte = at => at >= sizeAt && at < crcAt + 4 ? 0 : image[at];
+  function section(start, limit, layout) {
+    requireTrue(image[start] === 0xe9 && image[start + 1] === layout.length &&
+      image[start + 2] === image[2] && image[start + 3] === image[3], 'invalid ESP8266 section header');
+    const entry = image.readUInt32LE(start + 4);
+    let pos = start + 8, sum = 0xef, entryInCode = false;
+    const ranges = [];
+    for (const [min, max, executable] of layout) {
+      requireTrue(pos + 8 <= limit, 'truncated ESP8266 segment header');
+      const address = image.readUInt32LE(pos);
+      const size = image.readUInt32LE(pos + 4);
+      pos += 8;
+      requireTrue(size && size <= limit - pos && address >= min && address + size <= max &&
+        !ranges.some(([lo,hi]) => address < hi && address + size > lo), 'invalid ESP8266 segment');
+      if (pos === sizeAt) requireTrue(address === 0x40201010 && size >= 8, 'invalid ESP8266 irom layout');
+      ranges.push([address, address + size]);
+      if (executable && entry >= address && entry < address + size) entryInCode = true;
+      const end = pos + size;
+      while (pos < end) sum ^= byte(pos++);
+    }
+    requireTrue(entryInCode, 'invalid ESP8266 entry point');
+    const end = (pos + 16) & ~15;
+    requireTrue(start === app ? end === limit : end + 8 <= limit, 'invalid ESP8266 section size');
+    while (pos < end - 1) requireTrue(image[pos++] === 0, 'invalid ESP8266 checksum padding');
+    requireTrue(image[pos++] === sum, 'invalid ESP8266 section checksum');
+    while (pos < limit) requireTrue(image[pos++] === 0xaa, 'invalid ESP8266 eboot padding');
+  }
+
+  const data = [0x3ffe8000, 0x40000000, false];
+  const code = [0x40100000, 0x4010c000, true];
+  section(0, app, [[0x4010f000, 0x40110000, true], data]);
+  section(app, image.length, [[0x40201010, 0x40300000, false], code, code, data, data]);
+  // Non-reflected CRC-32/MPEG-2, no final XOR.
+  let crc = 0xffffffff;
+  for (let pos = 0; pos < image.length; ++pos) {
+    crc ^= byte(pos) << 24;
+    for (let bit = 0; bit < 8; ++bit)
+      crc = (crc << 1) ^ (crc < 0 ? 0x04c11db7 : 0);
+  }
+  requireTrue((crc >>> 0) === image.readUInt32LE(crcAt), 'invalid ESP8266 sketch CRC');
+}
+
 function prefix(options, image, spki) {
   const {marker, sequence, mac, chip} = options;
   policy(options, spki);
@@ -64,8 +121,7 @@ function prefix(options, image, spki) {
   if (layout) requireTrue(chip === layout.chip && (image[3] >>> 4) === layout.flash &&
     image.length <= layout.maxBytes, 'incompatible firmware trial layout');
   if (chip === 'esp8266') {
-    requireTrue(image.length > 4096 && image[4096] === 0xe9 &&
-      image.readUInt16LE(6) === 0x4010 && image.readUInt16LE(10) === 0x4010, 'expected Arduino ESP8266 image');
+    validateEsp8266(image);
   } else {
     requireTrue(ids.has(chip) && image.readUInt16LE(12) === ids.get(chip) &&
       image.readUInt32LE(32) === 0xabcd5432, 'wrong ESP32 chip or not an application');

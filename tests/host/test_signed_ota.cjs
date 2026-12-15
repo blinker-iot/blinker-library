@@ -51,14 +51,96 @@ test('reject invalid policies, multicast, bootloader and mismatched families', (
     Buffer.concat([wrongFlash, Buffer.alloc(0x198000)]),spki,privateKey), /trial layout/);
 });
 
-test('Arduino 8266 raw sketch and all supported IDF chip IDs', () => {
-  const esp8266 = Buffer.alloc(8192);
-  esp8266[0] = esp8266[4096] = 0xe9;
-  esp8266[1] = 2;
-  esp8266.writeUInt16LE(0x4010, 6);
-  esp8266.writeUInt16LE(0x4010, 10);
-  const target = {...options, chip:'esp8266', marker:'E8266A01'};
-  assert.equal(verify(target, sign(target,esp8266,spki,privateKey), spki).bytes, 8192);
+const target8266 = {...options, chip:'esp8266', marker:'E8266A01'};
+
+// Synthetic two-section test file, never bootable code. Keep this reference
+// CRC bit-oriented to check the signed tool's byte-oriented implementation.
+function refreshCrc(bytes) {
+  bytes.fill(0, 4112, 4120);
+  let value = 0xffffffff;
+  for (const octet of bytes) {
+    for (let bit = 7; bit >= 0; --bit) {
+      const top = (value >>> 31) ^ ((octet >>> bit) & 1);
+      value = ((value * 2) >>> 0) ^ (top ? 0x04c11db7 : 0);
+    }
+  }
+  bytes.writeUInt32LE(bytes.length, 4112);
+  bytes.writeUInt32LE(value >>> 0, 4116);
+  return bytes;
+}
+
+function sketch8266() {
+  const bytes = Buffer.alloc(4096 + 128);
+  bytes.fill(0xaa, 64, 4096);
+  function section(start, entry, segments) {
+    bytes.set([0xe9, segments.length, 2, 0x40], start);
+    bytes.writeUInt32LE(entry, start + 4);
+    let pos = start + 8, sum = 0xef;
+    for (const [addr, size] of segments) {
+      bytes.writeUInt32LE(addr, pos);
+      bytes.writeUInt32LE(size, pos + 4);
+      pos += 8;
+      for (let n = 0; n < size; ++n) {
+        bytes[pos] = n + 1;
+        if (pos >= 4112 && pos < 4120) bytes[pos] = 0;
+        sum ^= bytes[pos++];
+      }
+    }
+    bytes[pos | 15] = sum;
+  }
+  section(0, 0x4010f000, [[0x4010f000, 16], [0x3fff2000, 8]]);
+  section(4096, 0x40100000, [[0x40201010, 16], [0x40100000, 16],
+    [0x40100010, 16], [0x3ffe8000, 8], [0x3ffe8008, 8]]);
+  return refreshCrc(bytes);
+}
+
+test('ESP8266 Core 3.1.2 raw eboot + application, no mutation or re-signing malformed inputs', () => {
+  const sketch = sketch8266();
+  const before = Buffer.from(sketch);
+  const release = sign(target8266, sketch, spki, privateKey);
+  assert.equal(verify(target8266, release, spki).bytes, sketch.length);
+  assert.deepEqual(sketch, before);
+  for (const bad of [
+    sketch.subarray(0, 4097), sketch.subarray(0, 4119), sketch.subarray(0, -1),
+    sketch.subarray(0, -16), Buffer.concat([sketch, Buffer.alloc(16)]),
+  ]) {
+    assert.throws(() => sign(target8266, bad, spki, privateKey), /sketch length/);
+    assert.throws(() => verify(target8266, {...release, image:bad}, spki), /sketch length/);
+  }
+  // The section XOR checksum cannot detect equal bit flips in two bytes.
+  const corrupt = Buffer.from(sketch);
+  corrupt[4120] ^= 1;
+  corrupt[4121] ^= 1;
+  assert.throws(() => sign(target8266, corrupt, spki, privateKey), /sketch CRC/);
+  for (const offset of [4112, 4116]) {
+    const changed = Buffer.from(sketch);
+    changed[offset] ^= 1;
+    assert.throws(() => sign(target8266, changed, spki, privateKey), /sketch (length|CRC)/);
+  }
+});
+
+test('ESP8266 rejects wrong headers, section bounds, padding or checksums even with a fresh CRC', () => {
+  for (const [offset, reason] of [
+    [1, /section header/], [4 + 2, /entry point/], [12 + 2, /segment/],
+    [53, /padding/], [63, /section checksum/], [64, /eboot padding/],
+    [4096, /section header/], [4097, /section header/], [4098, /section header/],
+    [4099, /section header/], [4102, /entry point/], [4104, /irom layout/],
+    [4111, /segment/], [4120, /section checksum/], [4223, /section checksum/],
+  ]) {
+    const changed = sketch8266();
+    changed[offset] ^= 1;
+    refreshCrc(changed);
+    // A missing private key also ensures validation completed before signing.
+    assert.throws(() => sign(target8266, changed, spki, null), reason, 'offset ' + offset);
+  }
+  const appended = refreshCrc(Buffer.concat([sketch8266(), Buffer.alloc(16)]));
+  assert.throws(() => sign(target8266, appended, spki, privateKey), /section size/);
+  const overlapped = sketch8266();
+  overlapped.writeUInt32LE(0x40100004, 4152);
+  assert.throws(() => sign(target8266, refreshCrc(overlapped), spki, privateKey), /segment/);
+});
+
+test('all supported IDF chip IDs', () => {
   for (const [chip,id] of Object.entries({esp32:0,esp32s2:2,esp32s3:9,esp32c3:5,esp32c5:23,esp32c6:13,
     esp32h2:16,esp32p4:18,esp32c2:12,esp32c61:20,esp32h21:25,esp32h4:28})) {
     const sample = Buffer.from(image);
