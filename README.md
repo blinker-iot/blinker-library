@@ -46,6 +46,20 @@ void loop() {
 }
 ```
 
+## Signed WiFi OTA for ESP boards
+
+Open the separate [EspWiFiOtaQuickStart example](examples/EspWiFiOtaQuickStart/README.md)
+for an ESP32 manual WiFi product. In a private copy, configure the network,
+choose an unused pull-up input for a local button and add the public signing
+policy. Without the policy, the sketch has no OTA listener. With it, a
+two-second button hold opens one window. Cloud commands and reconnects
+cannot request an update. Ordinary QuickStarts are unchanged.
+
+Use the [signing and delivery guide](docs/ESP_SIGNED_OTA.md) in the matching
+source checkout. Verify the actual partition layout and the receiver
+already running on the board. ESP8266 is a separate source-only experiment.
+This example does not extend the cloud beta or installed compilation matrix.
+
 ## BLE QuickStart
 
 ```cpp

@@ -1,6 +1,7 @@
 #include <BlinkerV2/arduino/ota/SignedReceiver.h>
 #include <BlinkerV2/arduino/ota/MaintenanceWindow.h>
 #include <BlinkerV2/arduino/ota/EspOtaSafety.h>
+#include "../../examples/EspWiFiOtaQuickStart/OtaButton.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -177,6 +178,52 @@ void wifiMaintenanceWindow() {
     CHECK(!std::strcmp(Station::lastReply, "STAGED\n"));
     CHECK(!window.active() && !window.arm(f.policy, 40012));
     CHECK(Station::clientCloses == 3 && Station::serverCloses == 4);
+}
+
+void buttonMaintenanceWindow() {
+    Fixture f;
+    ota::detail::MaintenanceWindow<Station,Receiver> window;
+    OtaButton button;
+    Station::connected = Station::listenerOk = true;
+    Station::waiting = false;
+    const size_t opens = Station::opens;
+    const auto sample = [&](uint32_t now, bool pressed) {
+        const bool enabled = !window.active() && (!pressed || Station::connected);
+        if (button.request(pressed, enabled, now)) window.arm(f.policy, now);
+        window.poll(now);
+    };
+    sample(0, true);
+    sample(6000, true);
+    sample(6100, false);
+    sample(6200, true);
+    sample(8199, true);
+    sample(8200, false);
+    CHECK(!window.active() && Station::opens == opens);
+    sample(0xfffffff0U, true);
+    sample(1983, true);
+    CHECK(!window.active());
+    sample(1984, true);
+    CHECK(window.active() && Station::opens == opens + 1);
+    Station::connected = false;
+    sample(2000, true);
+    Station::connected = true;
+    sample(2010, true);
+    sample(5000, true);
+    CHECK(!window.active() && Station::opens == opens + 1);
+    sample(5010, false);
+    sample(5020, true);
+    Station::connected = false;
+    sample(5900, true);
+    Station::connected = true;
+    sample(8000, true);
+    CHECK(!window.active());
+    sample(8100, false);
+    sample(8200, true);
+    sample(10200, true);
+    CHECK(window.active() && Station::opens == opens + 2);
+    sample(70200, true);
+    sample(74500, true);
+    CHECK(!window.active() && Station::opens == opens + 2);
 }
 
 void uncertainCommit() {
@@ -461,6 +508,7 @@ void failedFrames() {
 
 int main(int argc, char** argv) {
     wifiMaintenanceWindow();
+    buttonMaintenanceWindow();
     uncertainCommit();
     stationLifetime();
     layoutIntegrity();

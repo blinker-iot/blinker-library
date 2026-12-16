@@ -4,6 +4,11 @@
 库的唯一构建器是 `tools/build_arduino_release.py`；`verify_installed_release.py` 将同一个 ZIP 安装到独立
 sketchbook，再按七目标矩阵编译安装目录的四个普通通信示例。源码树编译/历史成功不能替代 ZIP 安装证据。
 
+独立的 `EspWiFiOtaQuickStart` 只在用户私有草稿中同时配置本地策略与按钮时启用签名接收。
+它不属于上述七目标，不改变普通示例链接范围。发行文件与占位符检查见
+`tests/release/test_esp_wifi_ota_example.py`，本地按钮与窗口清退见 `blinker_signed_ota_tests`。
+机型编译应另核对已配置和未配置的 ELF，实际升级还需具备匹配接收器、分区和启动验收条件。
+
 同一ZIP另含`R4TasksQuickStart`受维护四槽Plain参考。它在无匹配profile时明确编译拒绝，
 不属于上述普通七目标；其原Core／Modem保护／heap与全消费者配置由
 `tools/prepare_r4_restricted_release.py`单独构建并核最终ELF。该矩阵不据此增加一个普通R4任务目标，

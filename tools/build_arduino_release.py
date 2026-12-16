@@ -29,6 +29,7 @@ PUBLIC_EXAMPLES = (
     "CloudSmokeTest",
     "R4TasksQuickStart",
     "Esp32SoftApTasksQuickStart",
+    "EspWiFiOtaQuickStart",
 )
 R4_TASK_CREDENTIALS = {
     "R4_DEVICE_KEY": "REPLACE_DEVICE_KEY",
@@ -124,6 +125,21 @@ def validate_esp32_task_example(example: Path) -> None:
         raise ValueError("ESP32 task reference must retain the public PoP placeholder only")
 
 
+def validate_esp_ota_example(example: Path) -> None:
+    """Ship only the unconfigured example. A private copy never belongs here."""
+    expected = {"EspWiFiOtaQuickStart.ino", "OtaButton.h", "UserConfig.h", "README.md"}
+    if example.is_symlink() or {file.name for file in example.iterdir()} != expected or any(
+            path.is_symlink() or not path.is_file() for path in example.iterdir()):
+        raise ValueError("ESP WiFi OTA example requires only its public sketch, button, config and README")
+    if (example / "UserConfig.h").read_text(encoding="utf-8").splitlines() != [
+            "#pragma once",
+            '#define WIFI_OTA_DEVICE_KEY "REPLACE_WITH_DEVICE_KEY"',
+            '#define WIFI_OTA_SSID "YOUR_WIFI_SSID"',
+            '#define WIFI_OTA_PASSWORD "YOUR_WIFI_PASSWORD"',
+            "#define WIFI_OTA_BUTTON_PIN (-1)"]:
+        raise ValueError("ESP WiFi OTA example must retain the public placeholders and unset button")
+
+
 def validate() -> tuple[dict[str, str], tuple[Path, ...]]:
     properties = read_properties()
     required = {
@@ -165,6 +181,8 @@ def validate() -> tuple[dict[str, str], tuple[Path, ...]]:
         "BlinkerWiFi.h",
         "BlinkerBLE.h",
         "BlinkerWiFiBLE.h",
+        "BlinkerOTA.h",
+        "BlinkerWiFiOTA.h",
     ):
         if not (source / header).is_file():
             raise ValueError(f"public header is missing: {header}")
@@ -200,6 +218,7 @@ def validate() -> tuple[dict[str, str], tuple[Path, ...]]:
             raise ValueError(f"example sketch is missing: {name}")
     validate_r4_task_example(example_root / "R4TasksQuickStart")
     validate_esp32_task_example(example_root / "Esp32SoftApTasksQuickStart")
+    validate_esp_ota_example(example_root / "EspWiFiOtaQuickStart")
 
     files: list[Path] = []
     for name in ROOT_FILES:
@@ -212,6 +231,8 @@ def validate() -> tuple[dict[str, str], tuple[Path, ...]]:
         files.extend(
             path for path in (example_root / name).rglob("*") if path.is_file()
         )
+    if any(path.name.casefold() == "localotapolicy.h" for path in files):
+        raise ValueError("local OTA policy must remain outside the release library")
     private_configuration = next(
         (path for path in files if path.name.casefold() == "privateprovisioningconfig.h"),
         None,
@@ -223,7 +244,7 @@ def validate() -> tuple[dict[str, str], tuple[Path, ...]]:
         )
     root_files = {REPOSITORY / name for name in ROOT_FILES}
     reference_docs = {example_root / name / "README.md" for name in
-                      ("R4TasksQuickStart", "Esp32SoftApTasksQuickStart")}
+                      ("R4TasksQuickStart", "Esp32SoftApTasksQuickStart", "EspWiFiOtaQuickStart")}
     source_suffixes = {".h", ".hpp", ".c", ".cpp", ".inc", ".ipp", ".ino"}
     invalid = [
         path for path in files

@@ -4,10 +4,20 @@
 
 ## 接入
 
+### 可从 Arduino IDE 打开的示例
+
+使用 [EspWiFiOtaQuickStart](../examples/EspWiFiOtaQuickStart/README.md)。先在库目录外另存草稿，填入自己副本中 `UserConfig.h` 的三项配置。保留占位符时不启动产品。填好配置但没有本地策略时，只运行普通 WiFi 产品。原有示例的行为不变。
+
+启用签名更新时，按所用板卡的原理图选择一个空闲、支持内部上拉的输入脚，避开启动、Flash 和总线引脚。在副本中设置 `WIFI_OTA_BUTTON_PIN`，接入对地常开按钮。按下方步骤生成当前版本的 `LocalOtaPolicy.h`，放在草稿旁。没有选脚时，带策略的示例将拒绝编译。不得将配置过的草稿或策略头放回发行库。
+
+WiFi 已连接时，先松开按钮，再按住两秒以申请一次窗口。已开窗期间、上电就按住、断线时持续按住或 WiFi 自动重连均不会重复申请。开窗后 60 秒内只接受一次连接。结果不明或已暂存时不要重复投递。该示例不主动重启，不开启实验自动窗口，也不改变默认架构或云端试点范围。
+
+### 其他集成入口
+
 - 源码入口为 `src/BlinkerOTA.h`，不会随 `Blinker.h` 自动运行。适配 Arduino-ESP32 3.x 和 ESP8266 3.1.2。默认发行架构白名单未扩展，ESP8266 使用本地源码编译时有架构警告。
 - 正常 WiFi Product 示例在 `tests/arduino/CompileWiFiProductOta/CompileWiFiProductOta.ino`。在本地草稿里替换设备与网络配置占位符。已有产品保留自己的配网、设备初始化、业务回调和 `Blinker.run()`，不要照搬示例凭据或再次初始化 Wi-Fi。没有 `LocalOtaPolicy.h` 时 OTA 关闭，原业务照常运行。
 - 已保存网络的独立示例在 `tests/arduino/CompileSignedOta/CompileSignedOta.ino`。没有策略头时示例不调用联网或监听。默认由本地串口输入小写 u 调用 `armOtaWindow()`，打开单次窗口。
-- 两个示例只在受控实验网络可显式设置 `BLINKER_OTA_ONCE_AT_CONNECT=1`，每次启动至多首次联网后尝试开窗一次。未设置或设为 0 时不自动开窗。不要在公网暴露监听器。
+- 上面两个 `tests/arduino` 编译样例只在受控实验网络可显式设置 `BLINKER_OTA_ONCE_AT_CONNECT=1`，每次启动至多首次联网后尝试开窗一次。未设置或设为 0 时不自动开窗。不要在公网暴露监听器。
 - 接收器本身只要求流具备 `available()`、`connected()`、`read(uint8_t*,size_t)`，不扫描设备，不解析域名，不建立连接。没有原生 Wi-Fi 的型号需由调用方提供网络流。断网时由调用方立即 `cancel()` 并清退连接。每次轮询最多一次 1024 字节读，空闲 10 秒、总计 180 秒超时。底层擦写、验签仍会消耗同步执行时间。
 - 仅在主循环使用一个接收器，禁止同时运行其他使用全局 Update 的操作。不要在中断、蓝牙回调或多个任务中直接调用。ESP8266 依赖核心的 BearSSL 第二栈和写入缓冲，堆空间不足时应拒绝进入维护。
 
