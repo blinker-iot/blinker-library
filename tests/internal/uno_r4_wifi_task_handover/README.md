@@ -1,0 +1,41 @@
+# UNO R4 配网与定时共用存储
+
+本用例补充 [第 24 行冷启动回归](../../../docs/UNO-R4-ROW24-COLD-RECOVERY-20261216.md)。原有手工 WiFi 四槽构建和独立配网协议测试继续保留。这里让配网应用、实例、管理员记录、WiFi 配置和四槽定时使用同一份 `RenesasUnoPreferencesBlobBank`，并在重建所有对象后检查持久化状态。
+
+## 主机验证
+
+`main.cpp` 使用原库 `UnoWifiProvisioningApplication` 校验双向管理员证明。测试在已建立安全通道的边界输入固定测试摘要。管理员、授时、任务授权和时钟均使用测试数据。SDK Preferences 及传输异常由现有 Renesas 存根模拟。任务写入使用原库的四槽策略、持久化编解码和 `TaskEngine`。
+
+- 首次配网和替换已确认的网络都从四条已持久化的 UTC 任务开始。排队回执不得写入。主循环提交后查询结果，重复序号不能重放。排队后轮换管理员凭据会拒绝旧请求。
+- 分别在写入网络资料和切换生效网络时，注入已写但返回失败、读回失败、元数据读取失败、校验损坏和拒写。失败后不重复提交。比较全部非 WiFi 原始记录，确保实例、管理员和任务保持不变。
+- 模拟断电后加载原选择器所指的网络，已切换时使用新网络。首次提交只有孤立资料或无效记录时，拒绝用 Sketch 默认配置覆盖。此时确认任务记录未丢，业务等待人工恢复。
+- 有可用网络时检查四条任务、可信时间恢复前无回调、到期执行一次、任务写入不改变网络。第二次冷启动不得重复执行。
+
+在仓库根目录使用本机 CMake 和 MSVC x64，无需外部依赖下载。
+
+```powershell
+$out = 'build/r24-join'
+cmake -S tests/host -B "$out/core"
+cmake --build "$out/core" --config Release --target blinker_device_v2_core
+$lib = (Resolve-Path "$out/core/Release/blinker_device_v2_core.lib").Path
+cmake -S tests/internal/uno_r4_wifi_task_handover -B "$out/host" "-DBLINKER_PORTABLE_CORE=$lib"
+cmake --build "$out/host" --config Release --target uno_wifi_task_handover
+ctest --test-dir "$out/host" -C Release -V
+```
+
+## ARM 链接检查
+
+[UnoR4WifiTaskHandover](../arduino/UnoR4WifiTaskHandover/UnoR4WifiTaskHandover.ino) 与上述主机测试共用同一个 C++ 对象图。它只保留函数地址，`setup()` 和 `loop()` 不进入测试图。不要上传这个探针。使用本机已安装的 Arduino Renesas UNO 1.5.3、GCC 7-2017q4 和离线 CLI 配置，令 `$cliConfig` 指向独立配置文件，`$pubsub`、`$crypto` 指向本机已安装目录。
+
+```powershell
+$env:ARDUINO_UPDATER_ENABLE_NOTIFICATION='false'
+$sketch = (Resolve-Path tests/internal/arduino/UnoR4WifiTaskHandover).Path
+$flags = "-I$($sketch.Replace('\','/')) -DBLINKER_UNO_HANDOVER_LINK_ONLY=1"
+arduino-cli compile --config-file $cliConfig --jobs 2 --fqbn arduino:renesas_uno:unor4wifi `
+  --build-path "$out/arm" --library (Get-Location).Path --library $pubsub --library $crypto `
+  --build-property "compiler.cpp.extra_flags=$flags" $sketch
+arm-none-eabi-nm -S -C "$out/arm/UnoR4WifiTaskHandover.ino.elf" |
+  Select-String 'uno_handover::compose|UnoWifiProvisioningApplication::(handle|poll)|computeUnoWifiAdminProof|RenesasUnoPreferencesBlobBank::(loadBounded|replaceBounded)|WifiCredentialStore::commit|TaskSnapshotStore::(load|replace)|TaskEngine::(begin|poll)'
+```
+
+标准 Core 只验证上述共用存储组件的 ARM 可链接性。该探针没有受保护 HCI 或 Secure Carrier 接口，也没有手机交互、网络认证、真实任务授权、无线连接或物理断电证据。没有改变受限构建、正式入口或准入条件。

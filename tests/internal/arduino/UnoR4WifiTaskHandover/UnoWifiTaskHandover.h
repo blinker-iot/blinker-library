@@ -1,0 +1,75 @@
+#pragma once
+// Shared host/ARM test graph. One bank, no BLE, cloud, enrollment or grants.
+#include <BlinkerV2/arduino/ports/uno_r4/UnoR4TaskStorage.h>
+#include <BlinkerV2/provisioning/UnoWifiProfileStartup.h>
+#include <BlinkerV2/provisioning/UnoWifiProvisioningApplication.h>
+#include <BlinkerV2/runtime/TaskEngine.h>
+
+namespace uno_handover {
+using namespace blinker;
+
+class Graph : private IUnoWifiSetupAdmission {
+    static WifiCredentialStoreConfig storageConfig() {
+        WifiCredentialStoreConfig value;
+        value.allowPlainFlash = true;
+        return value;
+    }
+    static TaskWritePolicy policy() {
+        TaskWritePolicy p;
+        p.windowMillis = 60000;
+        p.writesPerWindow = 10;
+        p.minimumStartMillis = 30000;
+        p.maximumCommitMillis = 1000;
+        return p;
+    }
+    // The caller owns the physical/transport gate. Exercise the profile and
+    // modem checks that must still hold at the time of the queued write.
+    Result validate(UnoWifiPurpose purpose) override {
+        if (!window || purpose != expected || renesasUnoModemOwner().quarantined())
+            return Result::failure(ErrorCode::StateConflict);
+        if (purpose == UnoWifiPurpose::EmptyNetwork) return wifi.verifyInitialNetworkEmpty();
+        WifiCredentialProfile current;
+        Result r = wifi.load(current);
+        clearWifiCredentialProfile(current);
+        return r;
+    }
+public:
+    RenesasUnoPreferencesBlobBank bank;
+    DeviceInstanceId id;
+    DeviceAccessStore access;
+    WifiCredentialStore wifi;
+    RenesasUnoTaskSnapshotBlobStore<4> blob;
+    uint8_t scratch[RenesasUnoTaskSnapshotBlobStore<4>::maximumSnapshotSize];
+    TaskSnapshotStore snapshots;
+    TaskSnapshotRecord records[4];
+    TaskRuntimeSlot slots[4];
+    TaskEngine tasks;
+    UnoWifiProvisioningApplication app;
+    UnoWifiPurpose expected = UnoWifiPurpose::EmptyNetwork;
+    bool window = false;
+
+    Graph(IRandom& random, IClock& clock, ITaskEnvironment& environment, ITaskTarget& target)
+        : access(bank.deviceAccessBlob()),
+          wifi(bank.wifiSelectorBlob(), bank.wifiSlot0Blob(), bank.wifiSlot1Blob(), storageConfig()),
+          blob(bank), snapshots(blob, MutableByteSpan(scratch, sizeof scratch)),
+          tasks(snapshots, environment, target, records, slots, 4, policy()),
+          app(id, random, clock, access, wifi, *this) {}
+    ~Graph() {
+        app.endSession();
+        wifi.end();
+        bank.end();
+    }
+    Result openExisting() {
+        Result r = bank.begin();
+        if (r) r = DeviceInstanceIdStore(bank.deviceInstanceBlob()).load(id);
+        if (r) r = wifi.begin();
+        return r;
+    }
+    Result coldStart(const WifiNetworkConfig& fallback) {
+        Result r = openExisting();
+        if (r) r = prepareUnoWifiStoredProfile(wifi, fallback);
+        if (r) r = tasks.begin();
+        return r;
+    }
+};
+} // namespace uno_handover
