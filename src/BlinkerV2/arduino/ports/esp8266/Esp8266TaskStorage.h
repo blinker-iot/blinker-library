@@ -2,8 +2,11 @@
 #define BLINKER_ESP8266_TASK_STORAGE_H
 #include "../../../interface/IAtomicBlobStore.h"
 #include "../../../core/Crc32.h"
+#include "../../../core/SecureMemory.h"
 #include "../../../runtime/TaskSnapshotStore.h"
 #include <cstring>
+#include <memory>
+#include <new>
 namespace blinker {
 // Caller must reserve BOTH sectors outside app/OTA/FS/EEPROM/SDK system data.
 // No device geometry/default address is inferred by this interface.
@@ -14,6 +17,32 @@ public:
  virtual Result eraseSector(uint32_t address)=0;
  virtual Result write(uint32_t address,ByteView bytes)=0;
 };
+namespace esp8266_storage_detail {
+// Admission erases whole sectors. An empty record prefix alone says nothing
+// about a previous filesystem or an interrupted erase in the remaining bytes.
+// Both hardware ports accept aligned reads at the slot base only. Reuse one
+// transient sector off the ESP8266 stack, exclusively for explicit admission.
+inline Result requireErasedPair(IEsp8266TaskFlash& flash, uint32_t first, uint32_t second) {
+    std::unique_ptr<uint32_t[]> words(new (std::nothrow) uint32_t[1024]);
+    if (!words) return Result::failure(ErrorCode::CapacityExceeded);
+    const uint32_t slots[] = {first, second};
+    MutableByteSpan buffer(reinterpret_cast<uint8_t*>(words.get()), 4096);
+    Result result;
+    for (uint32_t address : slots) {
+        result = flash.read(address, buffer);
+        if (!result) break;
+        for (size_t i = 0; i < 1024; ++i) {
+            if (words[i] != UINT32_MAX) {
+                result = Result::failure(ErrorCode::InvalidEncoding);
+                break;
+            }
+        }
+        if (!result) break;
+    }
+    secureZero(buffer);
+    return result;
+}
+}
 struct Esp8266TaskReferenceLayout {
  uint32_t slot0,slot1,flashBytes;bool explicitlyReserved;
  Esp8266TaskReferenceLayout(uint32_t a,uint32_t b,uint32_t total,bool reserved)
@@ -65,6 +94,7 @@ private:
   Guard g(*this);if(!g.ok)return fail(ErrorCode::StateConflict);int selected=-1;uint32_t generation=0;size_t oldLength=0;
   Result r=select(selected,generation,oldLength);if(!r)return r;
   if(initialize ? selected>=0 : selected<0)return fail(ErrorCode::NotConfigured);
+  if(initialize){r=esp8266_storage_detail::requireErasedPair(flash_,layout_.slot0,layout_.slot1);if(!r)return r;}
   if(generation==0xffffffffU)return fail(ErrorCode::StateConflict);
   std::memset(encoded_,255,sizeof encoded_);put(encoded_,0x42545431);encoded_[4]=1;encoded_[5]=value.empty()?1:0;encoded_[6]=encoded_[7]=0;put(encoded_+8,generation+1);put(encoded_+12,uint32_t(value.size));
   if(value.size)std::memcpy(encoded_+16,value.data,value.size);put(encoded_+16+value.size,computeCrc32(ByteView(encoded_,16+value.size)));

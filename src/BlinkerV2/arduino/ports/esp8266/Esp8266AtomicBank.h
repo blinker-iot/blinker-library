@@ -68,6 +68,7 @@ private:
   Guard g(*this);if(!g.ok)return fail(ErrorCode::StateConflict);int selected=-1;uint32_t generation=0;size_t oldLength=0;
   Result r=select(selected,generation,oldLength);if(!r)return r;
   if(initialize ? selected>=0 : selected<0)return fail(ErrorCode::NotConfigured);
+  if(initialize){r=esp8266_storage_detail::requireErasedPair(flash_,layout_.slot0,layout_.slot1);if(!r)return r;}
   if(generation==0xffffffffU)return fail(ErrorCode::StateConflict);
   std::memset(encoded_,255,sizeof encoded_);put(encoded_,0x42414E31);encoded_[4]=1;encoded_[5]=value.empty()?1:0;encoded_[6]=encoded_[7]=0;put(encoded_+8,generation+1);put(encoded_+12,uint32_t(value.size));
   if(value.size)std::memcpy(encoded_+16,value.data,value.size);put(encoded_+16+value.size,computeCrc32(ByteView(encoded_,16+value.size)));

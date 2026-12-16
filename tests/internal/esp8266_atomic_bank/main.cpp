@@ -1,5 +1,6 @@
 #include <BlinkerV2/arduino/ports/esp8266/Esp8266AtomicBank.h>
 #include <BlinkerV2/core/Crc32.inc>
+#include <BlinkerV2/core/SecureMemory.inc>
 #include <vector>
 #include <cstring>
 #include <cstdio>
