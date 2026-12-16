@@ -8,6 +8,9 @@
 #include "../../ports/arduino/HardwareRandom.h"
 #include "../../ports/esp8266/Esp8266WiFi.h"
 #include <ESP8266WiFi.h>
+extern "C" {
+#include <user_interface.h>
+}
 
 namespace blinker { namespace esp8266_setup {
 
@@ -79,15 +82,31 @@ public:
             return false;
         }
         while (WiFi.status() != WL_CONNECTED && uint32_t(millis() - start) < 25000U) delay(50);
-        bool connected = WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0);
-#if defined(BLINKER_ESP8266_SETUP_ATOMIC)
-        connected = connected && WiFi.getMode() == WIFI_STA;
-#endif
+        const IPAddress ip = WiFi.localIP();
+        const bool connected = WiFi.status() == WL_CONNECTED && WiFi.getMode() == WIFI_STA &&
+                               ip[0] != 0 && ip[0] != 127 && ip[0] < 224 &&
+                               matchesStation(candidate);
         station.stop();
         return connected;
     }
 
 private:
+    // Core 3.1.2 can continue to connect when the SDK rejects a new station
+    // configuration. Never persist an untested candidate on an older link.
+    static bool matchesStation(const WifiCredentialProfile& candidate) {
+        station_config current = {};
+        const size_t ssid = candidate.ssidLength, password = candidate.credentialLength;
+        const bool matches = ssid && ssid <= sizeof current.ssid &&
+            password >= 8 && password < sizeof current.password &&
+            wifi_station_get_config(&current) &&
+            (ssid == sizeof current.ssid || current.ssid[ssid] == 0) &&
+            current.password[password] == 0 &&
+            !memcmp(current.ssid, candidate.ssid, ssid) &&
+            constantTimeEqual(ByteView(current.password, password), ByteView(candidate.credential, password));
+        wipe(current);
+        return matches;
+    }
+
     PlatformHardwareRandom random_;
     Exchange session_;
     WiFiServer server_;

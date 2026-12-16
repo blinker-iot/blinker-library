@@ -24,7 +24,7 @@ function load(file, dependencies) {
 }
 
 async function main() {
-  const peer = spawn(host, [], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
+  const peer = spawn(host, process.argv.slice(4), { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
   const finished = once(peer, 'exit');
   const lines = createInterface({ input: peer.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
   const timer = setTimeout(() => peer.kill(), 15000);
@@ -43,13 +43,16 @@ async function main() {
       } } },
     });
     const fixture = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1));
+    const short = ['short', 'longer-ssid', 'longer-credential'].includes(process.argv[4]);
     const result = await sender.sendEsp8266Setup(fixture.toString('base64url'),
-      ' 0123456789abcdef0123456789abcd ', ' 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abc ', () => true);
+      short ? 'A' : ' 0123456789abcdef0123456789abcd ',
+      short ? 'abcdefgh' : ' 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abc ', () => true);
     peer.stdin.end();
     assert.equal(result, 'received');
     assert.equal(posts, 2);
     assert.equal((await finished)[0], 0);
-    console.log('APP WebCrypto <-> ESP8266 BearSSL and negative checks passed');
+    console.log(process.argv[4] ? 'Setup window ' + process.argv[4] + ' passed' :
+      'APP WebCrypto <-> ESP8266 BearSSL and negative checks passed');
   } finally {
     clearTimeout(timer);
     if (peer.exitCode === null) peer.kill();

@@ -11,6 +11,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--core", required=True, type=Path)
     parser.add_argument("--app", required=True, type=Path)
+    parser.add_argument("--window-core", type=Path, help="Only run the full first-network sketch with this portable host library")
     args = parser.parse_args()
     bear = args.core.resolve() / "tools/sdk/ssl/bearssl"
     modules = ("symcipher/aes_ct.c", "symcipher/aes_ct_enc.c", "symcipher/aes_ct_ctr.c",
@@ -30,9 +31,31 @@ if __name__ == "__main__":
         (dest / "bearssl").mkdir()
         (dest / "bearssl/bearssl.h").write_text("#include <bearssl.h>\n")
         cl = ["cl", "/nologo", "/I.", f"/I{bear / 'src'}", f"/I{bear / 'inc'}", f"/I{repo / 'src'}"]
+        if args.window_core:
+            cl.append("/MD")
         subprocess.run([*cl, "/c", *(str(bear / "src" / m) for m in modules)], cwd=dest, check=True)
-        subprocess.run([*cl, "/EHsc", "/std:c++17", "/Fe:host.exe",
-                        str(repo / "tests/host/esp8266_setup_exchange.cpp"),
-                        *(Path(m).stem + ".obj" for m in modules)], cwd=dest, check=True)
-        subprocess.run(["node", str(here / "interop.cjs"), str(args.app.resolve()),
-                        str(dest / "host.exe")], cwd=dest, check=True)
+        host = repo / "tests/host/esp8266_setup_exchange.cpp"
+        link = []
+        if args.window_core:
+            host = repo / "tests/internal/esp8266_atomic_bank/setup_window.cpp"
+            link = [str(args.window_core.resolve(strict=True))]
+            cl.append(f"/I{host.parent}")
+            # All sketch support is in the isolated host translation unit. No
+            # private headers or local board configuration may enter this test.
+            for include in ("ESP8266WiFi", "BlinkerWiFi", "BlinkerWiFiOTA", "OtaButton",
+                            "LocalOtaPolicy", "user_interface", "HostLayout"):
+                (dest / (include + ".h")).write_text("#pragma once\n")
+            (dest / "Esp8266PrivateBoard.h").write_text(
+                "static BoardSetup board{}; static bool configured() { return true; }\n")
+        subprocess.run([*cl, "/EHsc", "/std:c++17", "/Fe:host.exe", str(host),
+                        *(Path(m).stem + ".obj" for m in modules), *link], cwd=dest, check=True)
+        run = ["node", str(here / "interop.cjs"), str(args.app.resolve()), str(dest / "host.exe")]
+        if not args.window_core:
+            subprocess.run(run, cwd=dest, check=True)
+        else:
+            for case in ("button", "virgin", "timeout"):
+                subprocess.run([str(dest / "host.exe"), case], cwd=dest, check=True, timeout=5)
+            for case in ("success", "short", "longer-ssid", "longer-credential",
+                         "wrong-password", "no-ip", "ap-active", "ap-stop", "legacy",
+                         "old-ssid", "old-credential", "config-unreadable", "bad-ip"):
+                subprocess.run([*run, case], cwd=dest, check=True, timeout=20)
