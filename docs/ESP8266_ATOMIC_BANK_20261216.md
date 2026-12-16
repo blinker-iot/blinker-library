@@ -22,3 +22,7 @@ Host: configure tests/internal/esp8266_atomic_bank with `BLINKER_ATOMIC_BANK_COR
 Target: `python -I -B tools/check_esp8266_atomic_bank.py` compiles the explicit test assembly with installed ESP8266 Core3.1.2, jobs1, isolated output/user/cache. It never invokes upload, initialization or migration. The compile sketch calls only read-only begin and retains a callable migration function in ELF; runtime maintenance is not executed. Target compile checks source hashes, fixed linker symbols and the live migration symbol. Earlier diagnostic outputs remain separate and do not establish final success.
 
 No physical board, power removal, installation, company deployment or GitHub push is covered by host/target compilation. Root owns resource registration and the shared task table.
+
+### Legacy migration precondition (December 17)
+
+Only the first empty admission record in slot zero and an otherwise erased pair of sectors are eligible for migration. A subsequent clear and a partially written second sector can both look empty through the public read interface. Neither permits importing the old identity. An interrupted migration with incomplete flash data requires an explicit recovery decision before any further write. The migration fixture compares all media bytes and counts erase and write calls in both refusal cases.

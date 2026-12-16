@@ -107,9 +107,11 @@ public:
  }
  Result migrateLegacySnapshot(ByteView original){
   if(ready_||failed_||!original.data||original.size!=1024)return Result::failure(ErrorCode::InvalidArgument);
-  size_t n=0;Result r=bank_.load(MutableByteSpan(image_,1024),n);if(r||r.code()!=ErrorCode::NotFound)return Result::failure(ErrorCode::StateConflict);
+  // NotFound includes later clears and torn writes. Only the original
+  // admission record and two otherwise erased sectors permit migration.
+  Result r=bank_.requireFreshAdmission();if(!r)return r;
   memcpy(image_,original.data,1024);r=validateLogical();if(!r)return r;failed_=true;r=bank_.replace(ByteView(image_,1024));if(!r)return r;
-  n=0;r=bank_.load(MutableByteSpan(image_,1024),n);if(!r||n!=1024||memcmp(image_,original.data,1024))return Result::failure(ErrorCode::InvalidEncoding);
+  size_t n=0;r=bank_.load(MutableByteSpan(image_,1024),n);if(!r||n!=1024||memcmp(image_,original.data,1024))return Result::failure(ErrorCode::InvalidEncoding);
   failed_=false;ready_=true;return Result::success();
  }
  Esp8266AtomicBlobBank(const Esp8266AtomicBlobBank&)=delete;
