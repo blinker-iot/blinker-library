@@ -42,6 +42,14 @@ public:
  // product, begin(), load(), replace() or clear(). Interrupted admission is
  // NOT an admitted empty store and must not be retried by business code.
  Result initializeErasedReferenceMedia(){return commit(ByteView(),true);}
+ // NotFound alone also covers later clears and a torn inactive record.
+ Result requireFreshAdmission(){
+  Guard g(*this);if(!g.ok)return fail(ErrorCode::StateConflict);
+  int slot=-1;uint32_t gen=0;size_t len=0;Result r=select(slot,gen,len);
+  if(!r)return r;
+  if(slot!=0||gen!=1||len!=0)return fail(ErrorCode::StateConflict);
+  return esp8266_storage_detail::requireErasedPair(flash_,layout_.slot0,layout_.slot1,b_);
+ }
  StorageProtection protection()const override{return StorageProtection::PlainFlash;}
 private:
  struct Guard{Esp8266AtomicBank& s;bool ok;Guard(Esp8266AtomicBank& v):s(v),ok(!v.busy_&&!v.failed_&&v.validLayout()){if(ok)s.busy_=true;}~Guard(){if(ok)s.busy_=false;}};

@@ -21,8 +21,10 @@ namespace esp8266_storage_detail {
 // Admission erases whole sectors. An empty record prefix alone says nothing
 // about a previous filesystem or an interrupted erase in the remaining bytes.
 // Both hardware ports accept aligned reads at the slot base only. Reuse one
-// transient sector off the ESP8266 stack, exclusively for explicit admission.
-inline Result requireErasedPair(IEsp8266TaskFlash& flash, uint32_t first, uint32_t second) {
+// transient sector off the ESP8266 stack. The only non-erased bytes allowed
+// on first setup are the exact 20 bytes of the validated admission record.
+inline Result requireErasedPair(IEsp8266TaskFlash& flash, uint32_t first, uint32_t second,
+                                const uint8_t* admission = nullptr) {
     std::unique_ptr<uint32_t[]> words(new (std::nothrow) uint32_t[1024]);
     if (!words) return Result::failure(ErrorCode::CapacityExceeded);
     const uint32_t slots[] = {first, second};
@@ -31,7 +33,12 @@ inline Result requireErasedPair(IEsp8266TaskFlash& flash, uint32_t first, uint32
     for (uint32_t address : slots) {
         result = flash.read(address, buffer);
         if (!result) break;
-        for (size_t i = 0; i < 1024; ++i) {
+        const bool admitted = admission && address == first;
+        if (admitted && std::memcmp(buffer.data, admission, 20)) {
+            result = Result::failure(ErrorCode::StateConflict);
+            break;
+        }
+        for (size_t i = admitted ? 5 : 0; i < 1024; ++i) {
             if (words[i] != UINT32_MAX) {
                 result = Result::failure(ErrorCode::InvalidEncoding);
                 break;
@@ -68,6 +75,14 @@ public:
  // product, begin(), load(), replace() or clear(). Interrupted admission is
  // NOT an admitted empty store and must not be retried by business code.
  Result initializeErasedReferenceMedia(){return commit(ByteView(),true);}
+ // NotFound alone also covers later clears and a torn inactive record.
+ Result requireFreshAdmission(){
+  Guard g(*this);if(!g.ok)return fail(ErrorCode::StateConflict);
+  int slot=-1;uint32_t gen=0;size_t len=0;Result r=select(slot,gen,len);
+  if(!r)return r;
+  if(slot!=0||gen!=1||len!=0)return fail(ErrorCode::StateConflict);
+  return esp8266_storage_detail::requireErasedPair(flash_,layout_.slot0,layout_.slot1,b_);
+ }
  StorageProtection protection()const override{return StorageProtection::PlainFlash;}
 private:
  struct Guard{Esp8266TaskSnapshotBlobStore& s;bool ok;Guard(Esp8266TaskSnapshotBlobStore& v):s(v),ok(!v.busy_&&!v.failed_&&v.validLayout()){if(ok)s.busy_=true;}~Guard(){if(ok)s.busy_=false;}};

@@ -79,7 +79,10 @@ public:
             return false;
         }
         while (WiFi.status() != WL_CONNECTED && uint32_t(millis() - start) < 25000U) delay(50);
-        const bool connected = WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0);
+        bool connected = WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0);
+#if defined(BLINKER_ESP8266_SETUP_ATOMIC)
+        connected = connected && WiFi.getMode() == WIFI_STA;
+#endif
         station.stop();
         return connected;
     }

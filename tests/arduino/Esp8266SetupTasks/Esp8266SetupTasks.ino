@@ -8,6 +8,15 @@
 #include <EEPROM.h>
 #include <memory>
 #include <new>
+#if defined(BLINKER_ESP8266_SETUP_ATOMIC)
+#if !defined(BLINKER_ESP8266_ATOMIC_STORAGE_LAYOUT_HEADER) || BLINKER_ESP8266_SETUP_ATOMIC != 1
+#error "Force-include the atomic lab layout in the sketch and library"
+#endif
+#include <BlinkerWiFiOTA.h>
+#include <OtaButton.h>
+#elif defined(BLINKER_ESP8266_ATOMIC_STORAGE_LAYOUT_HEADER)
+#error "Do not mix an independent bank with the default EEPROM setup"
+#endif
 
 struct BoardSetup {
     uint8_t stationMac[6]; // checked against the admitted lab board
@@ -27,6 +36,26 @@ static bool configured() { return fixtureEnabled; }
 #include <Esp8266PrivateBoard.h>
 #endif
 
+#if defined(BLINKER_ESP8266_SETUP_ATOMIC)
+#if defined(BLINKER_ESP8266_COMPILE_ONLY)
+static blinker::ota::Policy otaPolicy = {}; // disabled, no verification key
+static bool legacyMigrationVerified(const blinker::DeviceInstanceId&) { return false; }
+static bool exclusiveAtomicLayoutApproved() {
+    // Keep the complete signed OTA path linked without supplying a valid policy.
+    static const volatile uint8_t invalid[sizeof(otaPolicy)] = {};
+    for (size_t i = 0; i < sizeof(otaPolicy); ++i) reinterpret_cast<uint8_t*>(&otaPolicy)[i] = invalid[i];
+    return fixtureEnabled;
+}
+#else
+// The board header must additionally attest exclusive ownership of this
+// exact layout, approved legacy disposition and both media admissions.
+#include <LocalOtaPolicy.h>
+#endif
+static constexpr uint8_t otaButtonPin = 5;
+static OtaButton otaButton;
+static blinker::ota::WiFiWindow ota;
+#endif
+
 BLINKER_PROPERTY(power, bool, blinker::readWrite());
 BLINKER_PROPERTY(duty, uint32_t,
     blinker::rangedProperty(blinker::PropertyMode::ReadWrite, 0.0, 100.0, 5.0));
@@ -41,6 +70,12 @@ void onDuty(uint32_t value) { duty.report(value); }
 uint32_t sampleUptime() { return millis() / 1000U; }
 
 bool usableBoard() {
+#if defined(BLINKER_ESP8266_SETUP_ATOMIC)
+    if (!exclusiveAtomicLayoutApproved() || !blinker::setupAtomicLayoutMatches() ||
+        !blinker::official::allowPlainStorage || !blinker::ota::configured(otaPolicy)) return false;
+    const uint32_t sketch = ESP.getSketchSize();
+    if (sketch <= 4096U || sketch > 0x100000U) return false;
+#endif
     if (!configured() || ESP.getFlashChipRealSize() != BLINKER_ESP8266_REFERENCE_FLASH_BYTES ||
         !blinker::official::cloudSessionCaPem[0] || !blinker::official::mqttCaPem[0] ||
         board.deviceKey[43] || board.apPassword[63]) return false;
@@ -67,6 +102,9 @@ bool taskMediaReady(bool initial) {
     std::unique_ptr<Esp8266TaskSnapshotBlobStore> media(
         new (std::nothrow) Esp8266TaskSnapshotBlobStore(flash, layout));
     if (!media) return false;
+#if defined(BLINKER_ESP8266_SETUP_ATOMIC)
+    if (initial) return media->requireFreshAdmission().ok();
+#endif
     uint8_t data[Esp8266TaskSnapshotBlobStore::maximumSnapshotSize];
     size_t n = 0;
     const Result result = media->load(MutableByteSpan(data, sizeof(data)), n);
@@ -76,15 +114,27 @@ bool taskMediaReady(bool initial) {
     return result.code() == ErrorCode::NotFound || (!initial && result);
 }
 
-bool emptyEepromSector() {
+bool inspectEepromSector(bool& empty) {
+    empty = false;
     const uintptr_t at = reinterpret_cast<uintptr_t>(&blinker::_EEPROM_start) - 0x40200000U;
     if (at != 0x3fb000U) return false;
-    uint32_t block[32];
+    uint32_t block[32] = {};
+    bool blank = true;
     for (uint32_t i = 0; i < 4096; i += sizeof(block)) {
-        if (!ESP.flashRead(at + i, block, sizeof(block))) return false;
-        for (const auto word : block) if (word != UINT32_MAX) return false;
+        if (!ESP.flashRead(at + i, block, sizeof(block))) {
+            blinker::esp8266_setup::wipe(block);
+            return false;
+        }
+        for (const auto word : block) if (word != UINT32_MAX) blank = false;
     }
+    blinker::esp8266_setup::wipe(block);
+    empty = blank;
     return true;
+}
+
+bool emptyEepromSector() {
+    bool empty = false;
+    return inspectEepromSector(empty) && empty;
 }
 
 bool readPrevious(blinker::WifiCredentialProfile& profile, bool& initial) {
@@ -93,14 +143,32 @@ bool readPrevious(blinker::WifiCredentialProfile& profile, bool& initial) {
     WifiCredentialStoreConfig config;
     config.allowPlainFlash = official::allowPlainStorage;
     WifiCredentialStore store(bank.wifiSelectorBlob(), bank.wifiSlot0Blob(), bank.wifiSlot1Blob(), config);
-    if (!bank.begin()) return false;
+#if defined(BLINKER_ESP8266_SETUP_ATOMIC)
+    auto& atomic = esp8266SelectedAtomicStorage();
+    if (!bank.usesIndependentAtomicBank() || &bank.deviceInstanceBlob() != &atomic.deviceInstanceBlob()) return false;
+    const Result opened = bank.begin();
+    if (!opened) {
+        initial = opened.code() == ErrorCode::NotFound && atomic.requireFreshAdmission() && emptyEepromSector();
+        return initial;
+    }
+    DeviceInstanceId id;
+    if (!DeviceInstanceIdStore(bank.deviceInstanceBlob()).load(id)) return false;
+    bool empty = false;
+    if (!inspectEepromSector(empty) || (!empty && !legacyMigrationVerified(id))) return false;
+#else
+    if (bank.usesIndependentAtomicBank() || !bank.begin()) return false;
+#endif
     bool ok = store.begin().ok();
     if (ok && store.hasActiveProfile()) {
         ok = store.load(profile) && profile.authentication == WifiAuthentication::Wpa2Personal;
     } else if (ok) {
+#if defined(BLINKER_ESP8266_SETUP_ATOMIC)
+        ok = false; // An existing image must have a complete active network.
+#else
         // Check the raw sector too. "NotFound" can also mean CRC failure.
         initial = store.verifyInitialNetworkEmpty() && emptyEepromSector();
         ok = initial;
+#endif
     }
     store.end();
     bank.end();
@@ -112,8 +180,15 @@ bool prepare(blinker::WifiCredentialProfile& profile) {
     if (!usableBoard() || !readPrevious(profile, initial) || !taskMediaReady(initial)) return false;
     if (!initial) return true;
     static blinker::esp8266_setup::SetupWindow window;
-    return window.run(setupButton, board.setupKey, board.apPassword, profile, waiting) &&
-           window.verifyStation(profile);
+    if (!window.run(setupButton, board.setupKey, board.apPassword, profile, waiting) ||
+        !window.verifyStation(profile)) return false;
+#if defined(BLINKER_ESP8266_SETUP_ATOMIC)
+    blinker::PlatformHardwareRandom random;
+    return usableBoard() && taskMediaReady(true) && emptyEepromSector() &&
+        blinker::esp8266SelectedAtomicStorage().installVerifiedFirstNetwork(random, profile.networkConfig());
+#else
+    return true;
+#endif
 }
 }
 
@@ -122,6 +197,9 @@ void setup() {
     digitalWrite(LED_BUILTIN, HIGH);
     blinker::WifiCredentialProfile network;
     if (prepare(network)) {
+#if defined(BLINKER_ESP8266_SETUP_ATOMIC)
+        pinMode(otaButtonPin, INPUT_PULLUP);
+#endif
         power.onWrite(onPower);
         duty.onWrite(onDuty);
         uptimeSeconds.onSample(sampleUptime);
@@ -137,6 +215,16 @@ void setup() {
 
 void loop() {
     if (begun) Blinker.run();
+#if defined(BLINKER_ESP8266_SETUP_ATOMIC)
+    if (begun) {
+        const uint32_t now = millis();
+        const bool pressed = digitalRead(otaButtonPin) == LOW;
+        const bool station = WiFi.getMode() == WIFI_STA && WiFi.status() == WL_CONNECTED;
+        if (otaButton.request(pressed, !ota.active() && station, now)) ota.arm(otaPolicy, now);
+        if (station) ota.poll(now);
+        else ota.cancel();
+    }
+#endif
     digitalWrite(LED_BUILTIN, (begun && WiFi.status() == WL_CONNECTED) ? LOW : (millis() / 130U) % 2U);
     yield();
 }

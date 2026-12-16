@@ -15,6 +15,10 @@ public:
  Esp8266AtomicStorage(const Esp8266AtomicStorage&)=delete;
  Esp8266AtomicStorage& operator=(const Esp8266AtomicStorage&)=delete;
  Result begin(){return views_.begin();}
+ Result requireFreshAdmission(){return raw_.requireFreshAdmission();}
+ Result installVerifiedFirstNetwork(IRandom& random,const WifiNetworkConfig& network){
+  return views_.installVerifiedFirstNetwork(random,network);
+ }
  void end(){} // No implicit EEPROM commit or format.
  Result admitErasedBankExplicitly(){return raw_.initializeErasedReferenceMedia();}
  Result migrateLegacyReadOnly(){

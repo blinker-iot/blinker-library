@@ -43,18 +43,68 @@ class Esp8266AtomicBlobBank {
   if(r)r=wifi.begin();if(r)r=wifi.load(profile);
   clearWifiCredentialProfile(profile);wifi.end();ready_=previous;return r;
  }
- Result load(size_t id,MutableByteSpan o,size_t& n){n=0;if(!ready_||failed_)return Result::failure(ErrorCode::NotConfigured);const uint8_t*p;Result r=select(id,p);if(!r)return r;if(p[3]==2)return Result::failure(ErrorCode::NotFound);n=u16(p+8);if(!o.data||o.size<n){n=0;return Result::failure(ErrorCode::BufferTooSmall);}memcpy(o.data,p+16,n);return Result::success();}
+ Result readImage(size_t id,MutableByteSpan o,size_t& n)const{n=0;const uint8_t*p;Result r=select(id,p);if(!r)return r;if(p[3]==2)return Result::failure(ErrorCode::NotFound);n=u16(p+8);if(!o.data||o.size<n){n=0;return Result::failure(ErrorCode::BufferTooSmall);}memcpy(o.data,p+16,n);return Result::success();}
+ Result load(size_t id,MutableByteSpan o,size_t& n){
+  n=0;if(!ready_||failed_)return Result::failure(ErrorCode::NotConfigured);
+  return readImage(id,o,n);
+ }
+ static void encode(uint8_t*p,size_t id,uint32_t generation,ByteView value,bool clear){
+  memset(p,255,16+cap(id));p[0]=0xb2;p[1]=0xe6;p[2]=1;p[3]=clear?2:1;
+  put(p+4,generation);p[8]=uint8_t(value.size);p[9]=uint8_t(value.size>>8);p[10]=p[11]=0;
+  put(p+12,clear?0:computeCrc32(value));if(value.size)memcpy(p+16,value.data,value.size);
+ }
+ // Private, single-write RAM views for the real identity and Wi-Fi codecs.
+ // Nothing is published through the normal views until BOTH have succeeded.
+ class FirstSlot final:public IAtomicBlobStore {
+  Esp8266AtomicBlobBank& owner_;size_t id_;
+ public:
+  FirstSlot(Esp8266AtomicBlobBank& owner,size_t id):owner_(owner),id_(id){}
+  Result load(MutableByteSpan o,size_t& n)override{return owner_.readImage(id_,o,n);}
+  Result replace(ByteView v)override{
+   uint8_t*p=owner_.image_+offset(id_);
+   if(!v.data||v.size!=cap(id_)||!blank(p,2*(16+cap(id_))))return Result::failure(ErrorCode::StateConflict);
+   encode(p,id_,1,v,false);return Result::success();
+  }
+  Result clear()override{return Result::failure(ErrorCode::StateConflict);}
+  StorageProtection protection()const override{return StorageProtection::PlainFlash;}
+ };
+ Result stageFirstNetwork(IRandom& random,const WifiNetworkConfig& network){
+  memset(image_,255,sizeof image_);
+  FirstSlot id(*this,0),selector(*this,1),a(*this,2),b(*this,3);
+  DeviceInstanceId instance;
+  Result r=DeviceInstanceIdStore(id).loadOrCreate(random,instance);
+  WifiCredentialStoreConfig config;config.allowPlainFlash=true;
+  WifiCredentialStore wifi(selector,a,b,config);
+  if(r)r=wifi.begin();
+  if(r)r=wifi.verifyInitialNetworkEmpty();
+  if(r)r=wifi.commit(network);
+  wifi.end();return r;
+ }
  Result update(size_t id,ByteView value,bool clear){
   if(!ready_||failed_)return Result::failure(ErrorCode::NotConfigured);
   if((!clear&&(!value.data||!value.size))||(!clear&&value.size!=cap(id)))return Result::failure(ErrorCode::InvalidArgument);
   const uint8_t*old;Result r=select(id,old);if(!r&&r.code()!=ErrorCode::NotFound)return r;
   uint32_t gen=old?u32(old+4):0;if(gen==0xffffffffU)return Result::failure(ErrorCode::StateConflict);
-  uint8_t*a=image_+offset(id),*p=old==a?a+16+cap(id):a;memset(p,255,16+cap(id));p[0]=0xb2;p[1]=0xe6;p[2]=1;p[3]=clear?2:1;put(p+4,gen+1);p[8]=uint8_t(value.size);p[9]=uint8_t(value.size>>8);p[10]=p[11]=0;put(p+12,clear?0:computeCrc32(value));if(value.size)memcpy(p+16,value.data,value.size);
+  uint8_t*a=image_+offset(id),*p=old==a?a+16+cap(id):a;encode(p,id,gen+1,value,clear);
   failed_=true;r=bank_.replace(ByteView(image_,sizeof image_));if(r)failed_=false;return r;
  }
 public:
  explicit Esp8266AtomicBlobBank(Esp8266AtomicBank& bank):bank_(bank),image_(),ready_(false),failed_(false),instance_(*this,0),selector_(*this,1),profile0_(*this,2),profile1_(*this,3){}
  Result begin(){if(failed_)return Result::failure(ErrorCode::StateConflict);if(ready_)return Result::success();size_t n=0;Result r=bank_.load(MutableByteSpan(image_,1024),n);if(!r)return r;if(n!=1024)return Result::failure(ErrorCode::InvalidEncoding);r=validate();if(r)ready_=true;return r;}
+ // Only after exclusive layout, legacy sector, task media and station checks.
+ // Never invoked by begin(), migration, or the default EEPROM path.
+ Result installVerifiedFirstNetwork(IRandom& random,const WifiNetworkConfig& network){
+  if(ready_||failed_||network.authentication!=WifiAuthentication::Wpa2Personal)
+   return Result::failure(ErrorCode::StateConflict);
+  Result r=bank_.requireFreshAdmission();if(!r)return r;
+  failed_=true;r=stageFirstNetwork(random,network);
+  if(r){failed_=false;r=validateLogical();failed_=true;}
+  if(r)r=bank_.requireFreshAdmission();
+  // replace() includes an exact readback of the whole physical record.
+  if(r)r=bank_.replace(ByteView(image_,sizeof image_));
+  if(!r){secureZero(MutableByteSpan(image_,sizeof image_));return r;}
+  failed_=false;ready_=true;return Result::success();
+ }
  Result migrateLegacySnapshot(ByteView original){
   if(ready_||failed_||!original.data||original.size!=1024)return Result::failure(ErrorCode::InvalidArgument);
   size_t n=0;Result r=bank_.load(MutableByteSpan(image_,1024),n);if(r||r.code()!=ErrorCode::NotFound)return Result::failure(ErrorCode::StateConflict);

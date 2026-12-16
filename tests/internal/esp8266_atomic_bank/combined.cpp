@@ -168,6 +168,95 @@ struct Network {
     }
 };
 
+template<class Bank, class Layout>
+void freshOnly(const Layout& layout) {
+    Flash flash;
+    Bank bank(flash, layout);
+    CHECK(!bank.requireFreshAdmission());
+    CHECK(bank.initializeErasedReferenceMedia());
+    CHECK(bank.requireFreshAdmission());
+    const auto admitted = flash.bytes;
+    for (uint32_t slot : {layout.slot0, layout.slot1}) {
+        for (uint32_t offset : {20U, uint32_t(Bank::recordSize), sector - 1}) {
+            flash.bytes[slot + offset] = 0xfe;
+            CHECK(!bank.requireFreshAdmission());
+            flash.bytes = admitted;
+            flash.failRead = slot + offset;
+            CHECK(!bank.requireFreshAdmission());
+            flash.failRead = capacity;
+        }
+    }
+    CHECK(flash.erases == 1 && flash.writes == 1 && flash.bytes == admitted);
+    CHECK(bank.clear());
+    CHECK(!bank.requireFreshAdmission()); // a clear is not factory admission
+}
+
+void createTasks(Tasks& tasks);
+void normalCompletion(Flash flash);
+
+void firstNetwork() {
+    Random random;
+    Flash source;
+    Tasks jobs(source);
+    Network empty(source);
+    CHECK(!empty.blobs.installVerifiedFirstNetwork(random, network(false)));
+    CHECK(source.erases == 0 && source.writes == 0);
+    CHECK(jobs.media.initializeErasedReferenceMedia() && empty.bank.initializeErasedReferenceMedia());
+    CHECK(jobs.media.requireFreshAdmission() && empty.bank.requireFreshAdmission());
+    CHECK(empty.blobs.begin().code() == ErrorCode::NotFound);
+    const auto blank = source.bytes;
+    {
+        Network invalid(source);
+        WifiNetworkConfig bad = network(false);
+        bad.credential = ByteView();
+        CHECK(!invalid.blobs.installVerifiedFirstNetwork(random, bad));
+        CHECK(!invalid.blobs.begin() && source.bytes == blank);
+    }
+    CHECK(empty.blobs.installVerifiedFirstNetwork(random, network(false)));
+    empty.verify(false);
+    CHECK(source.writes == 3 && source.erases == 3); // two admissions, one complete snapshot
+    const auto installed = source.bytes;
+    CHECK(!empty.blobs.installVerifiedFirstNetwork(random, network(true)));
+    Network reopened(source);
+    CHECK(!reopened.blobs.installVerifiedFirstNetwork(random, network(true)));
+    reopened.verify(false);
+    CHECK(jobs.media.requireFreshAdmission());
+    CHECK(reopened.wifi.commit(network(false)) && source.writes == 3 && source.erases == 3);
+    createTasks(jobs);
+    normalCompletion(source); // four timers, network change, reboot, no duplicate callback
+
+    unsigned cases = 0;
+    for (unsigned operation : {1U, 2U}) {
+        const size_t limit = operation == 1 ? size_t(sector) : size_t(Esp8266AtomicBank::recordSize);
+        for (size_t n = 0; n <= limit; ++n) {
+            Flash flash;
+            flash.bytes = blank;
+            flash.cutOperation = operation;
+            flash.cutBytes = n;
+            Network attempt(flash);
+            CHECK(!attempt.blobs.installVerifiedFirstNetwork(random, network(false)));
+            CHECK(!attempt.blobs.begin()); // must not use RAM candidate after uncertain write
+            CHECK(flash.erases + flash.writes == operation);
+            CHECK(!std::memcmp(flash.bytes.data(), blank.data(), identity.slot1));
+            const auto end = identity.slot1 + sector;
+            CHECK(!std::memcmp(flash.bytes.data() + end, blank.data() + end, capacity - end));
+            Network boot(flash);
+            if (flash.bytes == installed) {
+                boot.verify(false);
+            } else {
+                CHECK(boot.blobs.begin().code() == ErrorCode::NotFound);
+                CHECK(boot.bank.requireFreshAdmission().ok() == (flash.bytes == blank));
+                if (flash.bytes != blank)
+                    CHECK(!boot.blobs.installVerifiedFirstNetwork(random, network(true)));
+            }
+            CHECK(flash.erases + flash.writes == operation);
+            ++cases;
+        }
+    }
+    CHECK(EEPROM.commits == 0);
+    std::cout << "ESP8266 first network + identity: " << cases << " interruptions PASS\n";
+}
+
 void prepare(Flash& flash) {
     Esp8266EepromBlobBank old;
     CHECK(old.begin());
@@ -183,6 +272,10 @@ void prepare(Flash& flash) {
     CHECK(image.blobs.migrateLegacySnapshot(ByteView(EEPROM.bytes, sizeof EEPROM.bytes)));
     Tasks tasks(flash);
     CHECK(tasks.media.initializeErasedReferenceMedia());
+    createTasks(tasks);
+}
+
+void createTasks(Tasks& tasks) {
     CHECK(tasks.module.begin().code() == ErrorCode::NotFound);
     tasks.now = 60000;
     CHECK(tasks.module.engine().initializeVerified(testAuthority()));
@@ -268,6 +361,9 @@ void interrupt(const Flash& original, bool wifiChange, unsigned operation, size_
 }
 
 int main() {
+    freshOnly<Esp8266AtomicBank>(identity);
+    freshOnly<TaskBank>(timers);
+    firstNetwork();
     erasedAdmission<Esp8266AtomicBank>(identity);
     erasedAdmission<TaskBank>(timers);
     Flash original;

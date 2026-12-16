@@ -35,13 +35,32 @@
 
 发送端先验证阶段 2，板端只在当前时窗接受匹配阶段 3 一次。阶段错序、认证失败或超时使会话关闭。APP 不缓存凭据，不输出日志。可变字节缓冲区用后清零，JavaScript 字符串仍依赖运行时回收。
 
+## 另选独立存储与签名 OTA 的实验布局
+
+默认编译仍用 EEPROM 保存设备实例和网络。只有单独选择 `--atomic-ota` 才验证下列组合。不能在原 4M2M 文件系统或上述双扇区示例上直接覆盖升级，旧文件系统尾部可能仍有用户文件。先在独立维护流程中核实并备份原件、排除其他写入者、确认精确布局，并完成介质准入或迁移。本示例不分区、不格式化、不迁移，也不擦写旧 EEPROM。
+
+| 物理范围（左闭右开） | 限定用途 |
+| --- | --- |
+| `0x000000–0x200000` | 运行镜像与 OTA 暂存，暂存的实时上限还受 Core 检查 |
+| `0x200000–0x3f6000` | 专用文件系统，比标准 4M2M 末端少两个 8 KiB 块 |
+| `0x3f6000–0x3f8000` | 设备实例、网络选择器和两份网络配置共用的双扇区快照 |
+| `0x3f8000–0x3fa000` | Tasks4 双扇区日志 |
+| `0x3fa000–0x400000` | 保留间隙、原 EEPROM 和 SDK 数据，均不分配 |
+
+* 整个构建都要选同一布局并确认独占，见 `CompileOnlyAtomic.h` 和 `SetupAtomicLayout.h`。仅给草图定义开关会被拒绝。配置头另外实现 `exclusiveAtomicLayoutApproved()`，只有当前板、当前布局、四扇区独占及恢复材料均经核对才可放行。原 EEPROM 非空时，还须由 `legacyMigrationVerified(const blinker::DeviceInstanceId&)` 确认现有实例已经在独立维护流程完成迁移。缺证据就停止。示例不会在部分有效的快照上补造身份或网络。
+* 首次设置只接受原 EEPROM 整扇区全空、两个日志均为首代空记录且其余字节全部擦净的状态。全空、曾清除过的日志、写入破损和不可读扇区均不能充当已准入的空日志。GPIO4 触发、关热点、纯 STA 试连后重新核验，再用原库编码器把新实例和首个网络一次写入同一快照并回读。完整记录重启时按常规加载。半写入的首次快照保留现场供维护核对。
+* 在独立包含路径提供 `LocalOtaPolicy.h` 的 `otaPolicy`，使用专属产品及分区标记、可信签名者和已核实的序列下限。复用 `examples/EspWiFiOtaQuickStart/OtaButton.h`。产品正常启动、纯 STA 联网后，GPIO5 独立低有效按键先释放再按住 2 秒才开一次签名 OTA 窗口。出现热点、断网或地址变化会取消。不会自动重启或重试。编译用配置没有有效签名材料。
+
 ## 本地验证
 
 以下命令以设备库为工作目录。Arduino 脚本固定使用 `CompileOnly.h` 和无效服务器校验材料，入口禁用，不能烧录到设备。脚本不上传、不访问串口，并校验最终链接映射。库的公开架构清单尚未包含 ESP8266，编译会给出架构提示。
 
 ```text
 python tests/arduino/Esp8266SetupTasks/compile.py --cli <arduino-cli> --config-file <arduino-cli.yaml> --build-path <独立构建目录>
+python tests/arduino/Esp8266SetupTasks/compile.py --cli <arduino-cli> --config-file <arduino-cli.yaml> --build-path <独立组合构建目录> --atomic-ota --objdump <xtensa-lx106-elf-objdump>
 ```
+
+两条命令均可追加 `--pubsub-library <已安装的PubSubClient目录>`。默认编译也可加 `--objdump` 核对存储实现。脚本读取最终 ELF 的库实现和四个存储访问器，校验链接布局，生成构建目录内的 `layout-check.json`。其中容量按 4 KiB 对齐和预留窗口静态估算。链接检查不证明实板可用堆、签名授权、启动、掉电恢复或 OTA 验收。主机断电模拟见 `tests/internal/esp8266_atomic_bank/combined.cpp`。
 
 在安装有 MSVC 的 x64 开发人员命令行中，指定 ESP8266 Core 3.1.2 源目录和已安装锁定依赖的 APP 工作树。Node.js 22 的 WebCrypto 执行实际发送适配，替换网络为本机标准输入输出，对端编译同一份 C++ 验证器和 Core BearSSL，完全离线。测试覆盖最大长度、空格保留、HTTP 头和长度、认证、逐字符篡改、错序、重放、超时及计时回绕。
 
