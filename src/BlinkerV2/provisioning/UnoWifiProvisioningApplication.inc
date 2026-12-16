@@ -62,7 +62,9 @@ Result UnoWifiProvisioningApplication::beginSession(ByteView locator){
     used_=true; // One attempt even when a root/random read fails.
     if(!isValidDeviceInstanceId(instance_) || !uno_wifi_app_detail::nz(locator,8))
         return Result::failure(ErrorCode::InvalidArgument);
-    opened_=clock_.monotonicMillis();openedWindow_=true;
+    // A new carrier session must not restart the physical window. In
+    // particular, root() rechecks this deadline after blocking storage reads.
+    opened_=admission_.physicalOpenedAt();openedWindow_=true;
     uno_wifi_app_detail::Credential current;
     Result r=root(current.value,true);
     if(r)r=random_.fill(MutableByteSpan(session_,16));

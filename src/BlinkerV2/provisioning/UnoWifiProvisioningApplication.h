@@ -15,6 +15,9 @@ namespace blinker {
 class IUnoWifiSetupAdmission {
 public:
     virtual ~IUnoWifiSetupAdmission() {}
+    // Original physical action, on the same monotonic clock as the application.
+    // Enrollment, transport startup and administrator reads share its budget.
+    virtual uint32_t physicalOpenedAt() const = 0;
     virtual Result validate(UnoWifiPurpose purpose) = 0;
 };
 

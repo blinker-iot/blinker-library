@@ -28,6 +28,7 @@ public:
     bool committed()const{return committed_;}
     ErrorCode lastError()const{return lastError_;}
 private:
+    uint32_t physicalOpenedAt() const override { return opened_; }
     Result validate(UnoWifiPurpose purpose)override;
     IBleModeLink& link_;IClock& clock_;IRandom& random_;IUnoWifiSetupAdmission& physical_;
     uint8_t rx_[kBleNoiseRecordSize],tx_[kBleNoiseRecordSize];

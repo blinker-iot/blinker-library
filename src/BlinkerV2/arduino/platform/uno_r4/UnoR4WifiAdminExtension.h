@@ -96,6 +96,7 @@ private:
     }
     bool hciClosed()const{return HCIVirtualTransportAT.shutdownComplete() && !HCIVirtualTransportAT.failed() &&
         !modem.hciQuarantined() && !renesasUnoModemOwner().quarantined();}
+    uint32_t physicalOpenedAt() const override { return physicalOpened_; }
     Result validate(UnoWifiPurpose purpose)override{
         if(!setup_ || pollingNormal_() || purpose!=purpose_ ||
             stack_.clock().monotonicMillis()-physicalOpened_>=60000U ||

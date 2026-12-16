@@ -97,6 +97,7 @@ private:
  bool live()const{return setup_ && !normalStarted_ && !normal_.hasPendingStop() && !recovery_ &&
   stack_.clock().monotonicMillis()-opened_<60000U && !modem.secureCarrierFaulted() && !renesasUnoModemOwner().quarantined();}
  bool enrollmentWriteAllowed()const{return phase_==Phase::Enrollment && live();}
+ uint32_t physicalOpenedAt() const override { return opened_; }
  Result validate(uno_carrier::Mode mode,uint32_t original)override{
   if(!live() || original!=opened_ || (mode==uno_carrier::Mode::FirstEnrollment)!=(phase_==Phase::Enrollment))
    return Result::failure(ErrorCode::StateConflict);

@@ -29,6 +29,7 @@ class Clock:public IClock{public:uint32_t now=1;uint32_t monotonicMillis()const 
 class Random:public IRandom{public:uint8_t n=1;Result fill(MutableByteSpan out)override{
     for(size_t i=0;i<out.size;++i){out.data[i]=n++;if(n==0)n=1;}return Result::success();}};
 class Admission:public IUnoWifiSetupAdmission{public:bool allowed=true;unsigned calls=0;
+    uint32_t physicalOpenedAt()const{return 0;}
     Result validate(UnoWifiPurpose)override{++calls;return allowed?Result::success():Result::failure(ErrorCode::StateConflict);}};
 class Radio:public IBleModeLink{public:unsigned starts=0,stops=0;BleLinkState current=BleLinkState::Stopped;ble::ModeProfile profile;
     Result start()override{++starts;current=BleLinkState::Ready;return Result::success();}

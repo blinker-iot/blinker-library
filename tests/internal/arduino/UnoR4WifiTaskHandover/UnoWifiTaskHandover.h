@@ -24,8 +24,10 @@ class Graph : private IUnoWifiSetupAdmission {
     }
     // The caller owns the physical/transport gate. Exercise the profile and
     // modem checks that must still hold at the time of the queued write.
+    uint32_t physicalOpenedAt() const { return openedAt; }
     Result validate(UnoWifiPurpose purpose) override {
-        if (!window || purpose != expected || renesasUnoModemOwner().quarantined())
+        if (!window || clock_.monotonicMillis() - openedAt >= 60000U ||
+            purpose != expected || renesasUnoModemOwner().quarantined())
             return Result::failure(ErrorCode::StateConflict);
         if (purpose == UnoWifiPurpose::EmptyNetwork) return wifi.verifyInitialNetworkEmpty();
         WifiCredentialProfile current;
@@ -33,6 +35,7 @@ class Graph : private IUnoWifiSetupAdmission {
         clearWifiCredentialProfile(current);
         return r;
     }
+    IClock& clock_;
 public:
     RenesasUnoPreferencesBlobBank bank;
     DeviceInstanceId id;
@@ -47,9 +50,10 @@ public:
     UnoWifiProvisioningApplication app;
     UnoWifiPurpose expected = UnoWifiPurpose::EmptyNetwork;
     bool window = false;
+    uint32_t openedAt = 0;
 
     Graph(IRandom& random, IClock& clock, ITaskEnvironment& environment, ITaskTarget& target)
-        : bank(RenesasUnoStorageConfig::product()), access(bank.deviceAccessBlob()),
+        : clock_(clock), bank(RenesasUnoStorageConfig::product()), access(bank.deviceAccessBlob()),
           wifi(bank.wifiSelectorBlob(), bank.wifiSlot0Blob(), bank.wifiSlot1Blob(), storageConfig()),
           blob(bank), snapshots(blob, MutableByteSpan(scratch, sizeof scratch)),
           tasks(snapshots, environment, target, records, slots, 4, policy()),

@@ -22,6 +22,7 @@ static void compose(Inputs& input) {
     if (!graph.openProduct(input.random)) return;
     if (!graph.coldStart(input.fallback)) return;
     graph.window = true;
+    graph.openedAt = input.clock.monotonicMillis();
     graph.expected = UnoWifiPurpose::ReplaceNetwork;
     if (!graph.app.beginSession(input.locator)) return;
     ByteView reply;

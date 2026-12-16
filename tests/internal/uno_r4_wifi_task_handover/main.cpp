@@ -110,8 +110,10 @@ void seed(Graph& g, Host& host, bool replace) {
 
 // Use the actual administrative proof application below its secure transport.
 // No claim is made about performing an NN handshake or driving ArduinoBLE.
-Result queue(Graph& g, Host& host, bool replace, const WifiNetworkConfig& profile = network("TEST")) {
+Result queue(Graph& g, Host& host, bool replace, const WifiNetworkConfig& profile = network("TEST"),
+             uint32_t priorElapsed = 0) {
     g.window = true;
+    g.openedAt = host.now - priorElapsed;
     g.expected = replace ? UnoWifiPurpose::ReplaceNetwork : UnoWifiPurpose::EmptyNetwork;
     uint8_t locator[8] = {1}, transcript[32] = {2}, client[16] = {3};
     CHECK(g.app.beginSession(ByteView(locator, 8)));
@@ -606,6 +608,67 @@ bool stationProfile(const WifiNetworkConfig& candidate, bool replace, bool suppo
     return ok;
 }
 
+// The application starts after physical setup (and possibly enrollment).
+// Advance the product clock in the first administrator read, after the
+// physical purpose check, before dispatching a synchronous journal change.
+Host* timedHost;
+unsigned crossAtRpc;
+void crossDuringRootRead() {
+    if (prefs::state().rpcCalls == crossAtRpc) timedHost->advance(1);
+    else prefs::state().rpcHook = crossDuringRootRead;
+}
+
+bool physicalDeadline(bool replace, uint32_t elapsed) {
+    prefs::reset();
+    Host host;
+    host.now = UINT32_MAX - 75000U; // physical opening precedes millis rollover
+    constexpr uint32_t prior = 1000;
+    host.deadline += elapsed - prior;
+    const bool inTime = elapsed < 60000;
+    Entries other;
+    {
+        Graph g(host, host, host, host);
+        seed(g, host, replace);
+        other = snapshot(false);
+        const auto networks = snapshot(true);
+        const auto before = prefs::state().putCalls;
+        CHECK(queue(g, host, replace, network("TEST"), prior));
+        // Determine the number of RPCs in this purpose check without
+        // depending on internal Preferences key names or read counts.
+        const auto from = prefs::state().rpcCalls;
+        WifiCredentialProfile active;
+        CHECK(replace ? g.wifi.load(active) : g.wifi.verifyInitialNetworkEmpty());
+        clearWifiCredentialProfile(active);
+        const auto purposeReads = prefs::state().rpcCalls - from;
+        host.advance(elapsed - prior - 1);
+        timedHost = &host;
+        crossAtRpc = prefs::state().rpcCalls + purposeReads + 1;
+        prefs::state().rpcHook = crossDuringRootRead;
+        g.app.poll();
+        prefs::state().rpcHook = nullptr;
+        timedHost = nullptr;
+        CHECK(host.now - g.openedAt == elapsed && other == snapshot(false));
+        const unsigned writes = prefs::state().putCalls - before;
+        g.app.poll();
+        CHECK(prefs::state().putCalls == before + writes && other == snapshot(false));
+        const bool ok = g.app.committed() == inTime && writes == (inTime ? 2U : 0U) &&
+                        (inTime || snapshot(true) == networks);
+        std::cout << "physical=" << elapsed << " replace=" << replace << " writes=" << writes
+                  << " committed=" << g.app.committed() << " ok=" << ok << '\n';
+        if (!ok) return false;
+    }
+    if (replace || inTime) checkBoot(host, inTime ? "TEST" : "OLD", other, replace);
+    else {
+        host.reboot();
+        Graph restored(host, host, host, host);
+        const auto before = prefs::state().putCalls;
+        CHECK(restored.openProduct(host) && restored.wifi.verifyInitialNetworkEmpty());
+        CHECK(restored.tasks.begin() && restored.tasks.count() == 4);
+        CHECK(before == prefs::state().putCalls && other == snapshot(false));
+    }
+    return true;
+}
+
 bool fallbackProfile(const WifiNetworkConfig& candidate, bool existing) {
     prefs::reset();
     Host host;
@@ -622,6 +685,12 @@ bool fallbackProfile(const WifiNetworkConfig& candidate, bool existing) {
 }
 
 int main() {
+    bool deadlineOk = true;
+    for (bool replace : {false, true}) {
+        deadlineOk &= physicalDeadline(replace, 59999);
+        deadlineOk &= physicalDeadline(replace, 60000);
+    }
+    CHECK(deadlineOk);
     CHECK(identityBoots());
     bool replacementsOk = true;
     for (Next next : {Next::Different, Next::Same, Next::Password, Next::Confirmed, Next::Empty,
