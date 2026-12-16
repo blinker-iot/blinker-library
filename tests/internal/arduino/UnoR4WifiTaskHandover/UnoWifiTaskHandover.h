@@ -49,7 +49,7 @@ public:
     bool window = false;
 
     Graph(IRandom& random, IClock& clock, ITaskEnvironment& environment, ITaskTarget& target)
-        : access(bank.deviceAccessBlob()),
+        : bank(RenesasUnoStorageConfig::product()), access(bank.deviceAccessBlob()),
           wifi(bank.wifiSelectorBlob(), bank.wifiSlot0Blob(), bank.wifiSlot1Blob(), storageConfig()),
           blob(bank), snapshots(blob, MutableByteSpan(scratch, sizeof scratch)),
           tasks(snapshots, environment, target, records, slots, 4, policy()),
@@ -58,6 +58,14 @@ public:
         app.endSession();
         wifi.end();
         bank.end();
+    }
+    // Mirror DeviceKeyWifiStack::open and BleProduct::initialize. Unlike the
+    // existing-only recovery probe, these paths can actually create an ID.
+    Result openProduct(IRandom& random, bool wifiProduct = true) {
+        Result r = bank.begin();
+        if (r && wifiProduct) r = wifi.begin();
+        if (r) r = DeviceInstanceIdStore(bank.deviceInstanceBlob()).loadOrCreate(random, id);
+        return r;
     }
     Result openExisting() {
         Result r = bank.begin();

@@ -19,8 +19,17 @@ class RenesasUnoTaskSnapshotBlobStore;
 
 struct RenesasUnoStorageConfig {
     const char* namespaceName;
+    bool guardIdentityCreation;
 
-    RenesasUnoStorageConfig() : namespaceName("bl_v2") {}
+    RenesasUnoStorageConfig() : namespaceName("bl_v2"), guardIdentityCreation(false) {}
+
+    // Factory/maintenance users of the raw bank may install records in a
+    // different order. Only products auto-create a device identity at boot.
+    static RenesasUnoStorageConfig product() {
+        RenesasUnoStorageConfig config;
+        config.guardIdentityCreation = true;
+        return config;
+    }
 };
 
 // WiFiS3 Preferences is hosted by the UNO R4 WiFi connectivity module. This
@@ -109,6 +118,7 @@ private:
     static size_t maximumSize(BlobId id);
     static uint8_t legacyId(BlobId id);
     static const char* key(BlobId id, uint8_t slot);
+    Result verifyIdentityBootstrap(uint32_t generation);
     SlotInfo inspect(
         BlobId id,
         uint8_t slot,
@@ -154,6 +164,7 @@ private:
     BlobView deviceAccess_;
     bool configValid_;
     bool opened_;
+    bool guardIdentityCreation_;
 
     template <size_t Capacity>
     friend class RenesasUnoTaskSnapshotBlobStore;

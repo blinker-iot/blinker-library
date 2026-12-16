@@ -19,6 +19,7 @@ struct Inputs {
 
 static void compose(Inputs& input) {
     static Graph graph(input.random, input.clock, input.environment, input.target);
+    if (!graph.openProduct(input.random)) return;
     if (!graph.coldStart(input.fallback)) return;
     graph.window = true;
     graph.expected = UnoWifiPurpose::ReplaceNetwork;

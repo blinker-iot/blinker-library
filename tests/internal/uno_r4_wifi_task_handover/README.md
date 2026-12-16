@@ -2,10 +2,15 @@
 
 本用例补充 [第 24 行冷启动回归](../../../docs/UNO-R4-ROW24-COLD-RECOVERY-20261216.md)。原有手工 WiFi 四槽构建和独立配网协议测试继续保留。这里让配网应用、实例、管理员记录、WiFi 配置和四槽定时使用同一份 `RenesasUnoPreferencesBlobBank`，并在重建所有对象后检查持久化状态。
 
+## 身份缺失时如何处理
+
+UNO WiFi 和 BLE 产品会沿用已有实例，兼容旧版编号为 6 的有效实例记录。首次启动只在已知存储槽全部为空时生成身份。若启动时返回 `StateConflict`，同时检测到实例已删除，或只剩网络、授权、任务及旧工厂记录，请保留原数据并核对该板的出厂或迁移记录。旧工厂流程可能只写入了已确认的 WiFi 配置，不能凭网络名认领设备。不要清空存储，也不要用另一块板的身份恢复。
+
 ## 主机验证
 
 `main.cpp` 使用原库 `UnoWifiProvisioningApplication` 校验双向管理员证明。测试在已建立安全通道的边界输入固定测试摘要。管理员、授时、任务授权和时钟均使用测试数据。SDK Preferences 及传输异常由现有 Renesas 存根模拟。任务写入使用原库的四槽策略、持久化编解码和 `TaskEngine`。
 
+- 启动测试按 WiFi 和 BLE 的初始化顺序调用真实的 `DeviceInstanceIdStore::loadOrCreate`，覆盖新板、清网和重置授权、旧版实例、仅有历史网络、记录损坏、断写和读超时。实例缺失时检查随机数调用次数及存储写入次数，生成期间出现新记录或超时也须停止写入。
 - 首次配网和替换已确认的网络都从四条已持久化的 UTC 任务开始。排队回执不得写入。主循环提交后查询结果，重复序号不能重放。排队后轮换管理员凭据会拒绝旧请求。
 - 分别在写入网络资料和切换生效网络时，注入已写但返回失败、读回失败、元数据读取失败、校验损坏和拒写。失败后不重复提交。比较全部非 WiFi 原始记录，确保实例、管理员和任务保持不变。
 - 模拟断电后加载原选择器所指的网络，已切换时使用新网络。首次提交只有孤立资料或无效记录时，拒绝用 Sketch 默认配置覆盖。此时确认任务记录未丢，业务等待人工恢复。
@@ -35,7 +40,7 @@ arduino-cli compile --config-file $cliConfig --jobs 2 --fqbn arduino:renesas_uno
   --build-path "$out/arm" --library (Get-Location).Path --library $pubsub --library $crypto `
   --build-property "compiler.cpp.extra_flags=$flags" $sketch
 arm-none-eabi-nm -S -C "$out/arm/UnoR4WifiTaskHandover.ino.elf" |
-  Select-String 'uno_handover::compose|UnoWifiProvisioningApplication::(handle|poll)|computeUnoWifiAdminProof|RenesasUnoPreferencesBlobBank::(loadBounded|replaceBounded)|WifiCredentialStore::commit|TaskSnapshotStore::(load|replace)|TaskEngine::(begin|poll)'
+  Select-String 'uno_handover::compose|DeviceInstanceIdStore::loadOrCreate|UnoWifiProvisioningApplication::(handle|poll)|computeUnoWifiAdminProof|RenesasUnoPreferencesBlobBank::(verifyIdentityBootstrap|loadBounded|replaceBounded)|WifiCredentialStore::commit|TaskSnapshotStore::(load|replace)|TaskEngine::(begin|poll)'
 ```
 
 标准 Core 只验证上述共用存储组件的 ARM 可链接性。该探针没有受保护 HCI 或 Secure Carrier 接口，也没有手机交互、网络认证、真实任务授权、无线连接或物理断电证据。没有改变受限构建、正式入口或准入条件。

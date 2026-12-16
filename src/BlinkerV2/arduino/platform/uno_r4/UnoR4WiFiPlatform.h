@@ -42,7 +42,7 @@ public:
 #endif
 
     RenesasUnoWifiNetworkPlatform()
-        : storage_(),
+        : storage_(RenesasUnoStorageConfig::product()),
           wifiStorage_(
               storage_.wifiSelectorBlob(),
               storage_.wifiSlot0Blob(),

@@ -1,5 +1,6 @@
 #include <UnoWifiTaskHandover.h>
 #include <TaskAuthorityFixture.h>
+#include <BlinkerV2/core/Crc32.h>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -234,6 +235,192 @@ void withdrawAfterSelector() {
     else prefs::state().rpcHook = withdrawAfterSelector;
 }
 
+// Decode the original on-media identity and networks across a firmware
+// upgrade. The legacy envelope IDs changed, not the nested records.
+void legacyEnvelope(const char* key, uint8_t id) {
+    auto* entry = prefs::find(key);
+    if (!entry) return;
+    CHECK(entry->size > 20);
+    entry->value[5] = id;
+    const size_t offset = entry->size - 4;
+    const uint32_t crc = computeCrc32(ByteView(entry->value, offset));
+    for (unsigned i = 0; i < 4; ++i) entry->value[offset + i] = uint8_t(crc >> (24 - i * 8));
+}
+
+void markLegacyNetwork() {
+    for (const char* key : {"ws0", "ws1"}) legacyEnvelope(key, 1);
+    for (const char* key : {"w00", "w01"}) legacyEnvelope(key, 2);
+    for (const char* key : {"w10", "w11"}) legacyEnvelope(key, 3);
+}
+
+// A rejected boot must leave even damaged media intact. For valid existing
+// identities the same read-only guarantee applies without changing the ID.
+bool checkIdentityBoot(Host& host, const char* name, ErrorCode expected, bool wifi = true) {
+    const auto other = snapshot(false), networks = snapshot(true);
+    const auto before = prefs::state().putCalls, callbacks = host.callbacks;
+    const auto randomBefore = host.next;
+    Graph g(host, host, host, host);
+    const Result r = g.openProduct(host, wifi);
+    const auto writes = prefs::state().putCalls - before;
+    const bool ok = r.code() == expected && !writes && host.next == randomBefore &&
+        callbacks == host.callbacks && snapshot(false) == other && snapshot(true) == networks &&
+        (!r || !memcmp(g.id.bytes, testAuthority().deviceInstanceId, 16));
+    std::cout << "identity=" << name << " code=" << int(r.code()) << " writes=" << writes
+              << " random=" << (host.next != randomBefore) << " ok=" << ok << '\n';
+    return ok;
+}
+
+bool identityBoots() {
+    bool ok = true;
+    prefs::reset();
+    Host ble;
+    {
+        Graph g(ble, ble, ble, ble);
+        CHECK(g.openProduct(ble, false) && prefs::state().putCalls == 1);
+    }
+    ble.reboot();
+    ok &= checkIdentityBoot(ble, "ble-first", ErrorCode::Ok);
+
+    // Empty product startup, a normal network change and both supported
+    // clears leave the original instance intact, including on BLE startup.
+    prefs::reset();
+    Host fresh;
+    {
+        Graph g(fresh, fresh, fresh, fresh);
+        CHECK(g.openProduct(fresh) && prefs::state().putCalls == 1);
+        CHECK(prepareUnoWifiStoredProfile(g.wifi, network("FIRST")) && g.wifi.confirmActive());
+        CHECK(g.wifi.commit(network("SECOND")) && g.wifi.confirmActive());
+        CHECK(g.access.bootstrapAccess(7, fresh.admin));
+        CHECK(g.wifi.clear() && g.access.eraseAccess());
+    }
+    fresh.reboot();
+    ok &= checkIdentityBoot(fresh, "cleared-wifi", ErrorCode::Ok);
+    fresh.reboot();
+    ok &= checkIdentityBoot(fresh, "cleared-ble", ErrorCode::Ok, false);
+
+    for (const char* mode : {"legacy", "missing", "missing-ble", "tombstone", "corrupt", "read-failure"}) {
+        prefs::reset();
+        Host host;
+        {
+            Graph g(host, host, host, host);
+            seed(g, host, true); // actual access + confirmed WiFi + four persisted tasks
+            if (!strcmp(mode, "tombstone")) CHECK(g.bank.deviceInstanceBlob().clear());
+        }
+        host.reboot();
+        auto* first = prefs::find("di1");
+        CHECK(first);
+        ErrorCode expected = ErrorCode::StateConflict;
+        if (!strcmp(mode, "legacy")) {
+            legacyEnvelope("di1", 6);
+            markLegacyNetwork();
+            prefs::allocate("di0")->size = 1; // invalid sibling must not hide valid legacy ID
+            expected = ErrorCode::Ok;
+        } else if (!strcmp(mode, "corrupt")) {
+            first->value[0] ^= 1;
+            expected = ErrorCode::InvalidEncoding;
+        } else if (!strcmp(mode, "read-failure")) {
+            prefs::failRead("di1");
+            expected = ErrorCode::WouldBlock;
+        } else if (strcmp(mode, "tombstone")) {
+            first->present = false;
+        }
+        ok &= checkIdentityBoot(host, mode, expected, strcmp(mode, "missing-ble") != 0);
+    }
+
+    // A retired factory installation could write confirmed WiFi before
+    // there was a device identity. Never silently adopt or clear it.
+    prefs::reset();
+    Host factory;
+    {
+        RenesasUnoPreferencesBlobBank raw;
+        WifiCredentialStoreConfig config;
+        config.allowPlainFlash = true;
+        WifiCredentialStore wifi(raw.wifiSelectorBlob(), raw.wifiSlot0Blob(), raw.wifiSlot1Blob(), config);
+        CHECK(raw.begin() && wifi.begin());
+        WifiCredentialProfile profile;
+        profile.generation = 1;
+        profile.authentication = WifiAuthentication::Wpa2Personal;
+        profile.ssidLength = 7;
+        profile.credentialLength = 8;
+        memcpy(profile.ssid, "FACTORY", profile.ssidLength);
+        memcpy(profile.credential, "fixture8", profile.credentialLength);
+        profile.setConfirmed(true);
+        CHECK(wifi.installConfirmed(profile));
+        clearWifiCredentialProfile(profile);
+        DeviceInstanceId unused;
+        CHECK(DeviceInstanceIdStore(raw.deviceInstanceBlob()).load(unused).code() == ErrorCode::NotFound);
+        markLegacyNetwork();
+    }
+    factory.reboot();
+    ok &= checkIdentityBoot(factory, "legacy-wifi-only", ErrorCode::StateConflict);
+
+    // A single physical key, including orphaned task/access records, is
+    // enough evidence that this is not a pristine namespace.
+    for (const char* key : {"ws0", "ws1", "w00", "w01", "w10", "w11", "ac0", "ac1", "ts0", "ts1", "cl1"}) {
+        prefs::reset();
+        Host host;
+        prefs::allocate(key)->size = 1;
+        ok &= checkIdentityBoot(host, key, ErrorCode::StateConflict, false);
+    }
+    for (bool malformed : {false, true}) {
+        prefs::reset();
+        Host host;
+        prefs::failMetadata(prefs::MetadataType, "ts1", malformed);
+        ok &= checkIdentityBoot(host, malformed ? "metadata" : "timeout",
+            malformed ? ErrorCode::InvalidEncoding : ErrorCode::WouldBlock);
+    }
+    prefs::reset();
+    Host slow;
+    prefs::state().rpcMillis = MODEM_TIMEOUT / 12 + 1;
+    ok &= checkIdentityBoot(slow, "deadline", ErrorCode::WouldBlock);
+
+    // An empty read is not a write reservation. Even if another record
+    // appears during generation or the second metadata pass fails, no ID
+    // can be written with the stale admission.
+    for (bool timeout : {false, true}) {
+        prefs::reset();
+        struct ChangeDuringGeneration : Host {
+            bool timeout = false;
+            Result fill(MutableByteSpan out) override {
+                if (timeout) prefs::failMetadata(prefs::MetadataType, "ts1");
+                else prefs::allocate("ac1")->size = 1;
+                return Host::fill(out);
+            }
+        } host;
+        host.timeout = timeout;
+        Graph g(host, host, host, host);
+        const Result r = g.openProduct(host);
+        const bool safe = r.code() == (timeout ? ErrorCode::WouldBlock : ErrorCode::StateConflict) &&
+            !prefs::state().putCalls && !prefs::find("di0") && !prefs::find("di1") &&
+            (timeout ? renesasUnoModemOwner().quarantined() : prefs::find("ac1") != nullptr);
+        std::cout << "recheck=" << (timeout ? "timeout" : "appeared") << " ok=" << safe << '\n';
+        ok &= safe;
+    }
+
+    // A first write can fail even after the new record reached storage.
+    // Restart, keep the exact surviving ID, and never overwrite bad bytes.
+    for (auto fault : {prefs::ApplyButReportFailure, prefs::ApplyButFailReadback,
+                       prefs::ApplyButFailMetadata, prefs::CorruptNextPut, prefs::RejectNextPut}) {
+        prefs::reset();
+        Host host;
+        {
+            Graph g(host, host, host, host);
+            prefs::failNext(fault);
+            CHECK(!g.openProduct(host) && prefs::state().putCalls == 1);
+        }
+        host.reboot();
+        if (fault == prefs::RejectNextPut) {
+            CHECK(snapshot(false).empty() && snapshot(true).empty());
+            Graph g(host, host, host, host);
+            CHECK(g.openProduct(host) && prefs::state().putCalls == 2);
+        } else {
+            ok &= checkIdentityBoot(host, "power-loss",
+                fault == prefs::CorruptNextPut ? ErrorCode::InvalidEncoding : ErrorCode::Ok);
+        }
+    }
+    return ok;
+}
+
 // Recreate both owners between authenticated attempts. B is durable, but
 // association may not have completed by the time a user selects C.
 enum class Next { Different, Same, Password, Confirmed, Empty, Original, Withdraw, CorruptPrior, Rotate };
@@ -435,6 +622,7 @@ bool fallbackProfile(const WifiNetworkConfig& candidate, bool existing) {
 }
 
 int main() {
+    CHECK(identityBoots());
     bool replacementsOk = true;
     for (Next next : {Next::Different, Next::Same, Next::Password, Next::Confirmed, Next::Empty,
                       Next::Original, Next::Withdraw, Next::CorruptPrior, Next::Rotate})
@@ -476,5 +664,6 @@ int main() {
         run(replace, 2, prefs::RejectNextPut);
     }
     run(true, 1, prefs::RejectNextPut);
-    std::cout << "UNO R4 shared Preferences: 22 initial/replacement/admin rotation and recovery cases PASS\n";
+    std::cout << "UNO R4 shared Preferences identity recovery, consecutive handovers, "
+                 "station profiles and initial/replacement/admin recovery PASS\n";
 }

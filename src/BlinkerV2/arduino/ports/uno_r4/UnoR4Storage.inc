@@ -142,7 +142,8 @@ RenesasUnoPreferencesBlobBank::RenesasUnoPreferencesBlobBank(
       deviceInstance_(*this, BlobDeviceInstance),
       deviceAccess_(*this, BlobDeviceAccess),
       configValid_(copyNamespace(config.namespaceName, namespaceName_)),
-      opened_(false) {}
+      opened_(false),
+      guardIdentityCreation_(config.guardIdentityCreation) {}
 
 RenesasUnoPreferencesBlobBank::~RenesasUnoPreferencesBlobBank() {
     end();
@@ -462,6 +463,35 @@ Result RenesasUnoPreferencesBlobBank::writeRecord(
     return Result::failure(ErrorCode::InternalError);
 }
 
+// Called inside the existing, bounded modem operation, only when the
+// product has no identity. No second namespace handle or task-sized buffer.
+Result RenesasUnoPreferencesBlobBank::verifyIdentityBootstrap(uint32_t generation) {
+    // NotFound with a generation is a tombstone, not unused media.
+    if (generation != 0U) return Result::failure(ErrorCode::StateConflict);
+    bool present = false;
+    size_t size = 0U;
+    for (uint8_t id = 0U; id < BlobCount; ++id) {
+        if (id == BlobDeviceInstance) continue;
+        for (uint8_t slot = 0U; slot < 2U; ++slot) {
+            const Result r = checkedPreferenceMetadata(kKeys[id][slot], present, size);
+            if (!r) return r;
+            if (present) return Result::failure(ErrorCode::StateConflict);
+        }
+    }
+    // Retired R4 factory/ownership records in the same bl_v2 namespace.
+    // They cannot authenticate a new identity or prove the bank is empty.
+    static const char* const legacyKeys[] = {
+        "cl0", "cl1", "ow0", "ow1", "ct0", "ct1", "oc0", "oc1",
+        "ce0", "ce1", "or0", "or1", "sg0", "sg1"
+    };
+    for (const char* legacy : legacyKeys) {
+        const Result r = checkedPreferenceMetadata(legacy, present, size);
+        if (!r) return r;
+        if (present) return Result::failure(ErrorCode::StateConflict);
+    }
+    return Result::success();
+}
+
 Result RenesasUnoPreferencesBlobBank::load(
     BlobId id,
     MutableByteSpan output,
@@ -481,7 +511,7 @@ Result RenesasUnoPreferencesBlobBank::loadBounded(
     uint32_t generation = 0U;
     uint8_t slot = 0U;
     uint8_t state = 0U;
-    return newest(
+    const Result current = newest(
         id,
         maximumPayload,
         scratch,
@@ -490,6 +520,11 @@ Result RenesasUnoPreferencesBlobBank::loadBounded(
         generation,
         slot,
         state);
+    if (guardIdentityCreation_ && id == BlobDeviceInstance && current.code() == ErrorCode::NotFound) {
+        const Result ready = verifyIdentityBootstrap(generation);
+        if (!ready) return ready;
+    }
+    return current;
 }
 
 Result RenesasUnoPreferencesBlobBank::replace(
@@ -531,6 +566,12 @@ Result RenesasUnoPreferencesBlobBank::replaceBounded(
     if (!current && current.code() != ErrorCode::NotFound &&
         current.code() != ErrorCode::BufferTooSmall) {
         return current;
+    }
+    if (guardIdentityCreation_ && id == BlobDeviceInstance) {
+        // loadOrCreate calls the random source between load and replace.
+        // Recheck under this write operation before committing a new ID.
+        const Result ready = verifyIdentityBootstrap(generation);
+        if (!ready) return ready;
     }
     if (generation == UINT32_MAX) {
         return Result::failure(ErrorCode::SequenceConflict);

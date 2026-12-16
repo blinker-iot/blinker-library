@@ -55,7 +55,7 @@ public:
     };
 
     RenesasUnoPlatformBlePlatform()
-        : storage_(),
+        : storage_(RenesasUnoStorageConfig::product()),
           crypto_(),
           signatureVerifier_(
               crypto_,

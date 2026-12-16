@@ -110,3 +110,27 @@ provides neither full integration. Host coverage of each protocol cannot
 establish an end-to-end provisioning plus task build. That combination,
 physical power-loss recovery and server-side key/scope selection remain open.
 No device operation or deployment was performed.
+
+## Missing identity during UNO R4 startup
+
+Both UNO WiFi and BLE products select `RenesasUnoStorageConfig::product()`.
+On a clean first boot, the product creates one instance ID. An existing ID,
+including a valid legacy journal entry with ID 6, is reused. Changing WiFi,
+clearing the network or resetting access leaves that ID in place.
+
+If the instance record is absent, the product checks both physical slots
+of each known network, access, task and retired factory record in `bl_v2`.
+An identity tombstone or remaining records cause `StateConflict` before
+creating a replacement. A damaged record or unreadable modem response
+also stops initialization. The product rechecks for records after random
+generation and before writing. A valid instance avoids these extra checks.
+
+An older factory installation may have saved only a confirmed WiFi profile.
+Keep the storage intact and verify the original board identity and migration
+history before recovery. Do not clear Preferences, reassign an ID from a task
+or reuse another board's identity. The raw maintenance bank retains its
+original installation order. The guard cannot distinguish a completely erased
+namespace from unused media.
+
+See the [shared storage regression](../tests/internal/uno_r4_wifi_task_handover/README.md)
+for the host and ARM checks.
