@@ -15,7 +15,7 @@ struct Target : ITaskTarget {unsigned calls=0;Result validate(const TaskSnapshot
 TaskWritePolicy policy(){TaskWritePolicy p;p.windowMillis=100;p.writesPerWindow=100;p.minimumStartMillis=10;p.maximumCommitMillis=2000;return p;}
 struct Boot {
  RenesasUnoPreferencesBlobBank bank;RenesasUnoTaskSnapshotBlobStore<4> blob;uint8_t scratch[644]={};TaskSnapshotRecord records[4];TaskRuntimeSlot slots[4];TaskSnapshotStore store;TaskEngine engine;
- Boot(Env& e,Target& t):bank(),blob(bank),store(blob,MutableByteSpan(scratch,sizeof scratch)),engine(store,e,t,records,slots,4,policy()){CHECK(bank.begin());}
+ Boot(Env& e,Target& t,const TaskWritePolicy& writes=policy()):bank(),blob(bank),store(blob,MutableByteSpan(scratch,sizeof scratch)),engine(store,e,t,records,slots,4,writes){CHECK(bank.begin());}
  ~Boot(){bank.end();}
  TaskSnapshotRecord at(){TaskSnapshotRecord r;CHECK(engine.recordAt(0,r));return r;}
  void mutate(TaskMutation r){TaskMutationReceipt receipt;CHECK(engine.mutateVerified(testAuthority(),r,receipt));}
@@ -56,4 +56,173 @@ void completedCountdownNeverRearms(){
   {Boot b(e,t);CHECK(b.engine.begin());CHECK(b.at().progress==TaskProgress::Completed);e.advance(10000);TaskPollReport report;CHECK(b.engine.poll(report));CHECK(!report.callbackInvoked);CHECK(t.calls==1);CHECK(b.at().progress==TaskProgress::Completed);}
  }
 }
-int main(){interruptedCountdown();claimedNeverReplays();uncertainCreateColdRecovery();completedCountdownNeverRearms();std::cout<<"UNO real journal/codec/engine cold recovery: interrupted countdown, claimed no replay, before/after-commit failure\n";}
+// Use the supported four-slot WiFi policy. A cold boot does not refill the
+// write bucket and the device must never infer wall-clock time from uptime.
+TaskWritePolicy r4Policy() {
+    TaskWritePolicy p;
+    p.windowMillis = 60000U;
+    p.writesPerWindow = 10U;
+    p.minimumStartMillis = 30000U;
+    p.maximumCommitMillis = 1000U;
+    return p;
+}
+
+void initializeR4(Boot& b, Env& e) {
+    CHECK(b.engine.begin().code() == ErrorCode::NotFound);
+    CHECK(b.engine.initializeVerified(testAuthority()).code() == ErrorCode::WouldBlock);
+    e.advance(60000U);
+    CHECK(b.engine.initializeVerified(testAuthority()));
+}
+
+void calendarColdRecovery() {
+    for (bool timeRestoredBeforeDue : {false, true}) {
+        fake_preferences::reset();
+        Env e;
+        Target target;
+        const uint64_t due = e.utc + 180000U;
+        {
+            Boot b(e, target, r4Policy());
+            initializeR4(b, e);
+            TaskMutation request = create();
+            request.definition.timing = TaskTiming();
+            request.definition.timing.kind = TaskTimingKind::UtcOnce;
+            request.definition.timing.utcMillis = due;
+            b.mutate(request);
+        }
+        fake_preferences::reboot();
+        e.now = 0;
+        e.trusted = false;
+        {
+            Boot b(e, target, r4Policy());
+            CHECK(b.engine.begin());
+            CHECK(b.engine.count() == 1U && b.at().timing.utcMillis == due);
+            TaskPollReport report;
+            e.advance(60000U);
+            CHECK(b.engine.poll(report) && !report.callbackInvoked);
+            e.trusted = timeRestoredBeforeDue;
+            CHECK(b.engine.poll(report) && !report.callbackInvoked);
+            e.advance(60000U);
+            CHECK(e.utc == due && b.engine.poll(report));
+            CHECK(report.callbackInvoked == timeRestoredBeforeDue);
+            CHECK(target.calls == (timeRestoredBeforeDue ? 1U : 0U));
+            if (timeRestoredBeforeDue) {
+                CHECK(b.at().progress == TaskProgress::Completed);
+                CHECK(b.at().consumedUtcMillis == due);
+            }
+        }
+        // A synchronized boot after the deadline must neither replay a
+        // completed action nor backfill a deadline missed without UTC.
+        fake_preferences::reboot();
+        e.now = 0;
+        e.trusted = true;
+        e.advance(10000U);
+        {
+            Boot b(e, target, r4Policy());
+            CHECK(b.engine.begin());
+            e.advance(60000U);
+            TaskPollReport report;
+            CHECK(b.engine.poll(report) && !report.callbackInvoked);
+            CHECK(target.calls == (timeRestoredBeforeDue ? 1U : 0U));
+        }
+    }
+}
+
+void fourSlotsSurviveClockCorrection() {
+    fake_preferences::reset();
+    Env e;
+    Target target;
+    const uint64_t due = e.utc + 180000U; // 00:03 UTC
+    {
+        Boot b(e, target, r4Policy());
+        initializeR4(b, e);
+        for (uint8_t i = 0; i < 4; ++i) {
+            TaskMutation request = create();
+            request.requestId[0] = i + 1U;
+            request.expectedRevision = i;
+            auto& timing = request.definition.timing;
+            timing = TaskTiming();
+            if (i == 0) {
+                timing.kind = TaskTimingKind::Weekly;
+                timing.minuteOfDay = 3U;
+                timing.weekdays = 0x7FU;
+            } else {
+                timing.kind = TaskTimingKind::UtcOnce;
+                timing.utcMillis = due + i * 1000U;
+            }
+            b.mutate(request);
+        }
+    }
+    for (bool corrected : {false, true}) {
+        fake_preferences::reboot();
+        e.now = 0;
+        if (corrected) e.utc = due - 120000U;
+        Boot b(e, target, r4Policy());
+        CHECK(b.engine.begin() && b.engine.count() == 4U);
+        TaskPollReport report;
+        for (unsigned i = 0; i < 4; ++i) {
+            e.advance(i == 0 ? 120000U : 1000U);
+            CHECK(b.engine.poll(report) && report.callbackInvoked == !corrected);
+            TaskSnapshotRecord record;
+            CHECK(b.engine.recordAt(i, record));
+            CHECK(record.consumedUtcMillis == e.utc);
+        }
+        CHECK(target.calls == 4U);
+        if (corrected) {
+            e.advance(86400000U - 3000U);
+            CHECK(b.engine.poll(report) && report.callbackInvoked);
+            CHECK(target.calls == 5U && b.at().consumedUtcMillis == e.utc);
+        }
+    }
+}
+
+struct CompletionFault : Target {
+    fake_preferences::PutMode mode;
+    explicit CompletionFault(fake_preferences::PutMode value) : mode(value) {}
+    Result apply(const TaskSnapshotRecord& record) override {
+        // The claim is already durable. Interrupt the completion write only.
+        fake_preferences::failNext(mode);
+        return Target::apply(record);
+    }
+};
+
+void uncertainCompletionNeverReplays() {
+    for (bool applied : {false, true}) {
+        fake_preferences::reset();
+        Env e;
+        CompletionFault target(applied ? fake_preferences::ApplyButReportFailure : fake_preferences::RejectNextPut);
+        {
+            Boot b(e, target, r4Policy());
+            initializeR4(b, e);
+            TaskMutation request = create();
+            request.definition.timing.durationMillis = 30000U;
+            b.mutate(request);
+            b.mutate(start());
+            e.advance(30000U);
+            TaskPollReport report;
+            CHECK(!b.engine.poll(report) && report.callbackInvoked);
+            CHECK(renesasUnoModemOwner().quarantined() && target.calls == 1U);
+        }
+        for (bool trusted : {false, true}) {
+            fake_preferences::reboot();
+            e.now = 0;
+            e.trusted = trusted;
+            Boot b(e, target, r4Policy());
+            CHECK(b.engine.begin());
+            CHECK(b.at().progress == (applied ? TaskProgress::Completed : TaskProgress::Claimed));
+            e.advance(60000U);
+            TaskPollReport report;
+            CHECK(b.engine.poll(report) && !report.callbackInvoked && target.calls == 1U);
+        }
+    }
+}
+
+int main() {
+    interruptedCountdown();
+    claimedNeverReplays();
+    uncertainCreateColdRecovery();
+    completedCountdownNeverRearms();
+    calendarColdRecovery();
+    fourSlotsSurviveClockCorrection();
+    uncertainCompletionNeverReplays();
+    std::cout << "UNO journal/codec/engine cold recovery: countdown, UTC, claim and uncertain writes\n";
+}
