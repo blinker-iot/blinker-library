@@ -196,7 +196,11 @@ public:
         direct_.configureAdminTasks(extension_.adminBleTaskAdapter(), extension_.adminBleAuthority(), stack_.clock());
 #endif
 #if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+        direct_.configureModeMaintenance(maintenance_, extension_);
+#else
         direct_.configureModeMaintenance(maintenance_);
+#endif
 #endif
           }
 
@@ -318,7 +322,20 @@ public:
     void poll(uint32_t totalBudgetMicros) override {
 #if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
         if(state_==Esp32WifiBleProductState::Provisioning && provisioningWindowExpired())maintenance_.retire();
-        maintenance_.poll();
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+        // A verified remote intent is dispatched inside the cooperative task
+        // owner. Never borrow that owner for external/trusted switch requests.
+        const bool taskPoll = state_ == Esp32WifiBleProductState::Active &&
+                              extension_.canQueueMaintenanceSwitch();
+        maintenance_.poll([](void* owner, ProvisioningTransport target) {
+            auto& product = *static_cast<Esp32WifiBleProduct*>(owner);
+            return product.queueSwitch(target, product.extension_.canQueueMaintenanceSwitch());
+        }, direct_.hasQueuedFrame());
+        // Defer radio teardown until the active task owner has been released.
+        if (taskPoll && switchPending_) return;
+#else
+        maintenance_.poll(nullptr, direct_.hasQueuedFrame());
+#endif
         if(state_==Esp32WifiBleProductState::Provisioning && !stopPending_ && provisioner_.maintenanceReady())maintenance_.ready();
 #endif
         if (stopPending_) {
@@ -434,6 +451,10 @@ public:
     }
     // Intent-only owner hook: no native teardown or callbacks under root fence.
     Result switchProvisioningIntent(ProvisioningTransport transport) {
+        return queueSwitch(transport, false);
+    }
+private:
+    Result queueSwitch(ProvisioningTransport transport, bool ownTaskPoll) {
 #if defined(BLINKER_ESP32_PROVISIONING_DUAL)
         if (!validProvisioningTransport(transport))
             return Result::failure(ErrorCode::InvalidArgument);
@@ -454,7 +475,7 @@ public:
                 return Result::failure(ErrorCode::NotConnected);
             if (transport == provisioningTransport_) return Result::success();
         }
-        if (!extension_.quiescent())
+        if (!(ownTaskPoll && state_ == Esp32WifiBleProductState::Active) && !extension_.quiescent())
             return Result::failure(ErrorCode::WouldBlock);
         if (state_ == Esp32WifiBleProductState::Active)
             provisioningStartedMs_ = stack_.clock().monotonicMillis();
@@ -467,11 +488,13 @@ public:
         lastError_ = ErrorCode::Ok;
         return Result::success();
 #else
+        (void)ownTaskPoll;
         (void)transport;
         return Result::failure(ErrorCode::UnsupportedFeature);
 #endif
     }
 
+public:
     ProductLifecycleStatus status() const override {
 #if defined(BLINKER_ESP32_PROVISIONING_DUAL)
         if (switchPending_) return ProductLifecycleStatus(

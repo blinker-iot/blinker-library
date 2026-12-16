@@ -1119,7 +1119,13 @@ Result DeviceRuntime::handleHello(
          (session->negotiatedFeatures & typedTaskFeatures) != typedTaskFeatures))
         session->negotiatedFeatures &= ~typedTaskFeatures;
 #endif
-    if(!rx.encrypted||!rx.authenticated||hello.maxFrameSize<127)
+    // The maintenance carrier has already checked the live admin binding.
+    // On raw BLE the general RX flag stays false after Method2, so require
+    // this exact session's additional local authorization in that case.
+    if ((session->negotiatedFeatures & bbp2::FeatureNetworkMaintenance) &&
+        (!rx.encrypted || hello.maxFrameSize < 127 ||
+         (!rx.authenticated && (session->authorizationMethod != security::kControllerHmacSha256Method ||
+          !explicitlyAuthorizedLocal(rx, kAuthorizationPermissionProvisionNetwork)))))
         session->negotiatedFeatures &= ~static_cast<uint32_t>(bbp2::FeatureNetworkMaintenance);
     session->remoteMaxFrameSize = hello.maxFrameSize;
     if (hello.maxFrameSize < bbp2::kBaseHeaderSize + bbp2::kTimeResponseMaxSize)
@@ -1970,12 +1976,13 @@ Result DeviceRuntime::sendHello(
     hello.versions[0] = bbp2::kVersion;
     hello.versionCount = 1;
     hello.features = transportFeatures(target.transportId);
-    // Local task capabilities are per-peer opt-ins, not blanket transport ads.
-    // Unsolicited Hello has no negotiated task mask. Cloud 25/26 is unchanged.
+    // These local capabilities belong to this peer's negotiated session.
+    // Unsolicited Hello has no such mask. Cloud 25/26 is unchanged.
     if (localTransport(target.transportId) && !cloudTransport(target.transportId)) {
-        const uint32_t optionalTasks = bbp2::FeatureTaskManagement | bbp2::FeatureAdminBleTaskDeviceProof | bbp2::FeatureAdminBleTaskTypedGrant;
-        hello.features = (hello.features & ~optionalTasks) |
-            (hello.features & localTaskFeatures & optionalTasks);
+        const uint32_t optionalLocal = bbp2::FeatureTaskManagement | bbp2::FeatureAdminBleTaskDeviceProof |
+            bbp2::FeatureAdminBleTaskTypedGrant | bbp2::FeatureNetworkMaintenance;
+        hello.features = (hello.features & ~optionalLocal) |
+            (hello.features & localTaskFeatures & optionalLocal);
     }
     IAuthorizationProvider* authorizationProvider =
         transports_.accessAt(target.transportId).authorization;

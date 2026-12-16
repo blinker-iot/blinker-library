@@ -4,8 +4,13 @@
 #include "Esp32WiFiTaskExtension.h"
 #include "../../../runtime/TaskRootOwnerGate.h"
 #include "../../../identity/DeviceAccessStore.h"
-#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+// Provisioning maintenance uses the same current-admin snapshot even when
+// the separate BLE task commands are compiled out.
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT || (defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE)
+#define BLINKER_ESP32_NEEDS_ADMIN_SNAPSHOT 1
 #include "../../../runtime/AdminBlePeerBinding.h"
+#else
+#define BLINKER_ESP32_NEEDS_ADMIN_SNAPSHOT 0
 #endif
 
 namespace blinker {
@@ -26,7 +31,7 @@ public:
     Esp32ProvisionedTaskExtension(Stack& stack, IProductLifecycle& product)
         : Base(stack, product, BorrowedTaskProductOwner(this)),
           access_(stack.platform().deviceKeys()),
-#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+#if BLINKER_ESP32_NEEDS_ADMIN_SNAPSHOT
           adminAuthority_(stack.deviceInstance()), adminVersion_(0U),
 #endif
           selector_(), gate_(), active_(false), held_(false),
@@ -44,6 +49,16 @@ public:
     AdminBleCurrentAuthority& adminBleAuthority() { return adminAuthority_; }
     TaskCommandAdapter& adminBleTaskAdapter() { return this->taskCommandAdapter(); }
 #endif
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
+    bool matchesMaintenanceAdmin(const AdminBlePeerBinding& peer) {
+        return adminAuthority_.matches(peer, this->taskCommandAdapter().rootGeneration());
+    }
+    // Called only from the product's own poll, never a native writer.
+    bool canQueueMaintenanceSwitch() {
+        return held_ && active_ && !initialKeyArmed_ && !initialKeyFailed_ &&
+               !gate_.uncertain() && this->taskManagementReady();
+    }
+#endif
     void provisioning() { invalidateAdminAuthority(); active_ = false; this->setTaskReady(false); gate_.markDirty(); }
     void active() { active_ = true; gate_.markDirty(); }
     bool enterTaskOwner() override {
@@ -56,7 +71,7 @@ public:
         held_ = true;
         if (gate_.takeDirty()) {
             this->setTaskReady(false);
-#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+#if BLINKER_ESP32_NEEDS_ADMIN_SNAPSHOT
             adminAuthority_.invalidate(); adminVersion_ = 0U;
 #endif
             selector_ = DeviceAccessAdminSelector();
@@ -64,7 +79,7 @@ public:
             if (!gate_.uncertain() && !initialKeyFailed_) {
                 const Result result = access_.loadAdminSelector(selector_);
                 if (result) {
-#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+#if BLINKER_ESP32_NEEDS_ADMIN_SNAPSHOT
                     ControllerCredential admin;
                     const Result loaded = access_.loadActive(ByteView(selector_.controllerId, sizeof(selector_.controllerId)),
                         ControllerCredentialDomain::PlatformAccess, selector_.accessEpoch, admin);
@@ -82,7 +97,7 @@ public:
     void stopTaskOwner() override { invalidateAdminAuthority(); }
     void leaveTaskOwner() override {
         if (held_) {
-#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+#if BLINKER_ESP32_NEEDS_ADMIN_SNAPSHOT
             if (active_ && !gate_.uncertain() && !initialKeyFailed_ && this->taskManagementReady())
                 adminAuthority_.publish(selector_, adminVersion_, this->taskCommandAdapter().rootGeneration());
             else adminAuthority_.invalidate();
@@ -92,7 +107,7 @@ public:
     }
     Result beginDeviceAccessChange() override {
         const Result result = gate_.beginDeviceAccessChange();
-#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+#if BLINKER_ESP32_NEEDS_ADMIN_SNAPSHOT
         // Native mutation owns the original gate before touching owner RAM.
         // A busy refusal cannot invalidate or race the current owner snapshot.
         if (result) {
@@ -105,7 +120,7 @@ public:
     void endDeviceAccessChange(Result outcome) override { gate_.endDeviceAccessChange(outcome); }
     Result beginCooperativePresenceChange() override {
         if (!active_ || !held_) return Result::failure(ErrorCode::NotConfigured);
-#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+#if BLINKER_ESP32_NEEDS_ADMIN_SNAPSHOT
         adminAuthority_.invalidate();
         gate_.markDirty();
 #endif
@@ -122,7 +137,7 @@ public:
         // caller, is the only owner permitted to borrow this dedicated fence.
         if (!initialKeyArmed_ || !Base::initialCloudKeyCommitActive())
             return Result::failure(ErrorCode::NotConfigured);
-#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+#if BLINKER_ESP32_NEEDS_ADMIN_SNAPSHOT
         adminAuthority_.invalidate();
         gate_.markDirty();
 #endif
@@ -151,7 +166,7 @@ public:
 
 private:
     void invalidateAdminAuthority() {
-#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+#if BLINKER_ESP32_NEEDS_ADMIN_SNAPSHOT
         adminAuthority_.invalidate();
 #endif
     }
@@ -190,7 +205,7 @@ private:
         return result;
     }
     DeviceAccessStore& access_;
-#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+#if BLINKER_ESP32_NEEDS_ADMIN_SNAPSHOT
     AdminBleCurrentAuthority adminAuthority_;
     uint32_t adminVersion_;
 #endif
@@ -204,4 +219,5 @@ private:
 } // namespace official_detail
 } // namespace integration
 } // namespace blinker
+#undef BLINKER_ESP32_NEEDS_ADMIN_SNAPSHOT
 #endif

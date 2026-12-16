@@ -47,3 +47,29 @@ target_compile_definitions(network_maintenance_direct PRIVATE ARDUINO_ARCH_ESP32
 foreach(case feature-withdrawn frame-downgrade permission-withdrawn stop)
  add_test(NAME actual_network_direct_${case} COMMAND network_maintenance_direct ${case})
 endforeach()
+
+# Verify the actual Admin + Method2 + DirectSecure graph used by S3DualTasksOta.
+add_library(maintenance_s3 STATIC ${SOURCES})
+target_compile_features(maintenance_s3 PUBLIC cxx_std_17)
+target_include_directories(maintenance_s3 PUBLIC "../esp32_normal_ble_tasks/stubs" stubs "${REPO}/tests/host/stubs" "${REPO}/tests/host/support" "${REPO}/src")
+target_compile_definitions(maintenance_s3 PUBLIC $<TARGET_PROPERTY:maintenance_portable,COMPILE_DEFINITIONS>
+ BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT=1 BLINKER_ENABLE_ADMIN_BLE_TASKS=1
+ BLINKER_ENABLE_ADMIN_BLE_TASK_DEVICE_PROOF=1 BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS=1
+ BLINKER_DEVICE_FRAME_SIZE=256 BLINKER_DEVICE_MAX_FIELDS=24 BLINKER_DEVICE_PATCH_SIZE=192
+ BLINKER_DEVICE_STATE_ARENA_SIZE=192 BLINKER_MAX_TRANSPORTS=2 BLINKER_MAX_PEER_SESSIONS=2
+ BLINKER_RELIABLE_RECEIVE_WINDOW=1 BLINKER_BLE_MAX_SESSIONS=1 BLINKER_BLE_MAX_TX_FRAMES=1 BLINKER_TELEMETRY_LEASE_SLOTS=2)
+add_executable(network_maintenance_secure network_maintenance_secure.cpp)
+add_executable(network_maintenance_exchange network_maintenance_exchange.cpp)
+target_link_libraries(network_maintenance_exchange PRIVATE maintenance_s3)
+target_compile_definitions(network_maintenance_exchange PRIVATE $<TARGET_PROPERTY:network_maintenance_direct,COMPILE_DEFINITIONS>)
+target_link_libraries(network_maintenance_secure PRIVATE maintenance_s3)
+target_compile_definitions(network_maintenance_secure PRIVATE $<TARGET_PROPERTY:network_maintenance_direct,COMPILE_DEFINITIONS>)
+add_executable(network_maintenance_without_ble_tasks network_maintenance_secure.cpp)
+target_link_libraries(network_maintenance_without_ble_tasks PRIVATE maintenance_portable)
+target_include_directories(network_maintenance_without_ble_tasks PRIVATE "../esp32_normal_ble_tasks/stubs" stubs "${REPO}/tests/host/stubs" "${REPO}/tests/host/support")
+target_compile_definitions(network_maintenance_without_ble_tasks PRIVATE $<TARGET_PROPERTY:network_maintenance_direct,COMPILE_DEFINITIONS>)
+foreach(profile secure without_ble_tasks)
+ foreach(case limited replay reconnect blocked expired rotated revoked handoff preserve foreign)
+  add_test(NAME actual_network_${profile}_${case} COMMAND network_maintenance_${profile} ${case})
+ endforeach()
+endforeach()

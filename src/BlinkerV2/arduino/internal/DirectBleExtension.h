@@ -17,6 +17,12 @@
 #if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
 #include "../../runtime/NetworkMaintenanceTransport.h"
 #endif
+#if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE && \
+    defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+#define BLINKER_DIRECT_MAINTENANCE_ADMIN 1
+#else
+#define BLINKER_DIRECT_MAINTENANCE_ADMIN 0
+#endif
 namespace blinker { namespace integration { namespace official_detail {
 template <typename Platform>
 class DirectBleExtension {
@@ -47,12 +53,14 @@ public:
               transportConfig()),
 #if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
           adminPeer_(transport_), adminTransport_(nullptr),
+#elif BLINKER_DIRECT_MAINTENANCE_ADMIN
+          adminPeer_(transport_),
 #endif
           sessions_(),
           authorizer_(
               access_,
               random,
-#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT || BLINKER_DIRECT_MAINTENANCE_ADMIN
               adminPeer_,
 #else
               transport_,
@@ -100,9 +108,17 @@ public:
 #endif
 #if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
     void releaseModeMaintenance(){if(networkTransport_){networkTransport_->~NetworkMaintenanceTransport();networkTransport_=nullptr;}}
+    bool hasQueuedFrame() const { return transport_.queuedFrameCount() != 0; }
     void configureModeMaintenance(ProvisioningModeMaintenance& m) {
         if(!networkTransport_)networkTransport_=new(networkStorage_) NetworkMaintenanceTransport(baseTransport(),m);
     }
+#if BLINKER_DIRECT_MAINTENANCE_ADMIN
+    template<class Owner>
+    void configureModeMaintenance(ProvisioningModeMaintenance& m, Owner& owner) {
+        if (!networkTransport_)
+            networkTransport_ = new(networkStorage_) NetworkMaintenanceTransport(baseTransport(), m, adminPeer_, owner);
+    }
+#endif
 #endif
     IFrameTransport& localTransport() {
 #if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
@@ -211,8 +227,10 @@ private:
     uint8_t packet_[Platform::maximumBlePacketSize];
     uint8_t plaintext_[BLINKER_DEVICE_FRAME_SIZE];
     BleFrameTransport transport_;
-#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT || BLINKER_DIRECT_MAINTENANCE_ADMIN
     AdminBlePeerController adminPeer_;
+#endif
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
     alignas(AdminBleTaskTransport) unsigned char adminStorage_[sizeof(AdminBleTaskTransport)];
     uint8_t adminWorkspace_[212];
     AdminBleTaskTransport* adminTransport_;
@@ -231,4 +249,5 @@ private:
 
 
 }}}
+#undef BLINKER_DIRECT_MAINTENANCE_ADMIN
 #endif

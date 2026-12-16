@@ -72,19 +72,25 @@ public:
   std::memcpy(input_,in.data,in.size);inputSize_=in.size;session_=session;native_=nativeGeneration;mailAt_=clock_.monotonicMillis();mail_=true;responseReady_=false;return Result::failure(ErrorCode::WouldBlock);
  }
  // Called once per real Product poll. No native callback executes this method.
- void poll(){
+ void poll(Switch ownerDispatch=nullptr, bool directTxPending=false){
   Lock lock(gate_);if(!lock)return;
   if(!admit_.load(std::memory_order_acquire)){open_=false;challenge_=false;clearMailbox();}
   for(size_t k=0;k<capacity;++k){auto& e=entries_[k];
    if(e.used&&(e.state==State::Accepted||e.state==State::Pending)&&expired(e.started,600000)){e.state=State::Unknown;e.dispatch=false;}
    if(e.used&&e.dispatch&&e.state==State::Accepted){ControllerCredential c;
+    // Direct Collect only queues its fragmented acceptance. Do not tear down
+    // the old radio mid-record. Revalidate the original binding after drain.
+    if(uint8_t(bearer_)==2){
+     if(expired(e.started,5000)){e.dispatch=false;e.state=State::Unknown;continue;}
+     if(directTxPending)continue;
+    }
     uint8_t liveRoot[16]={};bool valid=admit_.load(std::memory_order_acquire)&&ProvisioningNativeSessions::instance().matches(e.session,e.nativeGeneration)&&credential(e.request,c)&&rootLocator(liveRoot)&&equal(liveRoot,e.root,16);clearControllerCredential(c);e.dispatch=false;
     if(!valid){e.state=State::Rejected;e.error=ErrorCode::AuthenticationRequired;continue;}
     // Shared config/root fence is retained until the existing lifecycle has
     // accepted intent. This callback MUST NOT stop radio or run a native poll.
     Result result=Result::failure(ErrorCode::AuthenticationRequired);
     const bool claimed=ProvisioningNativeSessions::instance().claim(e.session,e.nativeGeneration,[&]{
-        e.state=State::Pending;result=switch_(owner_,ProvisioningTransport(e.target));
+        e.state=State::Pending;result=(ownerDispatch?ownerDispatch:switch_)(owner_,ProvisioningTransport(e.target));
     });
     if(!claimed||!result){e.state=State::Rejected;e.error=result.code();}
     else if(e.target!=uint8_t(bearer_))retireLocked();

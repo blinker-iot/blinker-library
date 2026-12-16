@@ -7,17 +7,7 @@ using Bytes=std::vector<uint8_t>;
 static uint32_t activeSession=7;
 static void put32(uint8_t*p,uint32_t n){p[0]=uint8_t(n>>24);p[1]=uint8_t(n>>16);p[2]=uint8_t(n>>8);p[3]=uint8_t(n);}
 static Bytes request(uint8_t action,uint8_t target,uint8_t id){Bytes q(60);q[0]=1;q[1]=1;q[2]=action;q[3]=target;put32(q.data()+4,1);put32(q.data()+8,1);memset(q.data()+12,0x21,16);memset(q.data()+28,id,16);memset(q.data()+44,id+17,16);return q;}
-struct SecurityTable {
- int(*cleanup)(void*);
- int(*new_transport_session)(void*,uint32_t);int(*close_transport_session)(void*,uint32_t);
- int(*security_req_handler)(void*,const void*,uint32_t,const uint8_t*,ptrdiff_t,uint8_t**,ptrdiff_t*,void*);
- int(*decrypt)(void*,uint32_t,const uint8_t*,ptrdiff_t,uint8_t**,ptrdiff_t*);
-};
-struct NativeBinding{static const SecurityTable& original(){static SecurityTable t{+[](void*){return 0;},
- +[](void*,uint32_t){return 0;},+[](void*,uint32_t){return 0;},
- +[](void*,const void*,uint32_t,const uint8_t*,ptrdiff_t,uint8_t**,ptrdiff_t*,void*){return 0;},
- +[](void*,uint32_t,const uint8_t*,ptrdiff_t,uint8_t**,ptrdiff_t*){return 0;}};return t;}};
-static auto hooks=ProvisioningSecurity1Hooks<NativeBinding>::wrap();
+#include "network_maintenance_hooks.h"
 static Bytes exchange(Bytes in,uint32_t session=activeSession){auto ep=hw::endpoints.at("blinker-maint-v1");uint8_t*p=nullptr;ssize_t n=0;auto& native=ProvisioningNativeSessions::instance();int code=-1;
  CHECK(native.request([&]{hooks.decrypt((void*)0x1234,session,nullptr,0,nullptr,nullptr);code=ep.first(session,in.data(),in.size(),&p,&n,ep.second);}));
  CHECK(code==ESP_OK);Bytes out(p,p+n);free(p);return out;}
