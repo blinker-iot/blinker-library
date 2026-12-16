@@ -98,12 +98,15 @@ public:
  void setSessionHandlers(BleSessionHandler c,BleSessionHandler d,void*x)override{connected=c;disconnected=d;sessionContext=x;}
  void connect(uint32_t id){session=BleSessionInfo();session.sessionId=id;session.maxPacketSize=244;session.connected=session.notifyEnabled=true;if(connected)connected(sessionContext,session);}
  Result disconnectSession(uint32_t id)override{++native_fixture::disconnectRequests;if(!session.connected||id!=session.sessionId)return Result::failure(ErrorCode::NotFound);if(native_fixture::holdDisconnect)return Result::failure(ErrorCode::WouldBlock);session.connected=false;if(disconnected)disconnected(sessionContext,session);return Result::success();}
+ size_t inboundPacketSize=20, injectedPackets=0;
  void inject(ByteView record,uint8_t id){
   if(!receiver)throw std::runtime_error("NO_REAL_PACKET_RECEIVER");
+  if(inboundPacketSize<20||inboundPacketSize>session.maxPacketSize||inboundPacketSize>244)throw std::runtime_error("PACKET_LIMIT");
   size_t offset=0;uint8_t index=0;
-  while(offset<record.size){uint8_t bytes[20];const size_t n=std::min(record.size-offset,sizeof(bytes)-ble::kFragmentHeaderSize);ble::FragmentHeader h;
+  while(offset<record.size){uint8_t bytes[244];const size_t n=std::min(record.size-offset,inboundPacketSize-ble::kFragmentHeaderSize);ble::FragmentHeader h;
    h.flags=offset==0?ble::FragmentFlagStart:ble::FragmentFlagNone;if(offset+n==record.size)h.flags|=ble::FragmentFlagEnd;
    h.frameId=id;h.index=index++;if(!ble::encodeFragmentHeader(h,MutableByteSpan(bytes,sizeof(bytes))))throw std::runtime_error("FRAGMENT");
+   ++injectedPackets;
    memcpy(bytes+ble::kFragmentHeaderSize,record.data+offset,n);receiver(receiverContext,session,ByteView(bytes,n+ble::kFragmentHeaderSize));offset+=n;}
  }
 };

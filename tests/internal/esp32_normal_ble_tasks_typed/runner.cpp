@@ -36,7 +36,15 @@ static void cloudV1(){
  uint8_t root[32],scope[16],request[16]={1};memset(scope,0x51,16);CHECK(taskAuthorityRootDigest(id,roots,MutableByteSpan(root,32)));TaskAuthorityChange change;change.deviceInstanceId=ByteView(id.bytes,16);change.taskScope=ByteView(scope,16);change.requestId=ByteView(request,16);change.currentRoot=ByteView(root,32);uint8_t bytes[kTaskAuthorityChangeMaxSize],output[197];ByteView body,response;CHECK(encodeTaskAuthorityChange(change,MutableByteSpan(bytes,sizeof(bytes)),body));hw::now+=60000;CHECK(adapter.receive(source,TaskCommand::Authority,body,MutableByteSpan(output,sizeof(output)),response));TaskManagementChallenge c;CHECK(decodeTaskManagementChallenge(response,c));auto grant=f.grant(c);CHECK(adapter.receive(source,TaskCommand::Commit,ByteView(grant.data(),grant.size()),MutableByteSpan(output,sizeof(output)),response));uint8_t key[32];for(size_t i=0;i<32;++i)key[i]=uint8_t(i+1);TaskManagementResult result;CHECK(verifyTaskManagementResult(response,c,TaskResultKey::DeviceKey,ByteView(key,32),result));CHECK(result.kind==TaskManagementResultKind::Authority);
  hw::now+=6000;TaskReadPrepare read;read.requestId[0]=7;uint8_t readBytes[kTaskReadPrepareMaxSize];CHECK(encodeTaskReadPrepare(read,MutableByteSpan(readBytes,sizeof(readBytes)),body));CHECK(adapter.receive(source,TaskCommand::Read,body,MutableByteSpan(output,sizeof(output)),response));CHECK(decodeTaskManagementChallenge(response,c));grant=f.grant(c);CHECK(adapter.receive(source,TaskCommand::Commit,ByteView(grant.data(),grant.size()),MutableByteSpan(output,sizeof(output)),response));CHECK(verifyTaskManagementResult(response,c,TaskResultKey::DeviceKey,ByteView(key,32),result));CHECK(result.kind==TaskManagementResultKind::Metadata);std::cout<<"actual same Adapter/Session Cloud role DeviceKey v1 authority + read confirmed\n";
 }
-int main(int argc,char**argv){std::set_terminate([](){std::_Exit(95);});try{CHECK(argc==2);const std::string name=argv[1];CHECK(name=="codec"||name=="negotiation"||name=="task-cycle"||name=="wrong-tag"||name=="v1-downgrade"||name=="floor-low"||name=="floor-equal"||name=="pending-reply"||name=="pending-expired"||name=="root-replaced"||name=="poll-expired"||name=="native-disconnect"||name=="cloud-v1");
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+#include "app_wire.inc"
+#endif
+int main(int argc,char**argv){std::set_terminate([](){std::_Exit(95);});try{CHECK(argc==2);const std::string name=argv[1];
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+ if(name=="app-wire"){seed();appWire();return 0;}
+ if(name=="proof-50ms"||name=="proof-60ms"){seed();slowProofHandoff(name=="proof-50ms"?50:60);return 0;}
+#endif
+ CHECK(name=="codec"||name=="negotiation"||name=="task-cycle"||name=="wrong-tag"||name=="v1-downgrade"||name=="floor-low"||name=="floor-equal"||name=="pending-reply"||name=="pending-expired"||name=="root-replaced"||name=="poll-expired"||name=="native-disconnect"||name=="cloud-v1");
  if(name=="codec"){codec();return 0;}seed();if(name=="cloud-v1"){cloudV1();return 0;}
 #if !BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
  CHECK(false); // Never silently accept unsupported selected names.
