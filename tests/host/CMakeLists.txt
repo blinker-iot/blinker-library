@@ -314,6 +314,10 @@ target_compile_definitions(blinker_esp32_storage_adapter_tests PRIVATE
 target_include_directories(blinker_esp32_storage_adapter_tests PRIVATE
     stubs "${BLINKER_SOURCE_ROOT}/BlinkerV2/arduino/ports/esp32")
 
+blinker_test(blinker_esp32_ota_sequence_tests test_esp32_ota_sequence.cpp "${ESP32_STORAGE_FRAGMENT}")
+target_compile_definitions(blinker_esp32_ota_sequence_tests PRIVATE ARDUINO_ARCH_ESP32=1)
+target_include_directories(blinker_esp32_ota_sequence_tests PRIVATE stubs)
+
 blinker_test(blinker_task_product_tests test_task_product_main.cpp "${ESP32_STORAGE_FRAGMENT}")
 blinker_test(blinker_cooperative_initial_cloud_key_product_tests
     test_cooperative_initial_cloud_key_product_main.cpp "${ESP32_STORAGE_FRAGMENT}")
@@ -464,6 +468,16 @@ endforeach()
 add_test(NAME blinker_diagnostics_output_tests COMMAND blinker_diagnostics_output_tests)
 add_test(NAME blinker_firmware_trial_proof_tests COMMAND blinker_firmware_trial_proof_tests)
 add_test(NAME blinker_signed_ota_tests COMMAND blinker_signed_ota_tests)
+foreach(seq_case missing corrupt short long erased bad-mac bad-marker bad-key stale maximum
+        replay invalid-signature digest write-error before-image before-record rw-changed
+        commit-uncertain readback-error readback-changed update-error confirmed lan flash-error)
+    add_test(NAME blinker_ota_sequence_${seq_case} COMMAND blinker_esp32_ota_sequence_tests ${seq_case})
+endforeach()
+foreach(cut before after torn activated)
+    add_test(NAME blinker_ota_sequence_power_${cut} COMMAND "${CMAKE_COMMAND}"
+        "-DPROGRAM=$<TARGET_FILE:blinker_esp32_ota_sequence_tests>" "-DCUT=${cut}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/ota_sequence_restart.cmake")
+endforeach()
 foreach(arch ESP32 ESP8266)
     add_test(NAME blinker_ota_station_${arch} COMMAND blinker_ota_station_${arch})
 endforeach()

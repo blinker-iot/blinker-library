@@ -10,7 +10,7 @@ enum class State : uint8_t {
     Idle, Manifest, Image, Staged,
     InvalidPolicy, InvalidManifest, WrongTarget, OldSequence, BadSignature,
     NoSpace, InvalidHeader, FlashBusy, WriteFailed, DigestMismatch,
-    CommitFailed, Disconnected, Timeout, Cancelled
+    CommitFailed, Disconnected, Timeout, Cancelled, SequenceUnavailable
 };
 
 // A release policy belongs to the running sketch, never the remote sender.
@@ -42,9 +42,16 @@ inline uint32_t read32(const uint8_t* p) {
     return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
 }
 
+// The ordinary receiver has no persistent policy, storage, or startup hooks.
+struct BuildSequence {
+    template<class P> static bool prepare(Policy&, P&) { return true; }
+    template<class P> static bool current(const Policy&, P&) { return true; }
+    template<class P> static bool record(const Policy&, P&, uint32_t) { return true; }
+};
+
 // Gateway firmware-trial-release.js: 54 signed bytes followed by DER ECDSA.
 // This receiver owns no socket and does not select or connect a network.
-template<class Platform>
+template<class Platform, class Attempts = BuildSequence>
 class SignedReceiver {
 public:
     SignedReceiver() = default;
@@ -69,6 +76,10 @@ public:
             return false;
         }
         policy_ = policy;
+        if (!Attempts::prepare(policy_, platform_)) {
+            state_ = State::SequenceUnavailable;
+            return false;
+        }
         state_ = State::Manifest;
         started_ = lastData_ = now;
         manifestSize_ = manifestUsed_ = 0;
@@ -160,6 +171,7 @@ private:
             if (received_ < kHeaderSize) return state_;
             if (header_[0] != 0xe9 || !header_[1] || header_[1] > 16 || !platform_.matches(header_))
                 return fail(State::InvalidHeader);
+            if (!Attempts::current(policy_, platform_)) return fail(State::SequenceUnavailable);
             if (!platform_.begin(length_)) return fail(State::FlashBusy);
             writing_ = true;
             if (!platform_.write(header_, kHeaderSize)) return fail(State::WriteFailed);
@@ -176,6 +188,9 @@ private:
         if (!platform_.write(buffer_, count)) return fail(State::WriteFailed);
         received_ += uint32_t(count);
         if (final) {
+            // Only a complete, verified image may advance the attempt floor.
+            // Once persistence starts, an ambiguous failure is terminal too.
+            if (!Attempts::record(policy_, platform_, sequence_)) return fail(State::CommitFailed);
             const bool committed = platform_.commit();
             writing_ = false;
             state_ = committed ? State::Staged : State::CommitFailed;

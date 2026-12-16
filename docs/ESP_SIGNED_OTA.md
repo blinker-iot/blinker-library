@@ -84,6 +84,19 @@ node tools/signed-ota.cjs check --require-policy --public signer.spki.der --chip
 - ESP8266 按当前草稿与文件系统之间的 Arduino 暂存空间计算，核对物理容量、配置容量及草稿大小，读取失败时拒绝写入。禁止在此区域保留业务数据。接收器在提交前按 Core 3.1.2 的原始镜像格式检查第二段应用头、完整长度和内嵌 CRC。校验失败可能已写入部分暂存区。eboot 会在重启时复制应用，不提供双槽自动回滚。更新期间不要断电。
 - Staged 之后由产品另行安排正常重启和运行版本、业务、健康及回滚验证。接收器不改凭据、配网、定时或存储配置，不主动重启。编译通过不代表实板升级成功。
 
+## ESP32 跨重启保留尝试序号
+
+需要防止回退到旧镜像后重放同一发布包的产品，须在两个槽的固件中都选用持久接收器。普通 `Receiver` 和 `WiFiWindow` 仍然只检查传入的 `sequenceFloor`。产品不得另留未保护的更新入口。首次从不支持该策略的固件迁移时，要把旧槽仍可接受旧包列入迁移风险。
+
+1. 在产品草稿目录单独建立 `NvsPreservation.cpp`，只写 `#include <BlinkerEsp32OtaNvsPreservation.h>`。在原链接选项中追加 `-Wl,--wrap=esp_partition_erase_range`，保留其它链接保护。已有同名防擦实现的工程只保留一份，检查整个 ELF 的实际调用关系。Arduino-ESP32 3.3.11 在 `setup()` 前发现 NVS 空间或版本异常时可能整区擦除。该包装拒绝整区擦 NVS，保留正常分区操作。它不防物理刷写或还原旧快照。
+2. 受控出厂工序中，先根据已核验的 eFuse MAC、8 字节布局标记、签名公钥和可信的当前序号生成基线。可用 `blinker::ota::encodeSequenceRecord(policy, mac, record)`，其中 `mac` 是 `uint8_t[6]`，`record` 是 `blinker::ota::SequenceRecord`。此函数只生成字节。工序负责在默认 NVS 的 `bl_v2_ota` 名称空间、`attempt` 键预置并核对 `record.bytes`。禁止每次开机写基线或按旧固件序号重建丢失的记录。换布局、公钥、设备或恢复备份时必须另行核实历史最高尝试序号。
+3. 记录为 40 字节。前 8 字节是 ASCII `BOS1` 和大端 32 位非零尝试序号。后 32 字节为 SHA-256，输入按顺序拼接前 8 字节、6 字节 MAC、8 字节标记、91 字节 P-256 公钥 SPKI。该摘要检测误配和损坏，不提供对抗恶意存储改写的保护。
+4. 引用 `<BlinkerEsp32OtaSequence.h>`。网关正文使用 `blinker::ota::PersistentReceiver`，局域网使用 `blinker::ota::PersistentWiFiWindow`，调用方式同上述接收器。启动可用 `inspectSequence(policy, stored)` 单独只读检查，`stored` 是 `uint32_t`。仅当返回真时使用该值。可读不代表允许开窗，须另行核对首启健康、授权和窗口。示例见 [独立链接测试](../tests/arduino/CompileEsp32OtaSequence/CompileEsp32OtaSequence.ino)，其中测试公钥不可用于签发。
+
+开窗、开始接收和写镜像前只读核对。记录缺失、长度异常、全空、绑定不符、读取失败、记录低于本固件序号或已达 `UINT32_MAX` 都会拒绝。新序号须严格高于记录。签名、完整摘要和镜像写入均通过后，先复核记录，再更新 NVS、提交、关闭、重新只读核实，最后才调用 `Update.end(false)`。同一时间须由一个任务独占 OTA 和该记录。
+
+若保存前断电，旧槽仍被选中，旧记录可能仍在，不能据此认定投递成功。若记录已持久而应用未激活、启动失败或回退，仍会拒绝再次使用相同序号。若存储结果无法确认，接收器返回 `CommitFailed` 并停止应用提交。开始保存后，本次启动内所有持久接收器都拒绝再接收。后续 `inspectSequence` 只供诊断，不消除未知结果。接收前发现记录不可用时，`start` 返回假且状态为 `SequenceUnavailable`。不可自动擦库、换用普通接收器或自动重发。
+
 ## ESP32 由业务决定首次启动结果
 
 Arduino-ESP32 3.3.11 的默认 `verifyOta()` 会在 `setup()` 之前返回成功。需由业务验收时，在待升级的应用构建时就要选择延后确认。仅在旧应用里改接收端，或只在新应用的 `setup()` 中检查状态，都来不及改变该次启动的默认行为。此选项不会随接收器、普通示例或库安装而启用。
