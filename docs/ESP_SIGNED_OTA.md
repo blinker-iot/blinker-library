@@ -74,6 +74,12 @@ node tools/signed-ota.cjs check --require-policy --public signer.spki.der --chip
 
 4. 真正投递前先确认设备、授权、窗口、分区、恢复方案和升级包哈希。只在已授权的局域网使用 send。主机必须明确指定单个私网 IPv4。参数沿用 check，再加 `--host` 和经核对的 `--sha256`。没有自动发现、重试或自动复位。工具返回的 STAGED 是应用待启动回执。连接在发送后丢失一律按 OUTCOME_UNKNOWN 处理，先核原状态，禁止自动重发。
 
+### 投递前核对
+
+- `check` 只校验本地文件，无法读取设备的运行序号。即使首次安装包签名正确，也不能把它重新投给同一序号的应用。准备下一版时，要让新程序内的策略与新清单序号一致，并且严格高于当前运行序号和适用的已保留尝试序号。
+- `WiFiWindow` 接收局域网连接。发送工具须能直接访问设备的私网 IPv4 和 TCP 3233。先通过现有设备状态核实目标和地址。不要用端口探测确认窗口，第一条连接就会占用它。工具在建立连接前失败时返回 `NOT_SENT`。
+- 网关试点由设备主动申请授权并下载。只接入 `WiFiWindow` 的应用不会主动向网关请求镜像或上报启动证明。两种入口复用发布文件，HTTP 响应中的清单放在头字段中，正文不加局域网的清单长度字节。
+
 ## 边界和恢复
 
 - 局域网示例使用 TCP 3233，先发送 1 字节清单长度，再发清单和定长镜像。签名提供来源与完整性验证，不加密局域网内容，传输回执也不提供设备身份认证。仅限受控网络，避免将秘密嵌入固件。
@@ -120,6 +126,14 @@ Arduino-ESP32 3.3.11 的默认 `verifyOta()` 会在 `setup()` 之前返回成功
 `tests/arduino/CompileEsp32OtaBoot` 仅做链接检查，刻意不做健康决策，禁止刷到实板。检查 ELF 时核对 `verifyRollbackLater` 为强符号且 `initArduino` 调用指向它。主机模拟的 `blinker_esp32_ota_boot_*` 仅验证状态分支和写入边界，不能代替实板首次启动、异常复位和回退验收。
 
 ## 回归
+
+配置 CMake 时如能找到 Node.js 20 或以上版本，可执行以下离线联调。测试只使用临时 P-256 密钥和无执行代码的 C3 镜像。发送器的 TCP 连接由进程管道替代，`MaintenanceWindow` 与 `SignedReceiver` 使用实际源码，签名回调通过 Node 的密码库核验，模拟分区接收写入。覆盖同版和降级拒绝、损坏、断线、提交结果不明、回执丢失及无自动重投，也校验网关响应解码后的清单与正文入口。此测试不访问网关，无法验证实际网络、设备 Flash 和断电重启。
+
+```sh
+cmake -S tests/host -B build/ota-wire
+cmake --build build/ota-wire --config Release --target blinker_signed_ota_wire
+ctest --test-dir build/ota-wire -C Release -R "^blinker_signed_ota_wire$" -V
+```
 
 `node --test tests/host/test_signed_ota.cjs` 核对签名、目标、镜像结构和篡改拒绝。CMake 的 `blinker_signed_ota_tests` 覆盖关窗时零网络调用、静默连接、计时回绕、断网清退、分段、签名接入、截断、超时、锁冲突、错误写入以及最后一块校验。两个入口还会交叉验证读取中途断连、异常读数、摘要错误及最后一块写入失败后，同一接收器能处理重新授权的新传输。提交结果不明或已暂存时均拒绝再次提交。`blinker_firmware_trial_proof_tests` 保留现有试点证明回归。
 
