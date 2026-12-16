@@ -78,6 +78,28 @@ node tools/signed-ota.cjs check --public signer.spki.der --chip esp32s3 --marker
 - ESP8266 按当前草稿与文件系统之间的 Arduino 暂存空间计算，核对物理容量、配置容量及草稿大小，读取失败时拒绝写入。禁止在此区域保留业务数据。接收器在提交前按 Core 3.1.2 的原始镜像格式检查第二段应用头、完整长度和内嵌 CRC。校验失败可能已写入部分暂存区。eboot 会在重启时复制应用，不提供双槽自动回滚。更新期间不要断电。
 - Staged 之后由产品另行安排正常重启和运行版本、业务、健康及回滚验证。接收器不改凭据、配网、定时或存储配置，不主动重启。编译通过不代表实板升级成功。
 
+## ESP32 由业务决定首次启动结果
+
+Arduino-ESP32 3.3.11 的默认 `verifyOta()` 会在 `setup()` 之前返回成功。需由业务验收时，在待升级的应用构建时就要选择延后确认。仅在旧应用里改接收端，或只在新应用的 `setup()` 中检查状态，都来不及改变该次启动的默认行为。此选项不会随接收器、普通示例或库安装而启用。
+
+在新应用的私有草稿里创建一个独立的 `BootPolicy.cpp`，仅此一个编译单元写入以下两行。不要放进静态库或中断回调，也不要与其他产品的启动确认钩子叠加。
+
+```cpp
+#define BLINKER_ESP32_OTA_BOOT_IMPLEMENTATION 1
+#include <BlinkerEsp32OtaBoot.h>
+```
+
+在主程序里只包含 `<BlinkerEsp32OtaBoot.h>`。开始处理业务前调用一次 `blinker::ota::inspectBoot()`，在内存中保留本次 `BootReview`。实际检查可能包含读取备用镜像，请勿在循环中反复轮询。整个决策过程由主程序中的单个所有者执行，不与更新写入、切槽、睡眠或其他分区操作并行。
+
+1. 仅 `BootPhase::PendingVerification` 允许决策。启动钩子未执行、分区或 OTA 记录不可用、运行槽和启动槽不一致、状态读取失败或不处于首次待确认状态时均拒绝操作。常规启动或初装时通常不需要任何决定。不能把 `NotPending` 或查不到记录当成新版本已通过业务验收。
+2. 由产品核对预期版本、凭据及存储可读性、必要外设、关键业务，以及产品自己的检查期限。仅全部满足后显式调用 `blinker::ota::confirmHealthyBoot(review)`。只有写入成功且回读同一槽已为 `VALID` 才返回 `BootDecision::HealthConfirmed`。
+3. 业务明确失败且 `review.rollbackPossible` 为真时，可显式调用 `blinker::ota::selectRollback(review)`。仅在再次检查备用应用可用、平台选择回退成功、回读当前槽为 `INVALID` 且启动已指向另一应用槽时返回 `BootDecision::RollbackSelected`。该调用不重启。按产品维护安排重启后再核对实际运行槽、版本和业务状态。
+4. `Refused` 代表本次决策未写入。没有可用回退镜像时要保留失败现场并安排人工恢复，不能为了消除提示确认健康。`OutcomeUnknown` 或 `AlreadyAttempted` 时保留原操作和槽位信息，不重放或改选相反结果。业务判断未完成时不要自动批准，已启用回滚的引导程序可能在下一次复位时放弃待确认镜像。
+
+该入口仅对已核的 Arduino-ESP32 3.3.11 开放，要求应用和引导程序的回滚编译开关都开启。编译开关无法证明板上实际安装的引导程序支持回滚。上板前应核对原引导程序、双 OTA 槽和元数据分区，确认存在可恢复的旧应用。ESP8266 的 eboot 复制流程不适用。
+
+`tests/arduino/CompileEsp32OtaBoot` 仅做链接检查，刻意不做健康决策，禁止刷到实板。检查 ELF 时核对 `verifyRollbackLater` 为强符号且 `initArduino` 调用指向它。主机模拟的 `blinker_esp32_ota_boot_*` 仅验证状态分支和写入边界，不能代替实板首次启动、异常复位和回退验收。
+
 ## 回归
 
 `node --test tests/host/test_signed_ota.cjs` 核对签名、目标、镜像结构和篡改拒绝。CMake 的 `blinker_signed_ota_tests` 覆盖关窗时零网络调用、静默连接、计时回绕、断网清退、分段、签名接入、截断、超时、锁冲突、错误写入以及最后一块校验。两个入口还会交叉验证读取中途断连、异常读数、摘要错误及最后一块写入失败后，同一接收器能处理重新授权的新传输。提交结果不明或已暂存时均拒绝再次提交。`blinker_firmware_trial_proof_tests` 保留现有试点证明回归。

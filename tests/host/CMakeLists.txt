@@ -107,6 +107,10 @@ blinker_strict_warnings(blinker_interaction_compile)
 blinker_test(blinker_diagnostics_output_tests test_diagnostics_output_main.cpp)
 blinker_test(blinker_firmware_trial_proof_tests test_firmware_trial_proof_main.cpp)
 blinker_test(blinker_signed_ota_tests test_signed_ota.cpp)
+blinker_test(blinker_esp32_ota_boot_tests test_esp32_ota_boot.cpp
+    ../arduino/CompileEsp32OtaBoot/BootPolicy.cpp)
+target_compile_definitions(blinker_esp32_ota_boot_tests PRIVATE ARDUINO_ARCH_ESP32=1)
+target_include_directories(blinker_esp32_ota_boot_tests PRIVATE esp32_ota_boot)
 target_include_directories(blinker_diagnostics_output_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/stubs/diagnostics")
 
@@ -454,6 +458,11 @@ endforeach()
 add_test(NAME blinker_diagnostics_output_tests COMMAND blinker_diagnostics_output_tests)
 add_test(NAME blinker_firmware_trial_proof_tests COMMAND blinker_firmware_trial_proof_tests)
 add_test(NAME blinker_signed_ota_tests COMMAND blinker_signed_ota_tests)
+foreach(boot_case missing missing-metadata single-slot small-metadata factory staged
+        bad-query empty-record stable new aborted stale-review no-fallback lost-fallback
+        confirm rollback confirm-error confirm-unreadable confirm-changed rollback-error rollback-mismatch)
+    add_test(NAME blinker_esp32_ota_boot_${boot_case} COMMAND blinker_esp32_ota_boot_tests ${boot_case})
+endforeach()
 add_test(NAME blinker_initial_provisioning_intent_tests COMMAND blinker_initial_provisioning_intent_tests)
 add_test(NAME blinker_endpoint_integer_step_tests COMMAND blinker_endpoint_integer_step_tests)
 add_test(NAME blinker_wall_clock_tests COMMAND blinker_wall_clock_tests)
