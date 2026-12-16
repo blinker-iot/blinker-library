@@ -49,7 +49,161 @@ static void getInfo(){
  CHECK(hw::endpoint);uint8_t input[]={2,1};uint8_t*out=nullptr;ssize_t n=0;
  CHECK(hw::endpoint(1,input,2,&out,&n,hw::context)==ESP_OK);CHECK(n>=3);free(out);
 }
+static void receiveNetwork(const char* ssid,const char* password="fixture8") {
+ wifi_sta_config_t cfg{};
+ CHECK(strlen(ssid)<sizeof cfg.ssid);
+ memcpy(cfg.ssid,ssid,strlen(ssid));
+ CHECK(strlen(password)<sizeof cfg.password);
+ memcpy(cfg.password,password,strlen(password));
+ hw::emit(NETWORK_PROV_WIFI_CRED_RECV,&cfg);
+ // The native callback payload is only valid for that call.
+ memset(cfg.password,0,sizeof cfg.password);
+ memset(cfg.ssid,0,sizeof cfg.ssid);
+}
+static void networkResult(const std::string& name) {
+ const bool first=name=="failed-first",ap=name=="failed-ap-ble";
+ seedTask();seedRoots();
+ if(first){hw::blobs.erase("wifi0");hw::blobs.erase("selector");}
+ Fixture f;
+ const auto before=hw::blobs;
+ const int writes=hw::writes,clears=hw::clears;
+ if(!first){f.select(ap?ProvisioningTransport::SoftAp:ProvisioningTransport::Ble);f.poll(4);}
+ f.scheme(ap?1:0);getInfo();
+ const auto prior=hw::cfg.app_event_handler;
+ receiveNetwork("wrong-one");
+ if(name=="ended-before-result"||name=="overlapping-candidates"){
+  if(name=="ended-before-result")hw::emit(NETWORK_PROV_END);
+  else receiveNetwork("unrelated");
+  // No attempt ID in SUCCESS: neither an ended window nor two unresolved
+  // distinct candidates provide an unambiguous durable write.
+  hw::emit(NETWORK_PROV_WIFI_CRED_SUCCESS);
+  hw::emit(NETWORK_PROV_DEINIT);
+  f.poll(4);
+  CHECK(hw::blobs==before&&hw::writes==writes&&hw::clears==clears);
+  CHECK(f.product.status().state==ProductLifecycleState::Fault);
+  f.product.end();f.poll(4);CHECK(f.product.begin());
+  CHECK(hw::direct&&!hw::manager&&hw::overlaps==0);
+  return;
+ }
+ if(name!="switch-before-result")hw::emit(NETWORK_PROV_WIFI_CRED_FAIL);
+ if(name=="retry-connected"){
+  const int afterFailure=hw::writes;
+  receiveNetwork("working");
+  receiveNetwork("working"); // The same unresolved candidate is unambiguous.
+  const int beforeSuccess=hw::writes;
+  hw::emit(NETWORK_PROV_WIFI_CRED_SUCCESS);
+  receiveNetwork("working"); // A replay must not fault the completed write.
+  hw::emit(NETWORK_PROV_WIFI_CRED_SUCCESS);
+  CHECK(afterFailure==writes&&beforeSuccess==writes&&hw::writes==writes+2);
+  CHECK(hw::blobs.at("wifi0")==before.at("wifi0"));
+  CHECK(hw::blobs.at("bl_v2_tasks")==before.at("bl_v2_tasks"));
+  CHECK(hw::blobs.at("bl_v2_access")==before.at("bl_v2_access"));
+  Esp32NvsAtomicBlobStore sel{{"selector"}},a{{"wifi0"}},z{{"wifi1"}};
+  WifiCredentialStore store(sel,a,z);CHECK(store.begin());WifiCredentialProfile loaded;
+  CHECK(store.load(loaded)&&loaded.generation==2&&!loaded.confirmed());
+  CHECK(loaded.ssidLength==7&&!memcmp(loaded.ssid,"working",7));
+  CHECK(loaded.credentialLength==8&&!memcmp(loaded.credential,"fixture8",8));
+  clearWifiCredentialProfile(loaded);CHECK(store.loadPrevious(loaded)&&loaded.confirmed());
+  clearWifiCredentialProfile(loaded);
+  hw::emit(NETWORK_PROV_END);hw::emit(NETWORK_PROV_DEINIT);f.poll();
+  CHECK(hw::direct&&!hw::manager&&hw::overlaps==0);
+  return;
+ }
+ f.select(ap?ProvisioningTransport::Ble:ProvisioningTransport::SoftAp);f.poll(4);
+ f.scheme(ap?0:1);getInfo();
+ prior.event_cb(prior.user_data,NETWORK_PROV_WIFI_CRED_SUCCESS,nullptr);
+ hw::emit(NETWORK_PROV_WIFI_CRED_SUCCESS); // No candidate belongs to the new window.
+ if(name!="switch-before-result"){
+  receiveNetwork("wrong-two");
+  hw::emit(NETWORK_PROV_WIFI_CRED_FAIL);
+  hw::emit(NETWORK_PROV_WIFI_CRED_SUCCESS); // Failed material is no longer eligible.
+ }
+ f.product.end();f.poll(4);CHECK(!hw::manager&&!hw::direct);
+ CHECK(f.product.begin());
+ std::cout<<"profile writes="<<hw::writes-writes<<" old network preserved="<<
+   (first?hw::blobs.count("selector")==0:hw::blobs.at("wifi0")==before.at("wifi0"))<<
+   " tasks preserved="<<(hw::blobs.at("bl_v2_tasks")==before.at("bl_v2_tasks"))<<"\n";
+ CHECK(hw::blobs==before&&hw::writes==writes&&hw::clears==clears&&hw::overlaps==0);
+ if(first)f.scheme(1);else CHECK(hw::direct&&!hw::manager);
+}
+static void replacement(const std::string& name) {
+ const bool empty=name=="replace-no-prior",confirmed=name=="replace-confirmed";
+ const bool same=name=="replace-same",changed=name=="replace-password";
+ seedTask();seedRoots();
+ if(empty){hw::blobs.erase("wifi0");hw::blobs.erase("selector");}
+ const auto original=hw::blobs;
+ auto load=[](const char* ssid,const char* pass,bool isConfirmed,bool rollback=false){
+  Esp32NvsAtomicBlobStore sel{{"selector"}},a{{"wifi0"}},z{{"wifi1"}};
+  WifiCredentialStore store(sel,a,z);CHECK(store.begin());
+  if(rollback)CHECK(store.rollbackToPrevious());
+  WifiCredentialProfile p;CHECK(store.load(p)&&p.confirmed()==isConfirmed);
+  CHECK(p.ssidLength==strlen(ssid)&&!memcmp(p.ssid,ssid,p.ssidLength));
+  CHECK(p.credentialLength==strlen(pass)&&!memcmp(p.credential,pass,p.credentialLength));
+  clearWifiCredentialProfile(p);
+ };
+ auto first=[&](Fixture& f){
+  if(!empty){f.select(ProvisioningTransport::Ble);f.poll(4);}
+  f.scheme(0);getInfo();receiveNetwork("second");
+  hw::emit(NETWORK_PROV_WIFI_CRED_SUCCESS);
+  hw::emit(NETWORK_PROV_END);hw::emit(NETWORK_PROV_DEINIT);
+  f.poll(); // Starts STA. Only its next poll is allowed to confirm B.
+  CHECK(hw::direct&&!hw::manager);load("second","fixture8",false);
+  if(confirmed){f.poll();load("second","fixture8",true);}
+ };
+ auto next=[&](Fixture& f){
+  f.select(ProvisioningTransport::SoftAp);f.poll(4);f.scheme(1);getInfo();
+  if(name=="replace-bad-prior")hw::blobs.at("wifi0")[0]^=1;
+  const auto before=hw::blobs;
+  const int writes=hw::writes,clears=hw::clears;
+  int selectors=0;
+  if(name=="replace-rollback-fails")hw::failReplaceKey="selector";
+  if(name=="replace-profile-fails")hw::failReplaceKey="wifi1";
+  if(name=="replace-selector-fails")hw::onReplace=[&](const std::string& key){
+   if(key=="selector"&&++selectors==2)hw::failReplaceKey="selector";
+  };
+  const char* ssid=(same||changed)?"second":"third";
+  const char* pass=changed?"changed8":"fixture8";
+  receiveNetwork(ssid,pass);hw::emit(NETWORK_PROV_WIFI_CRED_SUCCESS);
+  hw::onReplace=nullptr;hw::failReplaceKey.clear();
+  const bool preserved=empty||confirmed||hw::blobs.at("wifi0")==before.at("wifi0");
+  std::cout<<"replacement writes="<<hw::writes-writes<<" last confirmed slot preserved="<<preserved<<"\n";
+  CHECK(preserved&&hw::clears==clears&&hw::overlaps==0);
+  CHECK(hw::blobs.at("bl_v2_tasks")==original.at("bl_v2_tasks"));
+  CHECK(hw::blobs.at("bl_v2_access")==original.at("bl_v2_access"));
+  if(name=="replace-bad-prior"||name=="replace-rollback-fails"||
+     name=="replace-profile-fails"||name=="replace-selector-fails"){
+   f.poll(4);CHECK(f.product.status().state==ProductLifecycleState::Fault);
+   if(name=="replace-bad-prior"||name=="replace-rollback-fails"){
+    CHECK(hw::blobs==before&&hw::writes==writes);load("second","fixture8",false);
+   }else load("test","",true);
+   return;
+  }
+  if(same)CHECK(hw::blobs==before&&hw::writes==writes);
+  load(ssid,pass,false);
+  f.product.end();f.poll(4);
+  // A fresh journal must be able to roll the unconfirmed candidate back.
+  if(!empty)load(confirmed?"second":"test",confirmed?"fixture8":"",true,true);
+ };
+ if(name=="replace-cold"){
+  // The official task owner is one-shot per process. Seed its exact durable
+  // predecessor with a separate journal, then construct the product once.
+  {
+   Esp32NvsAtomicBlobStore sel{{"selector"}},a{{"wifi0"}},z{{"wifi1"}};
+   WifiCredentialStore store(sel,a,z);CHECK(store.begin());
+   WifiNetworkConfig n;n.authentication=WifiAuthentication::Wpa2Personal;
+   n.ssid=ByteView(reinterpret_cast<const uint8_t*>("second"),6);
+   n.credential=ByteView(reinterpret_cast<const uint8_t*>("fixture8"),8);
+   CHECK(store.commit(n));store.end();
+  }
+  load("second","fixture8",false);
+  Fixture fresh;next(fresh);
+ }else{Fixture f;first(f);next(f);}
+}
 static void scenario(const std::string&name){
+ if(name.rfind("replace-",0)==0)return replacement(name);
+ if(name=="failed-ble-ap"||name=="failed-ap-ble"||name=="failed-first"||
+    name=="switch-before-result"||name=="retry-connected"||name=="ended-before-result"||
+    name=="overlapping-candidates")return networkResult(name);
  const bool active=name=="active-to-selected"||name=="active-same-mode"||name=="direct-host-retirement"||name=="active-cleanup-expires"||name=="fix_direct_held"||name=="fix_direct_stop_failure";
  seedTask();if(active)seedRoots();
  Fixture f;const auto before=hw::blobs;const int writes=hw::writes,clears=hw::clears;
@@ -69,27 +223,30 @@ static void scenario(const std::string&name){
    f.select(ProvisioningTransport::SoftAp);f.pending();f.poll(4);
    CHECK(hw::starts==1);CHECK(hw::stops==0);CHECK(hw::failedReplaces==0);CHECK(f.native.hasPendingStop());
   };
-  wifi_sta_config_t cfg;memcpy(cfg.ssid,"fixture",7);hw::emit(NETWORK_PROV_WIFI_CRED_RECV,&cfg);
+  receiveNetwork("fixture");hw::emit(NETWORK_PROV_WIFI_CRED_SUCCESS);
   hw::onReplace=nullptr;CHECK(held);CHECK(hw::failedReplaces==1);f.poll(5);
   CHECK(hw::starts==1);CHECK(hw::stops==1);CHECK(hw::deinits==1);CHECK(!hw::manager);
   CHECK(!f.native.hasPendingStop());CHECK(f.product.status().state==ProductLifecycleState::Fault);
   CHECK(f.native.status().lastError==first);
- }else if(name=="fix_pending_commit_failure"||name=="fix_business_wouldblock"||name=="fix_first_business_error"){
+ }else if(name=="fix_pending_commit_failure"||name=="fix_business_wouldblock"||name=="fix_first_business_error"||name=="failed-write-late-success"){
   const bool pending=name=="fix_pending_commit_failure";
   if(pending)f.select(ProvisioningTransport::SoftAp);
   hw::failReplaceKey="wifi0";
   hw::failReplaceError=name=="fix_business_wouldblock"?ErrorCode::WouldBlock:ErrorCode::InternalError;
-  const auto first=hw::failReplaceError;wifi_sta_config_t cfg;memcpy(cfg.ssid,"fixture",7);
-  hw::emit(NETWORK_PROV_WIFI_CRED_RECV,&cfg);CHECK(hw::failedReplaces==1);
+  const auto first=hw::failReplaceError;
+  receiveNetwork("fixture");hw::emit(NETWORK_PROV_WIFI_CRED_SUCCESS);CHECK(hw::failedReplaces==1);
   if(name=="fix_first_business_error"){
-   hw::failReplaceError=ErrorCode::WouldBlock;hw::emit(NETWORK_PROV_WIFI_CRED_RECV,&cfg);CHECK(hw::failedReplaces==2);
+   // A second, malformed event must not displace the first storage error.
+   hw::emit(NETWORK_PROV_WIFI_CRED_RECV,nullptr);
+  }else if(name=="failed-write-late-success"){
+   hw::failReplaceKey.clear();receiveNetwork("too-late");hw::emit(NETWORK_PROV_WIFI_CRED_SUCCESS);
   }
   if(!pending)CHECK(!f.product.switchProvisioning(ProvisioningTransport::SoftAp));
   f.poll(5);CHECK(hw::starts==1);CHECK(f.product.status().state==ProductLifecycleState::Fault);
   CHECK(f.native.status().lastError==first);CHECK(!hw::manager);
  }else if(name=="fix_credential_commit_failure"){
-  hw::failReplaceKey="wifi0";wifi_sta_config_t cfg;memcpy(cfg.ssid,"fixture",7);
-  hw::emit(NETWORK_PROV_WIFI_CRED_RECV,&cfg);CHECK(hw::failedReplaces==1);
+  hw::failReplaceKey="wifi0";receiveNetwork("fixture");
+  hw::emit(NETWORK_PROV_WIFI_CRED_SUCCESS);CHECK(hw::failedReplaces==1);
   const auto result=f.product.switchProvisioning(ProvisioningTransport::SoftAp);f.poll(4);
   std::cout<<"switchAccepted="<<result.ok()<<" startsAfterFailedCommit="<<hw::starts<<" failedReplaces="<<hw::failedReplaces<<"\n";
   CHECK(!result);CHECK(hw::starts==1);CHECK(f.product.status().state==ProductLifecycleState::Fault);

@@ -24,7 +24,11 @@ endif()
 foreach(case roundtrip active-to-selected active-same-mode direct-host-retirement active-cleanup-expires end-not-deinit late-deinit repeated-poll failed-deinit expired-late-deinit callback-inflight closing-rejects-callback original-window same-mode-no-renew invalid-reentrant end-cancels-intent stale-window-callback fix_direct_held fix_direct_stop_failure fix_credential_commit_failure)
  add_test(NAME actual_product_${case} COMMAND provision_switch ${case})
 endforeach()
-foreach(case fix_pending_commit_failure fix_business_wouldblock fix_first_business_error fix_inflight_end_failure fix_inflight_end_wouldblock)
+foreach(case fix_pending_commit_failure fix_business_wouldblock fix_first_business_error fix_inflight_end_failure fix_inflight_end_wouldblock
+ failed-ble-ap failed-ap-ble failed-first switch-before-result retry-connected failed-write-late-success
+ ended-before-result overlapping-candidates
+ replace-pending replace-cold replace-password replace-same replace-confirmed replace-no-prior
+ replace-bad-prior replace-rollback-fails replace-profile-fails replace-selector-fails)
  add_test(NAME actual_product_${case} COMMAND provision_switch ${case})
 endforeach()
 

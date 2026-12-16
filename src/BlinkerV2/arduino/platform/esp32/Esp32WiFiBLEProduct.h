@@ -179,7 +179,11 @@ public:
           rekey_(stack_.deviceInstance(), platform_.deviceKeys(), endpoint_, platform_.wifiCredentials(),
                  stack_.random(), platform_.noiseCrypto(), Platform::accessBlobConfig()),
 #endif
-          provisioner_(endpoint_, platform_.wifiCredentials()),
+          provisioner_(endpoint_, platform_.wifiCredentials()
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+              , pendingWifi_
+#endif
+          ),
           cloud_(stack_.wifiLifecycle(), stack_.cloudTransport()),
           client_(nullptr),
           serviceName_(),
@@ -742,6 +746,11 @@ private:
     static Result maintenanceSwitch(void* owner,ProvisioningTransport target) {
         return static_cast<Esp32WifiBleProduct*>(owner)->switchProvisioningIntent(target);
     }
+#endif
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+    // One bounded RAM candidate that outlives the manager callbacks.
+    static_assert(sizeof(WifiCredentialProfile) <= 104U, "Unexpected WiFi candidate size");
+    WifiCredentialProfile pendingWifi_;
 #endif
     Esp32WifiProvAdapter provisioner_;
     BasicWifiCloudLifecycle<WifiConnectionLifecycle,

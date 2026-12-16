@@ -7,6 +7,10 @@
 
 #include <BlinkerV2/interface/IWifiCredentialSink.h>
 #include <BlinkerV2/provisioning/DeviceKeyProvisioningEndpoint.h>
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+#include <BlinkerV2/core/SecureMemory.h>
+#include <BlinkerV2/provisioning/WifiCredentialStore.h>
+#endif
 
 #if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
 #if !defined(BLINKER_ESP32_PROVISIONING_DUAL) || BLINKER_ESP32_PROVISIONING_DUAL != 1
@@ -60,14 +64,22 @@ inline Esp32WifiProvConfig esp32SoftApWifiProvConfig(
     const char* proofOfPossession,
     const char* serviceKey);
 
-// Thin lifecycle around Espressif Network Provisioning. Wi-Fi credentials are
-// copied once into the injected Blinker journal; the ESP32 WiFi driver remains
-// in RAM-persistence mode so it does not create a second durable copy.
+// This adapter controls the Blinker journal. The SDK applies the station
+// configuration before CRED_RECV and owns its separate persistence policy.
 class Esp32WifiProvAdapter {
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+    using NetworkStore = WifiCredentialStore;
+#else
+    using NetworkStore = IWifiCredentialSink;
+#endif
 public:
     Esp32WifiProvAdapter(
         DeviceKeyProvisioningEndpoint& deviceKey,
-        IWifiCredentialSink& wifiCredentials);
+        NetworkStore& wifiCredentials
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+        , WifiCredentialProfile& pendingWifi
+#endif
+    );
     ~Esp32WifiProvAdapter();
 
     Result begin(const Esp32WifiProvConfig& config
@@ -139,7 +151,7 @@ private:
     void handleEvent(
         network_prov_cb_event_t event,
         void* eventData);
-    Result commitCredentials(const void* eventData);
+    Result receiveCredentials(const void* eventData);
     bool shutdownManager();
     void fail(ErrorCode error);
     static ErrorCode mapPlatformError(int error);
@@ -149,7 +161,13 @@ private:
         size_t maximum);
 
     DeviceKeyProvisioningEndpoint& deviceKey_;
-    IWifiCredentialSink& wifiCredentials_;
+    NetworkStore& wifiCredentials_;
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+    WifiCredentialProfile& pendingWifi_;
+    static bool sameNetwork(const WifiNetworkConfig& a, const WifiNetworkConfig& b);
+    Result prepareCandidateSlot(const WifiNetworkConfig& candidate);
+    void commitConnectedNetwork();
+#endif
 #if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
     typedef std::atomic<uint8_t> StateByte;
     typedef std::atomic<bool> StateFlag;

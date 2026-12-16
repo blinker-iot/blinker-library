@@ -138,6 +138,9 @@ inline bool Esp32WifiProvAdapter::finishDualBegin() {
 inline void Esp32WifiProvAdapter::requestDualClose() {
     Esp32ProvDualLock lock;
     if (dualRegistry().owner == this) dualRegistry().closing = true;
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+    clearWifiCredentialProfile(pendingWifi_);
+#endif
 }
 inline bool Esp32WifiProvAdapter::dualIsClosing() const {
     Esp32ProvDualLock lock;
@@ -171,9 +174,16 @@ inline void Esp32WifiProvAdapter::leaveDual(Esp32WifiProvAdapter* self) {
 
 inline Esp32WifiProvAdapter::Esp32WifiProvAdapter(
     DeviceKeyProvisioningEndpoint& deviceKey,
-    IWifiCredentialSink& wifiCredentials)
+    NetworkStore& wifiCredentials
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+    , WifiCredentialProfile& pendingWifi
+#endif
+    )
     : deviceKey_(deviceKey),
       wifiCredentials_(wifiCredentials),
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+      pendingWifi_(pendingWifi),
+#endif
       state_(static_cast<uint8_t>(Esp32WifiProvState::Stopped)),
       lastError_(static_cast<uint8_t>(ErrorCode::Ok)),
       keyInstalled_(false),
@@ -270,8 +280,8 @@ inline Result Esp32WifiProvAdapter::begin(
     rekey_ = rekey;
 #endif
 
-    // Must happen before the first low-level WiFi initialization. Blinker's
-    // WifiCredentialStore remains the only durable network credential source.
+    // Set the Arduino WiFi preference before low-level initialization.
+    // The provisioning SDK can still select its own storage during Apply.
     WiFi.persistent(false);
     (void)WiFi.STA.begin(false);
 
@@ -387,6 +397,10 @@ inline void Esp32WifiProvAdapter::onEvent(
 inline void Esp32WifiProvAdapter::handleEvent(
     network_prov_cb_event_t event,
     void* eventData) {
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+    // END retires credential callbacks, but only DEINIT releases the manager.
+    if (event == NETWORK_PROV_END || event == NETWORK_PROV_DEINIT) requestDualClose();
+#endif
 #if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
     if(event==NETWORK_PROV_START)nativeStarted_=true;
     if(event==NETWORK_PROV_END||event==NETWORK_PROV_DEINIT){nativeStarted_=false;endpointReady_=false;}
@@ -395,14 +409,18 @@ inline void Esp32WifiProvAdapter::handleEvent(
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
         if (rekey_ == nullptr || !rekey_->acceptCredentials()) { fail(ErrorCode::AuthenticationRequired); return; }
 #endif
-        const Result result = commitCredentials(eventData);
-        if (result) {
-            credentialsCommitted_ = true;
-        } else {
-            fail(result.code());
-        }
+        const Result result = receiveCredentials(eventData);
+        if (!result) fail(result.code());
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+    } else if (event == NETWORK_PROV_WIFI_CRED_FAIL) {
+        Esp32ProvDualLock lock;
+        clearWifiCredentialProfile(pendingWifi_);
+    } else if (event == NETWORK_PROV_WIFI_CRED_SUCCESS) {
+        commitConnectedNetwork();
+#else
     } else if (event == NETWORK_PROV_WIFI_CRED_SUCCESS) {
         wifiSucceeded_ = true;
+#endif
     } else if (event == NETWORK_PROV_END) {
         serviceStarted_ = false;
         stopRequested_ = true;
@@ -416,7 +434,7 @@ inline void Esp32WifiProvAdapter::handleEvent(
     }
 }
 
-inline Result Esp32WifiProvAdapter::commitCredentials(
+inline Result Esp32WifiProvAdapter::receiveCredentials(
     const void* eventData) {
     if (eventData == nullptr) {
         return Result::failure(ErrorCode::InvalidArgument);
@@ -440,8 +458,85 @@ inline Result Esp32WifiProvAdapter::commitCredentials(
     } else {
         candidate.authentication = WifiAuthentication::Wpa2Personal;
     }
-    return wifiCredentials_.commit(candidate);
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+    // A failed connection can be followed by a different network in either
+    // transport. Writing each attempt would consume both rollback slots.
+    const Result valid = validateWifiNetworkConfig(candidate);
+    if (!valid) return valid;
+    Esp32ProvDualLock lock;
+    // SUCCESS consumes this window's only write. Ignore replayed credentials
+    // during completion, including while the store callback is still active.
+    if (wifiSucceeded_) return Result::success();
+    if (dualRegistry().closing || windowError() != ErrorCode::Ok)
+        return Result::failure(ErrorCode::StateConflict);
+    if (pendingWifi_.ssidLength) {
+        // SUCCESS carries no attempt ID. Only an exact duplicate can reuse
+        // the pending slot before the manager reports failure or success.
+        if (sameNetwork(pendingWifi_.networkConfig(), candidate)) return Result::success();
+        clearWifiCredentialProfile(pendingWifi_);
+        return Result::failure(ErrorCode::StateConflict);
+    }
+    pendingWifi_.authentication = candidate.authentication;
+    pendingWifi_.ssidLength = static_cast<uint8_t>(ssidSize);
+    pendingWifi_.credentialLength = static_cast<uint8_t>(credentialSize);
+    memcpy(pendingWifi_.ssid, native.ssid, ssidSize);
+    memcpy(pendingWifi_.credential, native.password, credentialSize);
+    return Result::success();
+#else
+    const Result result = wifiCredentials_.commit(candidate);
+    if (result) credentialsCommitted_ = true;
+    return result;
+#endif
 }
+
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+inline bool Esp32WifiProvAdapter::sameNetwork(
+    const WifiNetworkConfig& a, const WifiNetworkConfig& b) {
+    return a.authentication == b.authentication && a.hidden == b.hidden &&
+           constantTimeEqual(a.ssid, b.ssid) && constantTimeEqual(a.credential, b.credential);
+}
+
+inline Result Esp32WifiProvAdapter::prepareCandidateSlot(const WifiNetworkConfig& candidate) {
+    // Generation one has no predecessor. At exhaustion, leave the journal's
+    // normal idempotence and SequenceConflict checks in control.
+    const uint32_t generation = wifiCredentials_.activeGeneration();
+    if (generation <= 1U || generation == UINT32_MAX) return Result::success();
+    WifiCredentialProfile profile;
+    Result result = wifiCredentials_.load(profile);
+    const bool replacingCandidate = result && !profile.confirmed() &&
+        !sameNetwork(profile.networkConfig(), candidate);
+    clearWifiCredentialProfile(profile);
+    if (!replacingCandidate) return result;
+
+    // The station may not have confirmed B before provisioning reopens.
+    // Select confirmed A durably before reusing B's slot. A failed write from
+    // here on can no longer overwrite A. Never promote B on SDK success.
+    result = wifiCredentials_.loadPrevious(profile);
+    const bool restore = result && profile.confirmed();
+    clearWifiCredentialProfile(profile);
+    return restore ? wifiCredentials_.rollbackToPrevious() : result;
+}
+
+inline void Esp32WifiProvAdapter::commitConnectedNetwork() {
+    WifiCredentialProfile connected;
+    {
+        Esp32ProvDualLock lock;
+        if (dualRegistry().closing || wifiSucceeded_ || windowError() != ErrorCode::Ok ||
+            !pendingWifi_.ssidLength) return;
+        wifiSucceeded_ = true;
+        connected = pendingWifi_;
+        clearWifiCredentialProfile(pendingWifi_);
+    }
+    // Keep this callback admitted until storage returns, but never perform
+    // NVS I/O with the radio registry's critical section held.
+    const WifiNetworkConfig candidate = connected.networkConfig();
+    Result result = prepareCandidateSlot(candidate);
+    if (result) result = wifiCredentials_.commit(candidate);
+    clearWifiCredentialProfile(connected);
+    if (result) credentialsCommitted_ = true;
+    else fail(result.code());
+}
+#endif
 
 #if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
 inline esp_err_t Esp32WifiProvAdapter::onMaintenance(uint32_t session,const uint8_t* input,ssize_t size,uint8_t** output,ssize_t* written,void* context) {

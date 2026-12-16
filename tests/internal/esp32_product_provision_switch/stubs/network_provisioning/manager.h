@@ -10,7 +10,7 @@
 #if defined(_MSC_VER)
 using ssize_t=ptrdiff_t;
 #endif
-enum network_prov_cb_event_t {NETWORK_PROV_INIT,NETWORK_PROV_START,NETWORK_PROV_WIFI_CRED_RECV,NETWORK_PROV_WIFI_CRED_SUCCESS,NETWORK_PROV_END,NETWORK_PROV_DEINIT};
+enum network_prov_cb_event_t {NETWORK_PROV_INIT,NETWORK_PROV_START,NETWORK_PROV_WIFI_CRED_RECV,NETWORK_PROV_WIFI_CRED_FAIL,NETWORK_PROV_WIFI_CRED_SUCCESS,NETWORK_PROV_END,NETWORK_PROV_DEINIT};
 struct network_prov_scheme_t{int kind;};
 using event_cb_t=void(*)(void*,network_prov_cb_event_t,void*);
 struct network_prov_mgr_config_t{network_prov_scheme_t scheme;struct {event_cb_t event_cb=nullptr;void*user_data=nullptr;} app_event_handler;};
