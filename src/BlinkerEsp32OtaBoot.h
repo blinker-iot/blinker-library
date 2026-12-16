@@ -55,7 +55,7 @@ BootDecision selectRollback(const BootReview& review);
 #if BLINKER_ESP32_OTA_BOOT_IMPLEMENTATION != 1
 #error "Define BLINKER_ESP32_OTA_BOOT_IMPLEMENTATION as 1 in one sketch .cpp only"
 #endif
-#include <atomic>
+#include "BlinkerV2/arduino/ota/Esp32BootGuard.h"
 
 namespace blinker { namespace ota { namespace boot_detail {
 static bool deferred = false;
@@ -126,13 +126,18 @@ static BootDecision decide(const BootReview& review, bool healthy) {
     // No second write after a failed or unverifiable change. Keep the
     // native result and the readback distinct from actual next-boot health.
     if (attempted.test_and_set()) return BootDecision::AlreadyAttempted;
+    // Protect the fallback before touching otadata. A later VALID read cannot
+    // resolve an unknown decision or cancel a rollback in this boot.
+    updateHold().store(true);
     const esp_err_t status = healthy ? esp_ota_mark_app_valid_cancel_rollback() :
                                       esp_ota_mark_app_invalid_rollback();
     if (status != ESP_OK) return BootDecision::OutcomeUnknown;
     const BootReview after = inspectBoot();
     if (!sameImage(current, after) || after.stateQuery != ESP_OK) return BootDecision::OutcomeUnknown;
-    if (healthy && after.phase == BootPhase::NotPending && after.imageState == ESP_OTA_IMG_VALID)
+    if (healthy && after.phase == BootPhase::NotPending && after.imageState == ESP_OTA_IMG_VALID) {
+        updateHold().store(false);
         return BootDecision::HealthConfirmed;
+    }
     if (!healthy && after.phase == BootPhase::DifferentBootSlot &&
         after.bootAddress != current.runningAddress && after.imageState == ESP_OTA_IMG_INVALID)
         return BootDecision::RollbackSelected;

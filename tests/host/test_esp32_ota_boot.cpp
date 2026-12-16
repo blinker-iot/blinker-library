@@ -1,10 +1,12 @@
 #include <BlinkerEsp32OtaBoot.h>
+#include <BlinkerV2/arduino/ota/EspUpdate.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #define CHECK(value) do { if (!(value)) { std::fprintf(stderr, "failed line %d\n", __LINE__); std::abort(); } } while (0)
 extern "C" bool verifyRollbackLater(void);
+UpdateFixture Update;
 
 namespace {
 using namespace blinker::ota;
@@ -23,6 +25,11 @@ bool test(const char* value) { return !std::strcmp(mode, value); }
 
 const esp_partition_t* esp_ota_get_running_partition() { return test("missing") ? nullptr : &running; }
 const esp_partition_t* esp_ota_get_boot_partition() { return boot; }
+const esp_partition_t* esp_ota_get_next_update_partition(const esp_partition_t* from) {
+    CHECK(!from);
+    return &previous;
+}
+esp_err_t esp_partition_read(const esp_partition_t*, uint32_t, void*, size_t) { return ESP_FAIL; }
 const esp_partition_t* esp_partition_find_first(int type, int subtype, const char* label) {
     CHECK(type == ESP_PARTITION_TYPE_DATA && subtype == ESP_PARTITION_SUBTYPE_DATA_OTA && !label);
     return test("missing-metadata") ? nullptr : &metadata;
@@ -38,7 +45,7 @@ bool esp_ota_check_rollback_is_possible() { return possible; }
 esp_err_t esp_ota_mark_app_valid_cancel_rollback() {
     CHECK(++accepts == 1 && !rejects && image == ESP_OTA_IMG_PENDING_VERIFY);
     if (test("confirm-error")) return ESP_FAIL;
-    if (!test("confirm-unreadable")) image = ESP_OTA_IMG_VALID;
+    image = ESP_OTA_IMG_VALID;
     if (test("confirm-changed")) boot = &previous;
     if (test("confirm-unreadable")) stateResult = ESP_FAIL;
     return ESP_OK;
@@ -71,6 +78,7 @@ int main(int argc, char** argv) {
     if (test("no-fallback")) possible = false;
     const BootReview review = inspectBoot();
     CHECK(!accepts && !rejects);
+    if (test("stable")) CHECK(detail::EspUpdate().capacity() == previous.size);
     if (test("missing") || test("missing-metadata") || test("single-slot") ||
         test("small-metadata") || test("factory")) CHECK(review.phase == BootPhase::LayoutUnavailable);
     else if (test("staged")) CHECK(review.phase == BootPhase::DifferentBootSlot);
@@ -79,6 +87,7 @@ int main(int argc, char** argv) {
     else if (test("stable") || test("new") || test("aborted")) CHECK(review.phase == BootPhase::NotPending);
     else {
         CHECK(review.phase == BootPhase::PendingVerification);
+        CHECK(!detail::EspUpdate().begin(4096) && !Update.starts);
         if (test("stale-review")) running.address += 0x10000;
         else if (test("lost-fallback") || test("no-fallback")) {
             possible = false;
@@ -101,6 +110,20 @@ int main(int argc, char** argv) {
                 CHECK(selectRollback(review) == BootDecision::AlreadyAttempted);
             }
             CHECK(accepts + rejects == 1);
+            // A fresh receiver sees the old fallback as the next writable slot.
+            // Even if the SDK later reports VALID, only a verified confirmation
+            // may re-enable updates in this boot after a decision attempt.
+            if (test("confirm-unreadable"))
+                CHECK(stateResult == ESP_FAIL && image == ESP_OTA_IMG_VALID && boot == &running);
+            stateResult = ESP_OK;
+            image = ESP_OTA_IMG_VALID;
+            boot = &running;
+            CHECK(inspectBoot().phase == BootPhase::NotPending);
+            const bool allowed = result == BootDecision::HealthConfirmed;
+            CHECK(detail::EspUpdate().begin(4096) == allowed);
+            if (!allowed) CHECK(!detail::EspUpdate().begin(0));
+            CHECK(Update.starts == unsigned(allowed));
+            CHECK(detail::EspUpdate().capacity() == (allowed ? previous.size : 0));
             return 0;
         }
     }

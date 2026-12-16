@@ -4,6 +4,7 @@
 #include <Arduino.h>
 #include "EspOtaSafety.h"
 #if defined(ARDUINO_ARCH_ESP32)
+#include "Esp32BootGuard.h"
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include <esp_mac.h>
@@ -31,6 +32,7 @@ public:
     }
 
     uint32_t capacity() const {
+        if (boot_detail::updateHold().load()) return 0;
         const esp_partition_t* running = esp_ota_get_running_partition();
         const esp_partition_t* boot = esp_ota_get_boot_partition();
         const esp_partition_t* slot = esp_ota_get_next_update_partition(nullptr);
@@ -44,7 +46,7 @@ public:
         // Boot selection may fall back to the first app on corrupt otadata.
         // No record is normal only for factory or an initial OTA_0 image.
         const bool factory = running->subtype == ESP_PARTITION_SUBTYPE_APP_FACTORY;
-        esp_ota_img_states_t state;
+        esp_ota_img_states_t state = ESP_OTA_IMG_INVALID;
         const esp_err_t query = factory ? ESP_ERR_NOT_FOUND : esp_ota_get_state_partition(running, &state);
         if (query == ESP_OK)
             return state == ESP_OTA_IMG_VALID || state == ESP_OTA_IMG_UNDEFINED ? slot->size : 0;
@@ -105,6 +107,9 @@ public:
 #endif
 
     bool begin(uint32_t length) {
+#if defined(ARDUINO_ARCH_ESP32)
+        if (!length) return false;
+#endif
         if (Update.isRunning() || length > capacity()) return false;
 #if defined(ARDUINO_ARCH_ESP8266)
         if (length < 4128 || (length & 15U) || ESP.getMaxFreeBlockSize() < 5120) return false;
