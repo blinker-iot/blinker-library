@@ -14,6 +14,8 @@ WiFi 已连接时，先松开按钮，再按住两秒以申请一次窗口。已
 
 ### 其他集成入口
 
+`BlinkerWiFiOTA.h` 的维护窗口只在纯 STA 模式、已联网且拿到有效 IPv4 地址时打开。监听器绑定本次 STA 地址。配网热点仍开着、地址尚未分配或端口绑定失败时，`arm()` 返回 false。后续 `poll()` 发现断网、切到 AP+STA 或地址改变会结束当前窗口并取消未提交的传输。网络恢复后须重新授权开窗。固件签名和设备身份检查继续生效。
+
 - 源码入口为 `src/BlinkerOTA.h`，不会随 `Blinker.h` 自动运行。适配 Arduino-ESP32 3.x 和 ESP8266 3.1.2。默认发行架构白名单未扩展，ESP8266 使用本地源码编译时有架构警告。
 - 正常 WiFi Product 示例在 `tests/arduino/CompileWiFiProductOta/CompileWiFiProductOta.ino`。在本地草稿里替换设备与网络配置占位符。已有产品保留自己的配网、设备初始化、业务回调和 `Blinker.run()`，不要照搬示例凭据或再次初始化 Wi-Fi。没有 `LocalOtaPolicy.h` 时 OTA 关闭，原业务照常运行。
 - 已保存网络的独立示例在 `tests/arduino/CompileSignedOta/CompileSignedOta.ino`。没有策略头时示例不调用联网或监听。默认由本地串口输入小写 u 调用 `armOtaWindow()`，打开单次窗口。

@@ -14,27 +14,42 @@ namespace blinker { namespace ota { namespace detail {
 
 class EspStation {
 public:
-    explicit EspStation(uint16_t port) : server_(port) {}
-    bool online() const { return WiFi.status() == WL_CONNECTED; }
+    explicit EspStation(uint16_t port) : port_(port), server_(port) {}
+    bool online() const {
+        // WL_CONNECTED is also true while a provisioning AP is active.
+        // Do not transfer an existing window to a new DHCP address.
+        return WiFi.getMode() == WIFI_STA && WiFi.status() == WL_CONNECTED &&
+               usableAddress(WiFi.localIP());
+    }
 
     bool listen() {
+        if (!online()) return false;
+        const IPAddress station = WiFi.localIP();
+        if (!usableAddress(station)) return false;
 #if defined(ARDUINO_ARCH_ESP8266)
         stopAndDrain8266(server_);
 #endif
+        // Both instances are closed here. Never copy an open server handle.
+        server_ = WiFiServer(station, port_);
+        address_ = station;
         server_.begin();
 #if defined(ARDUINO_ARCH_ESP8266)
         const bool listening = server_.status() != 0;
 #else
         const bool listening = bool(server_);
 #endif
-        if (!listening) server_.stop();
-        return listening;
+        if (!listening || !online()) {
+            if (!listening) server_.stop();
+            stop();
+            return false;
+        }
+        return true;
     }
     bool accept() {
         if (!server_.hasClient()) return false;
         client_ = server_.accept();
         // The first connection consumes the window, even if already closed.
-        stop();
+        stopListener();
         return true;
     }
     WiFiClient& client() { return client_; }
@@ -60,6 +75,16 @@ public:
 #endif
     }
     void stop() {
+        stopListener();
+        address_ = IPAddress();
+    }
+
+private:
+    bool usableAddress(const IPAddress& ip) const {
+        return uint32_t(ip) != 0 && uint32_t(ip) != 0xffffffffU &&
+               (uint32_t(address_) == 0 || ip == address_);
+    }
+    void stopListener() {
 #if defined(ARDUINO_ARCH_ESP8266)
         stopAndDrain8266(server_);
 #else
@@ -67,7 +92,8 @@ public:
 #endif
     }
 
-private:
+    const uint16_t port_;
+    IPAddress address_;
     WiFiServer server_;
     WiFiClient client_;
 };
