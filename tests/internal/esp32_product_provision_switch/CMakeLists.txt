@@ -27,6 +27,7 @@ endforeach()
 foreach(case fix_pending_commit_failure fix_business_wouldblock fix_first_business_error fix_inflight_end_failure fix_inflight_end_wouldblock
  failed-ble-ap failed-ap-ble failed-first switch-before-result retry-connected failed-write-late-success
  ended-before-result overlapping-candidates
+ deadline-exact deadline-after deadline-before deadline-switched deadline-queued deadline-wrap deadline-config deadline-inflight
  replace-pending replace-cold replace-password replace-same replace-confirmed replace-no-prior
  replace-bad-prior replace-rollback-fails replace-profile-fails replace-selector-fails)
  add_test(NAME actual_product_${case} COMMAND provision_switch ${case})
@@ -44,6 +45,7 @@ foreach(case roundtrip zero-session zero-reused-session reused-session handshake
  add_test(NAME actual_network_maintenance_${case} COMMAND network_maintenance ${case})
 endforeach()
 
+add_test(NAME actual_network_maintenance_deadline COMMAND network_maintenance deadline-native)
 add_executable(network_maintenance_direct network_maintenance_direct.cpp)
 target_link_libraries(network_maintenance_direct PRIVATE maintenance_portable)
 target_include_directories(network_maintenance_direct PRIVATE stubs "${REPO}/tests/host/stubs" "${REPO}/tests/host/support")

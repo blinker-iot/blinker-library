@@ -199,7 +199,56 @@ static void replacement(const std::string& name) {
   Fixture fresh;next(fresh);
  }else{Fixture f;first(f);next(f);}
 }
+static void deadline(const std::string& name) {
+ seedTask();seedRoots();
+ Fixture f;
+ const auto before=hw::blobs;
+ const int writes=hw::writes,clears=hw::clears;
+ const uint32_t start=name=="deadline-wrap"?UINT32_MAX-100U:700000U;
+ hw::now=start;
+ f.select(ProvisioningTransport::Ble);f.poll(4);f.scheme(0);
+ if(name=="deadline-switched"){
+  hw::now=start+590000U;
+  f.select(ProvisioningTransport::SoftAp);f.poll(4);f.scheme(1);
+ }
+ hw::now=start+599999U;
+ getInfo();receiveNetwork("replacement");
+ if(name=="deadline-queued")f.select(ProvisioningTransport::SoftAp);
+ const bool admitted=name=="deadline-before"||name=="deadline-inflight";
+ bool held=false;
+ if(name=="deadline-inflight"){
+  hw::onReplace=[&](const std::string& key){
+   if(key!="wifi1"||held)return;
+   held=true;hw::now=start+600000U;
+   f.poll();CHECK(hw::manager&&f.native.hasPendingStop());
+  };
+ }
+ if(!admitted)hw::now=start+(name=="deadline-after"?600001U:600000U);
+ if(name=="deadline-config"){
+  uint8_t input[]={2,1};uint8_t* out=nullptr;ssize_t n=0;bool read=false;
+  hw::onLoad=[&](const std::string&){read=true;};
+  const auto err=hw::endpoint(1,input,2,&out,&n,hw::context);
+  hw::onLoad=nullptr;free(out);
+  CHECK(err==ESP_ERR_INVALID_STATE&&!read&&n==0);
+ }
+ // The SDK can report SUCCESS before the cooperative owner next checks time.
+ hw::emit(NETWORK_PROV_WIFI_CRED_SUCCESS);hw::onReplace=nullptr;
+ std::cout<<"deadline="<<name<<" writes="<<hw::writes-writes<<" admitted="<<admitted<<"\n";
+ CHECK(hw::writes==writes+(admitted?2:0)&&hw::clears==clears);
+ CHECK(hw::blobs.at("bl_v2_tasks")==before.at("bl_v2_tasks"));
+ CHECK(hw::blobs.at("bl_v2_access")==before.at("bl_v2_access"));
+ if(!admitted)CHECK(hw::blobs==before);
+ if(name=="deadline-inflight")CHECK(held);
+ if(name=="deadline-before"||name=="deadline-after"){
+  hw::emit(NETWORK_PROV_END);hw::emit(NETWORK_PROV_DEINIT);
+ }
+ f.poll(4);
+ CHECK(!hw::manager&&!f.native.hasPendingStop()&&!hw::overlaps);
+ if(name=="deadline-before")CHECK(hw::direct);
+ else CHECK(f.product.status().state==ProductLifecycleState::Fault);
+}
 static void scenario(const std::string&name){
+ if(name.rfind("deadline-",0)==0)return deadline(name);
  if(name.rfind("replace-",0)==0)return replacement(name);
  if(name=="failed-ble-ap"||name=="failed-ap-ble"||name=="failed-first"||
     name=="switch-before-result"||name=="retry-connected"||name=="ended-before-result"||

@@ -181,7 +181,7 @@ public:
 #endif
           provisioner_(endpoint_, platform_.wifiCredentials()
 #if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
-              , pendingWifi_
+              , pendingWifi_, stack_.clock()
 #endif
           ),
           cloud_(stack_.wifiLifecycle(), stack_.cloudTransport()),
@@ -542,7 +542,7 @@ public:
 
 private:
     enum : uint32_t {
-        kProvisioningWindowMs = 10UL * 60UL * 1000UL
+        kProvisioningWindowMs = Esp32WifiProvConfig::wifiBleWindowMillis
     };
 
     static Esp32WifiProvConfig provisioningConfig(
@@ -588,6 +588,9 @@ private:
 #endif
         );
         const Result result = provisioner_.begin(config
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+            , provisioningStartedMs_
+#endif
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
             , &rekey_
 #endif

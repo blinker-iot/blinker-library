@@ -32,7 +32,10 @@ int main(int argc,char**argv){try{
  auto unauth=request(1,1,1);CHECK(exchange(unauth)==Bytes({1,0x80}));f.poll();CHECK(collect(unauth)[1]==0xff);
  seedRoots();const auto baseline=hw::blobs;const int writes=hw::writes,clears=hw::clears;
  auto q=request(1,1,2);
- if(name=="reused-session"||name=="zero-reused-session"||name=="handshake-retired"||name=="nonce-expired"||name=="cleanup-retired"){
+ if(name=="deadline-native"){
+  hw::now=600000U;denied(q);f.poll(4);
+  CHECK(!hw::manager&&!f.native.hasPendingStop()&&f.product.status().state==ProductLifecycleState::Fault);
+ }else if(name=="reused-session"||name=="zero-reused-session"||name=="handshake-retired"||name=="nonce-expired"||name=="cleanup-retired"){
   auto p=proofFor(f,q);
   if(name=="reused-session"||name=="zero-reused-session")freshSession();
   else if(name=="cleanup-retired"){hooks.cleanup((void*)0x1234);hooks.new_transport_session((void*)0x1234,activeSession);}

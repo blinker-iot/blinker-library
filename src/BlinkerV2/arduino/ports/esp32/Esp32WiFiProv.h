@@ -9,6 +9,7 @@
 #include <BlinkerV2/provisioning/DeviceKeyProvisioningEndpoint.h>
 #if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
 #include <BlinkerV2/core/SecureMemory.h>
+#include <BlinkerV2/interface/IClock.h>
 #include <BlinkerV2/provisioning/WifiCredentialStore.h>
 #endif
 
@@ -40,6 +41,7 @@ enum class Esp32WifiProvState : uint8_t {
 };
 
 struct Esp32WifiProvConfig {
+    enum : uint32_t { wifiBleWindowMillis = 10UL * 60UL * 1000UL };
     const network_prov_scheme_t* scheme;
     const char* serviceName;
     const char* proofOfPossession;
@@ -77,12 +79,15 @@ public:
         DeviceKeyProvisioningEndpoint& deviceKey,
         NetworkStore& wifiCredentials
 #if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
-        , WifiCredentialProfile& pendingWifi
+        , WifiCredentialProfile& pendingWifi, const IClock& clock
 #endif
     );
     ~Esp32WifiProvAdapter();
 
     Result begin(const Esp32WifiProvConfig& config
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+        , uint32_t windowStartedMs
+#endif
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
         , Esp32WiFiProvRekeyCandidate* rekey = nullptr
 #endif
@@ -164,6 +169,8 @@ private:
     NetworkStore& wifiCredentials_;
 #if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
     WifiCredentialProfile& pendingWifi_;
+    const IClock& clock_;
+    uint32_t windowStartedMs_ = 0U;
     static bool sameNetwork(const WifiNetworkConfig& a, const WifiNetworkConfig& b);
     Result prepareCandidateSlot(const WifiNetworkConfig& candidate);
     void commitConnectedNetwork();

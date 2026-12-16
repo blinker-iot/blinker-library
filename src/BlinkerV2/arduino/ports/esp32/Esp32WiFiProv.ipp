@@ -156,14 +156,28 @@ inline bool Esp32WifiProvAdapter::dualShutdownComplete() const {
 }
 inline Esp32WifiProvAdapter* Esp32WifiProvAdapter::enterDual(
     void* context, bool lifecycle) {
-    Esp32ProvDualLock lock;
-    Esp32ProvDualRegistry& gate = dualRegistry();
-    const uintptr_t epoch = reinterpret_cast<uintptr_t>(context);
-    if (epoch == 0U || epoch != gate.epoch || gate.owner == nullptr ||
-        (!lifecycle && (gate.closing || gate.owner->deinitObserved_)) ||
-        gate.active == UINT32_MAX) return nullptr;
-    ++gate.active;
-    return gate.owner;
+    Esp32WifiProvAdapter* self;
+    {
+        Esp32ProvDualLock lock;
+        Esp32ProvDualRegistry& gate = dualRegistry();
+        const uintptr_t epoch = reinterpret_cast<uintptr_t>(context);
+        if (epoch == 0U || epoch != gate.epoch || gate.owner == nullptr ||
+            (!lifecycle && (gate.closing || gate.owner->deinitObserved_)) ||
+            gate.active == UINT32_MAX) return nullptr;
+        ++gate.active;
+        self = gate.owner;
+    }
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+    // Pin this epoch before consulting the product clock outside the spinlock.
+    // SDK callbacks can run between polls. Admit no new business at expiry,
+    // but let already admitted work and END/DEINIT drain normally.
+    if (!lifecycle && static_cast<uint32_t>(self->clock_.monotonicMillis() -
+            self->windowStartedMs_) >= Esp32WifiProvConfig::wifiBleWindowMillis) {
+        leaveDual(self);
+        return nullptr;
+    }
+#endif
+    return self;
 }
 inline void Esp32WifiProvAdapter::leaveDual(Esp32WifiProvAdapter* self) {
     Esp32ProvDualLock lock;
@@ -176,13 +190,13 @@ inline Esp32WifiProvAdapter::Esp32WifiProvAdapter(
     DeviceKeyProvisioningEndpoint& deviceKey,
     NetworkStore& wifiCredentials
 #if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
-    , WifiCredentialProfile& pendingWifi
+    , WifiCredentialProfile& pendingWifi, const IClock& clock
 #endif
     )
     : deviceKey_(deviceKey),
       wifiCredentials_(wifiCredentials),
 #if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
-      pendingWifi_(pendingWifi),
+      pendingWifi_(pendingWifi), clock_(clock),
 #endif
       state_(static_cast<uint8_t>(Esp32WifiProvState::Stopped)),
       lastError_(static_cast<uint8_t>(ErrorCode::Ok)),
@@ -231,6 +245,9 @@ inline void Esp32WifiProvAdapter::fail(ErrorCode error) {
 
 inline Result Esp32WifiProvAdapter::begin(
     const Esp32WifiProvConfig& config
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+    , uint32_t windowStartedMs
+#endif
 #if defined(BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY) && BLINKER_INTERNAL_ESP32_WIFIPROV_REKEY
     , Esp32WiFiProvRekeyCandidate* rekey
 #endif
@@ -248,6 +265,10 @@ inline Result Esp32WifiProvAdapter::begin(
     }
 #if defined(BLINKER_ESP32_PROVISIONING_DUAL) && BLINKER_ESP32_PROVISIONING_DUAL == 1
     if (!claimDualWindow()) return Result::failure(ErrorCode::StateConflict);
+#if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+    // Switching transport inherits the original window, even across millis wrap.
+    windowStartedMs_ = windowStartedMs;
+#endif
     // Claim excludes old callbacks before a fresh window can clear evidence.
     windowError_ = static_cast<uint8_t>(ErrorCode::Ok);
 #endif
