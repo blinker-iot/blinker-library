@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import subprocess as sp
 from concurrent.futures import ThreadPoolExecutor
 
@@ -31,10 +32,76 @@ def capture(*args):
     return sp.check_output(args, encoding="utf-8", errors="replace")
 
 
+def stage_source(public, dest, hashes):
+    """Use precisely the tracked library and the original three public headers."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import arduino_release_profile as release
+
+    def git(*args):
+        return sp.check_output(["git", *args], cwd=ROOT).decode("utf-8").rstrip("\n")
+
+    revision = git("rev-parse", "HEAD")
+    paths = ["src", "library.properties", "tools/arduino_release_profile.py"]
+    require(not git("diff", "--name-only", revision, "--", *paths), "uncommitted library inputs")
+    members = git("ls-tree", "-rz", "--name-only", revision, "--", *paths[:2]).split("\0")
+    files = {}
+    for name in filter(None, members):
+        path = ROOT / name
+        require(path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(ROOT), name)
+        files[name] = path.read_bytes()
+    prefix = "src/BlinkerV2/arduino/config/"
+    require(set(hashes) == {"Esp32ServerKeys.h", "OfficialConfig.h", "PortableServerKeys.h"},
+            "unexpected public profile")
+    for name, expected in hashes.items():
+        data = (public / name).read_bytes()
+        require(hashlib.sha256(data).hexdigest() == expected and prefix + name in files, name)
+        files[prefix + name] = data
+    require(b"#define BLINKER_V2_WIFI_PROV_POP nullptr" in files[prefix + "Esp32WiFiProvOptions.h"],
+            "unexpected provisioning profile")
+    files[release.LIBRARY_IDENTITY_HEADER] = release.render_library_identity(files).encode()
+    for name, data in files.items():
+        path = dest / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        with path.open("xb") as fp:
+            fp.write(data)
+    require(not git("diff", "--name-only", revision, "--", *paths), "source changed while staging")
+    inputs = {name: hashlib.sha256(data).hexdigest() for name, data in sorted(files.items())}
+    (dest / "sources.json").write_text(json.dumps(inputs, indent=2) + "\n")
+    return revision, inputs[release.LIBRARY_IDENTITY_HEADER]
+
+
+def compile_library(work, library, compiler_args, archiver):
+    components = sorted((library / "BlinkerV2/implementation").glob("*.cpp"))
+    require(len(components) == 17, "check implementation units against current release")
+    env = {**os.environ, "TMP": str(work), "TEMP": str(work)}
+
+    def invoke(name, command):
+        with (work / (name + ".log")).open("xb") as fp:
+            sp.run(command, cwd=work, env=env, stdout=fp, stderr=sp.STDOUT, check=True)
+
+    def compile_one(source):
+        obj = work / (source.name + ".o")
+        invoke(source.stem, [*compiler_args, "-flto=1", "-fuse-linker-plugin", "-fno-fat-lto-objects",
+                             source, "-o", obj])
+        deps = obj.with_suffix(".d").read_text(errors="replace").replace("\\", "/")
+        require("UserProvisioning" not in deps and source.as_posix() in deps and
+                (library / "BlinkerV2/arduino/config/OfficialConfig.h").as_posix() in deps,
+                "unexpected compile dependencies " + source.name)
+        return obj
+
+    with ThreadPoolExecutor(2) as pool:
+        compiled = list(pool.map(compile_one, components))
+    archive = work / "current-lto.a"
+    invoke("archive", [archiver, "rcs", archive, *compiled])
+    return archive
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for name in ("sdk", "runtime", "stage", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--current", action="store_true",
+                        help="rebuild all Blinker units from the clean current Git tree")
     args = parser.parse_args()
     esp, target, stage, out = (p.resolve() for p in (args.sdk, args.runtime, args.stage, args.output))
     require(out.is_relative_to(ROOT / "build") and not out.exists(), "use a fresh library build path")
@@ -88,6 +155,28 @@ def main():
     """], cwd=ROOT)
     out.mkdir(parents=True, exist_ok=False)
 
+    def flags_for(local):
+        compile_args = argv[:66]
+        compile_args[0] = gcc
+        compile_args[30] = library / "BlinkerV2/arduino/config/OfficialConfig.h"
+        compile_args[52] = "-I" + str(local)
+        compile_args[59] = "-I" + str(library)
+        compile_args.insert(52, "-I" + str(sdk / "libraries/Update/src"))
+        compile_args += ["-DBLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE=1", "-Oz", "-msave-restore"]
+        return compile_args
+
+    if args.current:
+        require(digest(original / "units.json") ==
+                "ccf19b8818cb5e1e2f1de84b3c6d1d5c80115e00c842eb58231d92d078a49477", "reference units")
+        require(digest(original / "verified.json") ==
+                "a5e86ecd58f03c4a8b73a1cf1ab4f776f48ea62d125ecb6a812274ac908d8dfc", "reference profile")
+        rebuild = out / "current"
+        revision, identity = stage_source(library / "BlinkerV2/arduino/config", rebuild, previous["profileSha256"])
+        library = rebuild / "src"
+        objects[2] = compile_library(rebuild, library, flags_for(rebuild), tool("gcc-ar"))
+        units = {**units, "id": revision, "libraryIdentity": identity, "archive": digest(objects[2]),
+                 "sourceManifest": digest(rebuild / "sources.json"), "reference": previous["source"]}
+
     def build(kind):
         work = out / kind
         work.mkdir()
@@ -100,18 +189,13 @@ def main():
             require(not rc, kind + "/" + log + ".log")
 
         (work / "LocalOtaPolicy.h").write_bytes(policy)
-        compile_args = argv[:66]
-        compile_args[0] = gcc
-        compile_args[30] = library / "BlinkerV2/arduino/config/OfficialConfig.h"
-        compile_args[52] = "-I" + str(work)
-        compile_args[59] = "-I" + str(library)
-        compile_args.insert(52, "-I" + str(sdk / "libraries/Update/src"))
-        compile_args += ["-DBLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE=1", "-Oz", "-msave-restore"]
+        compile_args = flags_for(work)
         sources = [original / "COM13_power.cpp"]
         if trial:
             # Select the new hook explicitly. Keep the existing product library,
             # TLS config, core, wrapping and non-sketch LTO inputs unchanged.
-            (work / "BlinkerEsp32OtaBoot.h").write_bytes((ROOT / "src/BlinkerEsp32OtaBoot.h").read_bytes())
+            boot_source = library if args.current else ROOT / "src"
+            (work / "BlinkerEsp32OtaBoot.h").write_bytes((boot_source / "BlinkerEsp32OtaBoot.h").read_bytes())
             (work / "PowerTrialHealth.h").write_bytes((HERE / "PowerTrialHealth.h").read_bytes())
             compile_args += ["-DBLINKER_C3_TRIAL_COMPILE_ONLY=1"]
             sources = [HERE / "main.cpp", HERE.parent / "CompileEsp32OtaBoot/BootPolicy.cpp"]
@@ -146,18 +230,30 @@ def main():
         run("image", [esptool, "--chip", "esp32c3", "elf2image", "--flash-mode", "dio", "--flash-freq",
                       "40m", "--flash-size", "4MB", "--elf-sha256-offset", "0xb0", "-o", image, elf])
         run("info", [esptool, "--chip", "esp32c3", "image-info", image])
-        return verify(work, tool, previous, trial)
+        return verify(work, tool, previous, trial, library if args.current else None)
 
     with ThreadPoolExecutor(2) as pool:
         baseline, trial = pool.map(build, ["baseline", "trial"])
-    summary = {"installable": False, "signed": False, "boardTested": False,
+    summary = {"installable": False, "signed": False, "boardTested": False, "rebuiltLibrary": args.current,
                "baseline": baseline, "trial": trial, "deltaBytes": trial["bytes"] - baseline["bytes"],
                "retainedApplicationBytes": previous["artifacts"]["bytes"], "inputs": units}
     (out / "comparison.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary))
 
 
-def verify(work, tool, previous, trial):
+def verify_current(library, work, symbols, trial):
+    """Fail a current build if the staged fix is absent from the linked product."""
+    source = "main.cpp.d" if trial else "COM13_power.cpp.d"
+    deps = (work / source).read_text(errors="replace").replace("\\", "/")
+    for path in ("platform/esp32/Esp32WiFiBLEProduct.h", "ports/esp32/Esp32WiFiProv.ipp"):
+        require((library / "BlinkerV2/arduino" / path).as_posix() in deps, path)
+    for name in ("Esp32WifiProvAdapter::prepareCandidateSlot(",
+                 "Esp32WifiProvAdapter::commitConnectedNetwork()",
+                 "WifiCredentialStore::rollbackToPrevious()"):
+        require(name in symbols, name)
+
+
+def verify(work, tool, previous, trial, current_library=None):
     image = (work / "app.bin").read_bytes()
     elf = work / "app.elf"
     require(image[0] == 0xe9 and image[2:4] == b"\x02\x20" and image[12:14] == b"\x05\x00" and
@@ -165,6 +261,8 @@ def verify(work, tool, previous, trial):
             and image.count(b"LABC3B01") == 1 and b"BLKC3O02" not in image, "C3 test image")
     require(len(image) <= LIMIT and not (work / "link.log").read_bytes().strip(), "size or linker warning")
     symbols = capture(tool("nm"), "-C", "--defined-only", elf)
+    if current_library:
+        verify_current(current_library, work, symbols, trial)
     for symbol in previous["symbols"]:
         require(symbol in symbols, symbol)
     hook = re.search(r"^([0-9a-f]+) ([TW]) verifyRollbackLater$", symbols, re.M)
