@@ -125,6 +125,16 @@ Arduino-ESP32 3.3.11 的默认 `verifyOta()` 会在 `setup()` 之前返回成功
 
 `tests/arduino/CompileEsp32OtaBoot` 仅做链接检查，刻意不做健康决策，禁止刷到实板。检查 ELF 时核对 `verifyRollbackLater` 为强符号且 `initArduino` 调用指向它。主机模拟的 `blinker_esp32_ota_boot_*` 仅验证状态分支和写入边界，不能代替实板首次启动、异常复位和回退验收。
 
+### 可选的限时业务确认
+
+在新应用中链接上面的 `BootPolicy.cpp` 后，可用一个 `blinker::ota::BootTrial` 管理首次启动。不要再并行调用底层决策函数。限时逻辑和健康标准须由应用显式选择，不随 OTA 接收器自动生效。
+
+1. 在 `setup()` 开始处调用一次 `trial.begin(millis(), 120000U)`。本例给业务两分钟，合法期限为 1 至 2147483647 毫秒。重复调用不会延长期限。
+2. 只有 `TrialState::Waiting` 需要判定。应用在主循环内检查业务后，调用 `trial.poll(millis(), verdict)`，传入 `TrialHealth::Waiting`、`Healthy` 或 `Failed`。仅期限内明确的 Healthy 才请求确认。失败或超时则请求回退，恰好到期时超时优先。主循环应持续运行，阻塞期间没有后台计时器代为决策。
+3. 仅当回读成功时才返回 `HealthConfirmed` 或 `RollbackSelected`。选中回退仍需另行安排正常重启。无可用回退槽时拒绝回退，不能据此批准健康。`Refused`、`OutcomeUnknown` 和正在试运行的状态均应禁止新 OTA。常规启动的 `NotPending` 也不能代替实际写入前的分区和镜像检查。
+
+[C3 双路配网及定时应用](../tests/arduino/C3DualTasksOtaBoot/README.md) 展示显式业务条件、限时判定和两组固件的启动钩子对照。该例使用临时测试策略，仅供离线编译。
+
 ## 回归
 
 配置 CMake 时如能找到 Node.js 20 或以上版本，可执行以下离线联调。测试只使用临时 P-256 密钥和无执行代码的 C3 镜像。发送器的 TCP 连接由进程管道替代，`MaintenanceWindow` 与 `SignedReceiver` 使用实际源码，签名回调通过 Node 的密码库核验，模拟分区接收写入。覆盖同版和降级拒绝、损坏、断线、提交结果不明、回执丢失及无自动重投，也校验网关响应解码后的清单与正文入口。此测试不访问网关，无法验证实际网络、设备 Flash 和断电重启。

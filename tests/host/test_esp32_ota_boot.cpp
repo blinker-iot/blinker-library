@@ -1,4 +1,5 @@
 #include <BlinkerEsp32OtaBoot.h>
+#include "../arduino/C3DualTasksOtaBoot/PowerTrialHealth.h"
 #include <BlinkerV2/arduino/ota/EspUpdate.h>
 #include <cstdio>
 #include <cstdlib>
@@ -47,7 +48,7 @@ esp_err_t esp_ota_mark_app_valid_cancel_rollback() {
     if (test("confirm-error")) return ESP_FAIL;
     image = ESP_OTA_IMG_VALID;
     if (test("confirm-changed")) boot = &previous;
-    if (test("confirm-unreadable")) stateResult = ESP_FAIL;
+    if (test("confirm-unreadable") || test("trial-unknown")) stateResult = ESP_FAIL;
     return ESP_OK;
 }
 esp_err_t esp_ota_mark_app_invalid_rollback() {
@@ -58,6 +59,73 @@ esp_err_t esp_ota_mark_app_invalid_rollback() {
     return ESP_OK;
 }
 
+void trialCases() {
+    BootTrial trial;
+    constexpr uint32_t start = 0xfffffff0U;
+    CHECK(trial.state() == TrialState::Idle);
+    CHECK(trial.poll(start, TrialHealth::Healthy) == TrialState::Idle);
+    if (test("trial-bad-timeout")) {
+        CHECK(trial.begin(start, 0) == TrialState::Refused);
+        BootTrial excessive;
+        CHECK(excessive.begin(start, 0x80000000U) == TrialState::Refused);
+        CHECK(!reads && !accepts && !rejects);
+        return;
+    }
+    if (test("trial-stable")) image = ESP_OTA_IMG_VALID;
+    if (test("trial-new")) image = ESP_OTA_IMG_NEW;
+    const TrialState initial = trial.begin(start, 100U);
+    if (test("trial-stable") || test("trial-new")) {
+        CHECK(initial == (test("trial-stable") ? TrialState::NotPending : TrialState::Refused));
+        CHECK(trial.poll(start + 100, TrialHealth::Failed) == initial);
+        CHECK(trial.poll(start + 101, TrialHealth::Healthy) == initial);
+        CHECK(!accepts && !rejects);
+        return;
+    }
+    CHECK(initial == TrialState::Waiting);
+    CHECK(trial.review().phase == BootPhase::PendingVerification);
+    CHECK(trial.poll(start + 50, TrialHealth::Waiting) == TrialState::Waiting);
+    CHECK(trial.begin(start + 75, 1000U) == TrialState::Waiting);
+    CHECK(!accepts && !rejects && !detail::EspUpdate().capacity());
+    const bool confirmed = test("trial-healthy");
+    const bool expired = test("trial-timeout") || test("trial-late-healthy");
+    const bool failed = test("trial-failed");
+    const bool uncertain = test("trial-unknown");
+    if (test("trial-lost-fallback")) possible = false;
+    if (test("trial-changed")) running.address += 0x10000;
+    const TrialHealth health = test("trial-timeout") ? TrialHealth::Waiting :
+        (failed || !possible) ? TrialHealth::Failed : TrialHealth::Healthy;
+    const TrialState observed = trial.poll(start + (expired ? 100 : 99), health);
+    if (confirmed) CHECK(observed == TrialState::HealthConfirmed);
+    else if (expired || failed) CHECK(observed == TrialState::RollbackSelected);
+    else if (uncertain) CHECK(observed == TrialState::OutcomeUnknown);
+    else CHECK(observed == TrialState::Refused);
+    CHECK(trial.poll(start + 123, TrialHealth::Failed) == observed);
+    CHECK(trial.poll(start + 124, TrialHealth::Healthy) == observed);
+    CHECK(trial.begin(start + 125, 1000U) == observed);
+    CHECK(accepts == unsigned(confirmed || uncertain) && rejects == unsigned(failed || expired));
+    if (uncertain) {
+        stateResult = ESP_OK;
+        CHECK(image == ESP_OTA_IMG_VALID && !detail::EspUpdate().capacity());
+    }
+}
+
+void businessChecks() {
+    constexpr uint32_t start = 0xfffffff0U;
+    PowerTrialHealth app;
+    for (uint32_t i = 0; i < 5; ++i)
+        CHECK(app.observe(start + 1000U * i, false, true, 500U + i) == TrialHealth::Waiting);
+    CHECK(app.observe(start + 5000U, false, true, 505U) == TrialHealth::Healthy);
+    CHECK(app.observe(start + 5001U, true, true, 505U) == TrialHealth::Failed);
+    CHECK(app.observe(start + 5002U, false, false, 505U) == TrialHealth::Waiting);
+    CHECK(app.observe(start + 6000U, false, true, 506U) == TrialHealth::Waiting);
+    CHECK(app.observe(start + 12000U, false, true, 512U) == TrialHealth::Waiting);
+    for (uint32_t i = 1; i <= 6; ++i)
+        CHECK(app.observe(start + 12000U + i * 1000U, false, true, 512U) == TrialHealth::Waiting);
+    CHECK(app.observe(start + 19000U, false, true, 480U) == TrialHealth::Waiting);
+    CHECK(app.observe(start + 20000U, false, true, 520U) == TrialHealth::Waiting);
+    CHECK(app.observe(start + 21000U, false, true, 0) == TrialHealth::Waiting);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     mode = argv[1];
@@ -66,6 +134,8 @@ int main(int argc, char** argv) {
     CHECK(confirmHealthyBoot(noHook) == BootDecision::Refused);
     CHECK(selectRollback(noHook) == BootDecision::Refused);
     CHECK(verifyRollbackLater());
+    if (test("trial-business")) { businessChecks(); return 0; }
+    if (!std::strncmp(mode, "trial-", 6)) { trialCases(); return 0; }
     if (test("single-slot")) slots = 1;
     if (test("small-metadata")) metadata.size = 4096;
     if (test("factory")) running.subtype = ESP_PARTITION_SUBTYPE_APP_FACTORY;

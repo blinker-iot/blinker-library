@@ -49,6 +49,63 @@ BootReview inspectBoot();
 BootDecision confirmHealthyBoot(const BootReview& review);
 BootDecision selectRollback(const BootReview& review);
 
+// Optional cooperative trial. Start once at the beginning of setup(), then
+// report an explicit business verdict on every pass through loop(). There
+// is no background timer, implicit approval, reboot, or second decision.
+enum class TrialHealth : uint8_t { Waiting, Healthy, Failed };
+enum class TrialState : uint8_t {
+    Idle, NotPending, Waiting, HealthConfirmed, RollbackSelected, Refused, OutcomeUnknown
+};
+
+class BootTrial {
+public:
+    BootTrial() = default;
+    BootTrial(const BootTrial&) = delete;
+    BootTrial& operator=(const BootTrial&) = delete;
+
+    TrialState state() const { return state_; }
+    const BootReview& review() const { return review_; }
+
+    TrialState begin(uint32_t now, uint32_t timeoutMillis) {
+        if (state_ != TrialState::Idle) return state_;
+        if (!timeoutMillis || timeoutMillis > 0x7fffffffU) return state_ = TrialState::Refused;
+        started_ = now;
+        timeout_ = timeoutMillis;
+        review_ = inspectBoot();
+        if (review_.phase == BootPhase::PendingVerification) return state_ = TrialState::Waiting;
+        // NotPending never grants permission to write. EspUpdate still checks
+        // the live slot, image state and both records before admitting an OTA.
+        if (review_.phase == BootPhase::NoRecord ||
+            (review_.phase == BootPhase::NotPending &&
+             (review_.imageState == ESP_OTA_IMG_VALID || review_.imageState == ESP_OTA_IMG_UNDEFINED)))
+            return state_ = TrialState::NotPending;
+        return state_ = TrialState::Refused;
+    }
+
+    TrialState poll(uint32_t now, TrialHealth health) {
+        if (state_ != TrialState::Waiting) return state_;
+        const bool expired = uint32_t(now - started_) >= timeout_;
+        if (!expired && health == TrialHealth::Waiting) return state_;
+        if (!expired && health != TrialHealth::Failed && health != TrialHealth::Healthy)
+            return state_ = TrialState::Refused;
+        // The deadline wins even if this poll also reports health. Rollback
+        // requires a verified fallback both at inspection and at selection.
+        const BootDecision result = !expired && health == TrialHealth::Healthy ?
+            confirmHealthyBoot(review_) : selectRollback(review_);
+        switch (result) {
+        case BootDecision::HealthConfirmed: return state_ = TrialState::HealthConfirmed;
+        case BootDecision::RollbackSelected: return state_ = TrialState::RollbackSelected;
+        case BootDecision::OutcomeUnknown: return state_ = TrialState::OutcomeUnknown;
+        default: return state_ = TrialState::Refused;
+        }
+    }
+
+private:
+    TrialState state_ = TrialState::Idle;
+    BootReview review_{};
+    uint32_t started_ = 0, timeout_ = 0;
+};
+
 } } // namespace blinker::ota
 
 #if defined(BLINKER_ESP32_OTA_BOOT_IMPLEMENTATION)
