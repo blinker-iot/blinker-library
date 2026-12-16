@@ -86,10 +86,8 @@ void setup() {
     WiFi.persistent(false);
     if (!WiFi.mode(WIFI_OFF)) return;
     blinker::WifiCredentialProfile profile;
-    if (firstOrExisting(profile) && station.start(profile.networkConfig())) {
-        const uint32_t start = millis();
-        while (WiFi.status() != WL_CONNECTED && uint32_t(millis() - start) < 25000U) delay(50);
-        if (SetupWindow::stationMatches(profile) && admittedBoard()) {
+    if (firstOrExisting(profile)) {
+        if (SetupWindow::connectStation(station, profile) && admittedBoard()) {
             // One 60-second invitation per boot. Never re-arm on a DHCP
             // change, a connection failure or a lost update receipt.
             receiver.arm(otaPolicy, millis());

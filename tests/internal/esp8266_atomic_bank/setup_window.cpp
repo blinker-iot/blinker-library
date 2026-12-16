@@ -28,7 +28,8 @@
 TestEEPROM EEPROM;
 namespace hw {
 std::string mode;
-unsigned starts, trials, stops, posts, writes;
+unsigned starts, trials, stops, posts, writes, arms;
+uint32_t trialStart;
 uint32_t now = 0xfffff800U; // includes millis rollover during physical hold
 bool serving, legacy;
 std::vector<uint8_t> flash(0x400000, 0xff);
@@ -59,6 +60,7 @@ struct station_config { uint8_t ssid[32], password[64]; };
 station_config current{};
 extern "C" bool wifi_station_get_config(station_config* out) {
     if (hw::mode == "config-unreadable") return false;
+    if (hw::mode == "sta-final-read") ++hw::now;
     *out = current;
     return true;
 }
@@ -84,6 +86,10 @@ struct Radio {
     void softAPdisconnect(bool off) { assert(off && !hw::serving); }
     wl_status_t begin(const char* ssid, const char* pass = nullptr) {
         assert(state == WIFI_STA && !hw::serving && hw::posts == 2 && ++hw::trials == 1);
+        hw::trialStart = hw::now;
+        // Cover a delayed SDK call, including millis rollover on the starter.
+        if (hw::mode == "sta-before" || hw::mode == "sta-final-read") hw::now += 24999U;
+        if (hw::mode == "sta-after") hw::now += 25001U;
         assert(pass);
         const bool shortInput = hw::mode == "short" || hw::mode == "longer-ssid" || hw::mode == "longer-credential";
         if (shortInput) {
@@ -101,7 +107,11 @@ struct Radio {
         if (hw::mode == "ap-active") state = WIFI_AP_STA;
         return WL_IDLE_STATUS;
     }
-    wl_status_t status() { return hw::mode == "wrong-password" ? WL_CONNECT_FAILED : WL_CONNECTED; }
+    wl_status_t status() {
+        if (hw::mode == "sta-exact" && uint32_t(hw::now - hw::trialStart) < 25000U)
+            return WL_IDLE_STATUS;
+        return hw::mode == "wrong-password" ? WL_CONNECT_FAILED : WL_CONNECTED;
+    }
     IPAddress localIP() {
         if (hw::mode == "no-ip") return IPAddress(0,0,0,0);
         if (hw::mode == "bad-ip") return IPAddress(255,255,255,255);
@@ -241,7 +251,10 @@ struct OtaButton { bool request(bool,bool,unsigned){std::abort();} };
 namespace blinker { namespace ota {
 struct WiFiWindow {
     bool active(){std::abort();}
-    void arm(const Policy&,uint32_t){std::abort();}
+    void arm(const Policy&, uint32_t) {
+        assert(hw::mode == "sta-before" || hw::mode == "sta-exact");
+        ++hw::arms;
+    }
     void poll(uint32_t){std::abort();}
     void cancel(){std::abort();}
 };
@@ -283,7 +296,7 @@ int main(int argc, char** argv) {
     assert(hw::posts == (posted ? 2U : 0U));
     const bool tried = posted && hw::mode != "ap-stop";
     assert(hw::trials == (tried ? 1U : 0U) && hw::stops == hw::trials);
-    if (hw::mode == "success" || hw::mode == "short") {
+    if (hw::mode == "success" || hw::mode == "short" || hw::mode == "sta-before") {
         assert(good && hw::writes == writes + 1 && tasks.requireFreshAdmission());
         const auto committed = hw::flash;
         coldBoot();

@@ -63,8 +63,18 @@ if __name__ == "__main__":
             gates = ("wrong-board", "tail", "partial", "timeout") if args.starter else ("button", "virgin", "timeout")
             for case in gates:
                 subprocess.run([str(dest / "host.exe"), case], cwd=dest, check=True, timeout=5)
-            for case in ("success", "short", "longer-ssid", "longer-credential",
-                         "wrong-password", "no-ip", "ap-active", "ap-stop",
-                         "changed-bank" if args.starter else "legacy",
-                         "old-ssid", "old-credential", "config-unreadable", "bad-ip"):
-                subprocess.run([*run, case], cwd=dest, check=True, timeout=20)
+            cases = ("success", "short", "longer-ssid", "longer-credential",
+                     "wrong-password", "no-ip", "ap-active", "ap-stop",
+                     "changed-bank" if args.starter else "legacy",
+                     "old-ssid", "old-credential", "config-unreadable", "bad-ip",
+                     "sta-before", "sta-exact", "sta-after", "sta-final-read")
+            if args.starter:
+                cases += ("reconnect-before", "reconnect-exact")
+            failures = []
+            for case in cases:
+                try:
+                    subprocess.run([*run, case], cwd=dest, check=True, timeout=20)
+                except subprocess.CalledProcessError:
+                    failures.append(case)
+            if failures:
+                raise SystemExit("Failed setup cases: " + ", ".join(failures))

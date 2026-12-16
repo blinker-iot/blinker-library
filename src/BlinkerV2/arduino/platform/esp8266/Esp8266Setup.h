@@ -97,15 +97,24 @@ public:
     // it works. The AP and the normal Blinker lifecycle are never concurrent.
     static bool verifyStation(const WifiCredentialProfile& candidate) {
         Esp8266WifiStation station;
-        const uint32_t start = millis();
-        if (!station.start(candidate.networkConfig())) {
-            station.stop();
-            return false;
-        }
-        while (WiFi.status() != WL_CONNECTED && uint32_t(millis() - start) < 25000U) delay(50);
-        const bool connected = stationMatches(candidate);
+        const bool connected = connectStation(station, candidate);
         station.stop();
         return connected;
+    }
+
+    // The caller owns station.stop(). The same deadline covers SDK startup,
+    // association, DHCP and the final readback of the actual station config.
+    static bool connectStation(Esp8266WifiStation& station, const WifiCredentialProfile& candidate) {
+        constexpr uint32_t timeout = 25000U;
+        const uint32_t start = millis();
+        if (!station.start(candidate.networkConfig())) return false;
+        while (uint32_t(millis() - start) < timeout) {
+            if (WiFi.status() == WL_CONNECTED) {
+                return stationMatches(candidate) && uint32_t(millis() - start) < timeout;
+            }
+            delay(50);
+        }
+        return false;
     }
 
     static bool stationMatches(const WifiCredentialProfile& candidate) {
