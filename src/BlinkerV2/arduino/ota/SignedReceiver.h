@@ -108,7 +108,9 @@ public:
         if (want > size_t(available)) want = size_t(available);
         const int got = input.read(buffer_, want);
         if (got < 0 || size_t(got) > want) return fail(State::Disconnected);
-        if (!got) return state_;
+        // The peer may close between available() and read(). Release the
+        // active writer now on EOF, but tolerate a live nonblocking stream.
+        if (!got) return input.connected() ? state_ : fail(State::Disconnected);
         lastData_ = now;
         if (state_ == State::Image) return writeChunk(size_t(got));
         if (!manifestSize_) {

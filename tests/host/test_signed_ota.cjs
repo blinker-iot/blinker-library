@@ -8,12 +8,50 @@ const {policy, sign, verify} = require('../../tools/signed-ota.cjs');
 const {privateKey,publicKey} = crypto.generateKeyPairSync('ec', {namedCurve:'prime256v1'});
 const spki = publicKey.export({type:'spki', format:'der'});
 const options = {chip:'esp32s3', mac:'020102030405', sequence:'12', marker:'BLKS3O01'};
-const image = Buffer.alloc(4096, 0x55);
-image[0] = 0xe9;
-image[1] = 5;
-image[3] = 0x4f;
-image.writeUInt16LE(9, 12);
-image.writeUInt32LE(0xabcd5432, 32);
+
+// Two synthetic segments, a checksum aligned to the end of a 16-byte
+// block, and the standard optional image digest. No executable code.
+function app32(chip = 9, withHash = true) {
+  const raw = Buffer.alloc(4064);
+  raw.set([0xe9, 2, 2, chip === 9 ? 0x4f : 0x2f]);
+  raw.writeUInt16LE(chip, 12);
+  raw[23] = Number(withHash);
+  raw.writeUInt32LE(0x3c000020, 24);
+  raw.writeUInt32LE(256, 28);
+  raw.writeUInt32LE(0xabcd5432, 32);
+  raw.writeUInt32LE(0x40370000, 288);
+  raw.writeUInt32LE(3756, 292);
+  raw.fill(0x55, 296, 4052);
+  const xor = (v, octet) => v ^ octet;
+  raw[4063] = raw.subarray(296, 4052).reduce(xor, raw.subarray(32, 288).reduce(xor, 0xef));
+  return withHash ? Buffer.concat([raw, crypto.createHash('sha256').update(raw).digest()]) : raw;
+}
+const image = app32();
+
+test('ESP32 family cannot sign or recheck truncated, extended or internally corrupt application files', () => {
+  for (const [chip,id] of [['esp32',0], ['esp32c3',5], ['esp32s3',9]]) {
+    const target = {...options, chip, marker:'TESTONLY'};
+    for (const hashed of [false,true]) {
+      const good = app32(id, hashed);
+      const release = sign(target, good, spki, privateKey);
+      assert.equal(verify(target, release, spki).bytes, good.length);
+      const changed = (...offsets) => {
+        const bad = Buffer.from(good);
+        for (const at of offsets) bad[at] ^= 1;
+        return bad;
+      };
+      const corrupt = [good.subarray(0,256), good.subarray(0,291), good.subarray(0,-1),
+        good.subarray(0,-32), Buffer.concat([good,Buffer.alloc(16)]),
+        changed(1), changed(23), changed(28), changed(295), changed(296), changed(4054), changed(4063)];
+      // Equal bit flips evade XOR. An appended digest must detect both.
+      if (hashed) corrupt.push(changed(308,309), changed(4095));
+      for (const bad of corrupt) {
+        assert.throws(() => sign(target,bad,spki,privateKey), /ESP32/);
+        assert.throws(() => verify(target,{...release,image:bad},spki), /ESP32/);
+      }
+    }
+  }
+});
 
 test('firmware trial v1 prefix and signature interoperate with a P-256 verifier', () => {
   const {manifest} = sign(options, image, spki, privateKey);
@@ -143,8 +181,7 @@ test('ESP8266 rejects wrong headers, section bounds, padding or checksums even w
 test('all supported IDF chip IDs', () => {
   for (const [chip,id] of Object.entries({esp32:0,esp32s2:2,esp32s3:9,esp32c3:5,esp32c5:23,esp32c6:13,
     esp32h2:16,esp32p4:18,esp32c2:12,esp32c61:20,esp32h21:25,esp32h4:28})) {
-    const sample = Buffer.from(image);
-    sample.writeUInt16LE(id,12);
+    const sample = app32(id);
     const opts = {...options, chip, marker:'TESTONLY'};
     assert.equal(verify(opts, sign(opts,sample,spki,privateKey), spki).chip,chip);
   }

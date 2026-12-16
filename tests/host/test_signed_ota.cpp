@@ -31,7 +31,12 @@ struct Port {
     bool verify(uint8_t*, const uint8_t* digest, const uint8_t* signature, size_t size) const {
         return size == 8 && signature[7] == 1 && std::memcmp(digest, expectedDigest, 32) == 0;
     }
-    bool begin(uint32_t) { ++begins; return !busy; }
+    bool begin(uint32_t) {
+        ++begins;
+        if (busy) return false;
+        stored.clear();
+        return true;
+    }
     bool write(uint8_t* data, size_t n) {
         ++writes;
         stored.insert(stored.end(), data, data + n);
@@ -53,10 +58,13 @@ struct Client {
     size_t offset = 0;
     size_t chunk = 1;
     bool open = false;
+    enum Read { Normal, Error, Oversized } next = Normal;
     int available() const { return int(data.size() - offset); }
     bool connected() const { return open; }
     int read(uint8_t* out, size_t count) {
         CHECK(count && count <= 1024 && count <= data.size() - offset);
+        if (next == Error) return -1;
+        if (next == Oversized) return int(count + 1);
         const size_t copied = std::min(chunk, count);
         std::memcpy(out, data.data() + offset, copied);
         offset += copied;
@@ -342,6 +350,68 @@ void successfulFrames() {
     CHECK(gateway.drain() == State::Staged && Port::stored == gateway.image);
 }
 
+void retryAfterFailure() {
+    enum Fault { ShortHeader, ZeroAtEof, ReadError, Overread, Truncated, Corrupt, LastWrite };
+    for (bool gateway : {false, true}) {
+        for (Fault fault : {ShortHeader, ZeroAtEof, ReadError, Overread, Truncated, Corrupt, LastWrite}) {
+            Fixture f;
+            Client clean = f.stream;
+            const ByteView manifest(clean.data.data() + 1, 62);
+            if (gateway) {
+                CHECK(f.receiver.start(f.policy, 0, manifest, 2500));
+                f.stream.offset = 63;
+            } else CHECK(f.receiver.start(f.policy, 0));
+            if (fault == ShortHeader) f.stream.data.resize(63 + 23);
+            if (fault == Truncated) f.stream.data.pop_back();
+            if (fault == Corrupt) f.stream.data.back() ^= 1;
+            f.stream.chunk = 17;
+            if (fault == ReadError || fault == Overread || fault == ZeroAtEof) {
+                for (int i = 0; i < 20 && f.receiver.busy() && !Port::begins; ++i)
+                    f.receiver.poll(f.stream, 1);
+                CHECK(Port::begins == 1 && f.receiver.state() == State::Image);
+                // available() may stay positive across a short or failed read.
+                f.stream.chunk = 0;
+                f.stream.open = true;
+                CHECK(f.receiver.poll(f.stream, 2) == State::Image && !Port::aborts);
+                if (fault == ZeroAtEof) f.stream.open = false;
+                else f.stream.next = fault == ReadError ? Client::Error : Client::Oversized;
+                CHECK(f.receiver.poll(f.stream, 3) == State::Disconnected);
+            } else {
+                if (fault == LastWrite) {
+                    for (int i = 0; i < 200 && f.receiver.busy() && f.stream.available() > 17; ++i)
+                        f.receiver.poll(f.stream, 1);
+                    CHECK(f.receiver.state() == State::Image && f.stream.available() > 0);
+                    Port::badWrite = true;
+                }
+                const State expected = fault == Corrupt ? State::DigestMismatch :
+                    fault == LastWrite ? State::WriteFailed : State::Disconnected;
+                CHECK(f.drain() == expected);
+            }
+            CHECK(!Port::commits && Port::aborts == (fault == ShortHeader ? 0U : 1U));
+            const size_t aborts = Port::aborts;
+            Port::badWrite = false;
+            f.policy.sequenceFloor = 13;
+            clean.data[12] = 14;
+            CHECK(sha256(ByteView(manifest.data, 54), MutableByteSpan(Port::expectedDigest, 32)));
+            f.stream = clean;
+            // Reuse the receiver via the other public entry point. A new
+            // stream cannot inherit header bytes or the unfinished digest.
+            if (!gateway) {
+                CHECK(f.receiver.start(f.policy, 0, manifest, 2500));
+                f.stream.offset = 63;
+            } else CHECK(f.receiver.start(f.policy, 0));
+            CHECK(!f.receiver.received());
+            f.stream.chunk = 53;
+            CHECK(f.drain() == State::Staged && Port::stored == f.image);
+            CHECK(f.receiver.releaseSequence() == 14);
+            CHECK(!f.receiver.start(f.policy, 5000, manifest, 2500));
+            CHECK(!f.receiver.start(f.policy, 5001));
+            CHECK(f.receiver.poll(f.stream, 5002) == State::Staged);
+            CHECK(Port::commits == 1 && Port::aborts == aborts);
+        }
+    }
+}
+
 void failedFrames() {
     {
         Fixture f;
@@ -405,5 +475,6 @@ int main(int argc, char** argv) {
     rejectBeforeFlash();
     successfulFrames();
     failedFrames();
+    retryAfterFailure();
     return 0;
 }

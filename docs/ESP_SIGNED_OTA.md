@@ -47,7 +47,7 @@ void loop() {
 node tools/signed-ota.cjs policy --public signer.spki.der --marker LAB32S31 --sequence 12 --out LocalOtaPolicy.h
 ```
 
-2. 用原板型、实际 Flash 容量和相同的分区布局编译新版本。ESP32 使用普通应用 .bin。ESP8266 使用 Core 3.1.2 默认 elf2bin 输出的未压缩草稿 .bin，要求 eboot 两节和应用五节、完整长度、校验值与 CRC。签名工具拒绝自定义分段、截断或尾部追加。不要使用合并整片、引导程序、分区表、文件系统或备份。核对新固件自身的序号和维护入口。序号上限为 4294967295，每次严格增加。签名端须独立确认应用文件与目标产品对应。
+2. 用原板型、实际 Flash 容量和相同的分区布局编译新版本。ESP32 使用普通应用 .bin。签名和复核时会检查应用描述头、各段长度、末尾对齐填充、异或校验，以及镜像头声明的 SHA-256。无内嵌摘要的镜像仅有格式和异或校验，无法发现所有签名前的损坏。尾部附带额外签名块的定制镜像不在此工具支持范围。ESP8266 使用 Core 3.1.2 默认 elf2bin 输出的未压缩草稿 .bin，要求 eboot 两节和应用五节、完整长度、校验值与 CRC。签名工具拒绝截断或尾部追加。不要使用合并整片、引导程序、分区表、文件系统或备份。核对新固件自身的序号和维护入口。序号上限为 4294967295，每次严格增加。签名端须独立确认应用文件与目标产品对应。
 
 3. 将签名绑定到真实目标板。ESP32 读取出厂 eFuse 基础 MAC，ESP8266 读取 STA MAC。命令中 MAC 为 12 位小写十六进制，不带分隔符。check 仅读取并验证独立公钥、目标、序号、签名和镜像。
 
@@ -70,7 +70,7 @@ node tools/signed-ota.cjs check --public signer.spki.der --chip esp32s3 --marker
 
 ## 回归
 
-`node --test tests/host/test_signed_ota.cjs` 核对签名、目标和篡改拒绝。CMake 的 `blinker_signed_ota_tests` 覆盖关窗时零网络调用、静默连接、计时回绕、断网清退、分段、签名接入、截断、超时、锁冲突、错误写入以及最后一块校验，`blinker_firmware_trial_proof_tests` 保留现有试点证明回归。
+`node --test tests/host/test_signed_ota.cjs` 核对签名、目标、镜像结构和篡改拒绝。CMake 的 `blinker_signed_ota_tests` 覆盖关窗时零网络调用、静默连接、计时回绕、断网清退、分段、签名接入、截断、超时、锁冲突、错误写入以及最后一块校验。两个入口还会交叉验证读取中途断连、异常读数、摘要错误及最后一块写入失败后，同一接收器能处理重新授权的新传输。提交结果不明或已暂存时均拒绝再次提交。`blinker_firmware_trial_proof_tests` 保留现有试点证明回归。
 
 本地验证时请在独立草稿生成测试公钥策略，使用测试设备配置并启用一次性实验触发，确保链接器保留 OTA 分支。可在 ELF 中检查 `DeviceKeyWifiProduct`、`SignedReceiver` 以及平台的 Update 入口。ESP8266 还要根据该板实际链接脚本的文件系统起点，减去当前完整草稿大小向上取整到 4096 字节后的占用，再核对候选固件的整扇区空间。完整草稿包括 eboot。ESP32 则应比较实际分区表和非运行槽大小，不可只看芯片型号。
 

@@ -110,6 +110,36 @@ function validateEsp8266(image) {
   requireTrue((crc >>> 0) === image.readUInt32LE(crcAt), 'invalid ESP8266 sketch CRC');
 }
 
+// A release signature authenticates the supplied bytes, even if the local
+// build was truncated before signing. Check the plain ESP application format
+// independently. The image checksum covers segment data only, while the
+// appended SHA-256 covers everything up to and including that checksum.
+function validateEsp32(image) {
+  const hashed = image[23];
+  requireTrue(hashed === 0 || hashed === 1, 'invalid ESP32 image hash flag');
+  const end = image.length - 32 * hashed;
+  let pos = 24, sum = 0xef;
+  for (let i = 0; i < image[1]; ++i) {
+    requireTrue(pos + 8 <= end, 'truncated ESP32 segment header');
+    const address = image.readUInt32LE(pos);
+    const size = image.readUInt32LE(pos + 4);
+    pos += 8;
+    // Some builds insert a zero-address alignment segment before a mapped
+    // segment. It cannot terminate the image or replace the app descriptor.
+    const alignment = address === 0 && i > 0 && i + 1 < image[1];
+    requireTrue((size > 0 || alignment) && (i > 0 || size >= 256) &&
+      size % 4 === 0 && size <= end - pos,
+      'invalid ESP32 segment length');
+    const limit = pos + size;
+    while (pos < limit) sum ^= image[pos++];
+  }
+  requireTrue((pos | 15) + 1 === end, 'invalid ESP32 application length');
+  while (pos < end - 1) requireTrue(image[pos++] === 0, 'invalid ESP32 checksum padding');
+  requireTrue(image[pos] === sum, 'invalid ESP32 application checksum');
+  if (hashed) requireTrue(sha(image.subarray(0,end)).equals(image.subarray(end)),
+    'invalid ESP32 application digest');
+}
+
 function prefix(options, image, spki) {
   const {marker, sequence, mac, chip} = options;
   policy(options, spki);
@@ -125,6 +155,7 @@ function prefix(options, image, spki) {
   } else {
     requireTrue(ids.has(chip) && image.readUInt16LE(12) === ids.get(chip) &&
       image.readUInt32LE(32) === 0xabcd5432, 'wrong ESP32 chip or not an application');
+    validateEsp32(image);
   }
   const header = Buffer.alloc(54);
   header.write(marker, 0, 8, 'ascii');
