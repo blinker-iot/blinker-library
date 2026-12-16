@@ -70,6 +70,9 @@ public:
     void closeClient() {
 #if defined(ARDUINO_ARCH_ESP8266)
         (void)client_.stop(1);
+        // Core 3.1.2 closes the PCB in stop(), but only the last unref()
+        // discards unread pbufs. Don't keep them until the next OTA window.
+        client_ = WiFiClient();
 #else
         client_.stop();
 #endif
