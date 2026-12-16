@@ -11,7 +11,7 @@ const options = {chip:'esp32s3', mac:'020102030405', sequence:'12', marker:'BLKS
 
 // Two synthetic segments, a checksum aligned to the end of a 16-byte
 // block, and the standard optional image digest. No executable code.
-function app32(chip = 9, withHash = true) {
+function app32(chip = 9, withHash = true, policies = []) {
   const raw = Buffer.alloc(4064);
   raw.set([0xe9, 2, 2, chip === 9 ? 0x4f : 0x2f]);
   raw.writeUInt16LE(chip, 12);
@@ -22,11 +22,40 @@ function app32(chip = 9, withHash = true) {
   raw.writeUInt32LE(0x40370000, 288);
   raw.writeUInt32LE(3756, 292);
   raw.fill(0x55, 296, 4052);
+  policies.forEach(({marker, sequence, publicKey}, i) => {
+    const pos = 358 + 124 * i;
+    raw.write(marker, pos, 'ascii');
+    raw[pos + 8] = 0;
+    raw.writeUInt32LE(Number(sequence), pos + 12);
+    publicKey.copy(raw, pos + 16);
+  });
   const xor = (v, octet) => v ^ octet;
   raw[4063] = raw.subarray(296, 4052).reduce(xor, raw.subarray(32, 288).reduce(xor, 0xef));
   return withHash ? Buffer.concat([raw, crypto.createHash('sha256').update(raw).digest()]) : raw;
 }
 const image = app32();
+
+test('the signed release cannot relabel an embedded Blinker policy', () => {
+  const current = {...options, publicKey: spki};
+  const strict = {...options, requirePolicy: true};
+  const bound = app32(9, true, [current]);
+  const valid = sign(strict, bound, spki, privateKey);
+  assert.equal(verify(strict, valid, spki).sequence, 12);
+  const other = crypto.generateKeyPairSync('ec', {namedCurve:'prime256v1'});
+  const foreign = other.publicKey.export({type:'spki', format:'der'});
+  for (const policies of [
+    [{...current, sequence:'11'}], [{...current, marker:'LAB3S327'}],
+    [{...current, publicKey:foreign}], [current, current]
+  ]) {
+    const wrong = app32(9, true, policies);
+    assert.throws(() => sign(options, wrong, spki, privateKey), /embedded policy/);
+    assert.throws(() => verify(strict, {...valid, image:wrong}, spki), /embedded policy/);
+  }
+  assert.throws(() => sign(strict, image, spki, privateKey), /embedded policy/);
+  assert.throws(() => sign({...options, sequence:'13'}, bound, spki, privateKey), /embedded policy/);
+  assert.throws(() => sign({...options, marker:'LAB3S327'}, bound, spki, privateKey), /embedded policy/);
+  assert.throws(() => sign(options, bound, foreign, other.privateKey), /embedded policy/);
+});
 
 test('ESP32 family cannot sign or recheck truncated, extended or internally corrupt application files', () => {
   for (const [chip,id] of [['esp32',0], ['esp32c3',5], ['esp32s3',9]]) {
@@ -107,8 +136,12 @@ function refreshCrc(bytes) {
   return bytes;
 }
 
-function sketch8266() {
-  const bytes = Buffer.alloc(4096 + 128);
+function sketch8266(withPolicy = false) {
+  const bytes = Buffer.alloc(4096 + (withPolicy ? 256 : 128));
+  const embedded = Buffer.alloc(107);
+  embedded.write(target8266.marker);
+  embedded.writeUInt32LE(Number(target8266.sequence), 12);
+  spki.copy(embedded, 16);
   bytes.fill(0xaa, 64, 4096);
   function section(start, entry, segments) {
     bytes.set([0xe9, segments.length, 2, 0x40], start);
@@ -120,6 +153,7 @@ function sketch8266() {
       pos += 8;
       for (let n = 0; n < size; ++n) {
         bytes[pos] = n + 1;
+        if (withPolicy && pos >= 4128 && pos < 4128 + embedded.length) bytes[pos] = embedded[pos - 4128];
         if (pos >= 4112 && pos < 4120) bytes[pos] = 0;
         sum ^= bytes[pos++];
       }
@@ -127,10 +161,19 @@ function sketch8266() {
     bytes[pos | 15] = sum;
   }
   section(0, 0x4010f000, [[0x4010f000, 16], [0x3fff2000, 8]]);
-  section(4096, 0x40100000, [[0x40201010, 16], [0x40100000, 16],
+  section(4096, 0x40100000, [[0x40201010, withPolicy ? 144 : 16], [0x40100000, 16],
     [0x40100010, 16], [0x3ffe8000, 8], [0x3ffe8008, 8]]);
   return refreshCrc(bytes);
 }
+
+test('ESP8266 strict policy check uses the application after eboot', () => {
+  const expected = {...target8266, requirePolicy:true};
+  const app = sketch8266(true);
+  const release = sign(expected, app, spki, privateKey);
+  assert.equal(verify(expected, release, spki).sequence, 12);
+  assert.throws(() => sign({...target8266, sequence:'13'}, app, spki, privateKey), /embedded policy/);
+  assert.throws(() => sign(expected, sketch8266(), spki, privateKey), /missing embedded policy/);
+});
 
 test('ESP8266 Core 3.1.2 raw eboot + application, no mutation or re-signing malformed inputs', () => {
   const sketch = sketch8266();
@@ -227,6 +270,11 @@ test('single LAN delivery, no network on identity failure, no replay on partial 
     return sock;
   });
   const checked = await main(['check',...args]);
+  await assert.rejects(main(['check',...args,'--require-policy']), /embedded policy/);
+  await assert.rejects(main(['check',...args,'--require-policy','--require-policy']), /repeated/);
+  await assert.rejects(main(['send',...args,'--require-policy','--host','192.168.55.15',
+    '--sha256',checked.sha256]), /embedded policy/);
+  assert.equal(connections, 0);
   const send = (host='192.168.55.15',hash=checked.sha256) =>
     main(['send',...args,'--host',host,'--sha256',hash]);
   await assert.rejects(send('192.168.55.15','bad'), /SHA256/);

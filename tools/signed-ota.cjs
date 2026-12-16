@@ -140,6 +140,26 @@ function validateEsp32(image) {
     'invalid ESP32 application digest');
 }
 
+// The stock ESP32/8266 Policy struct has a 9-byte marker buffer, three
+// alignment bytes, a little-endian uint32_t floor and the P-256 SPKI.
+// A generic binary can omit it. Never override an identifiable policy with
+// CLI values. For a product built with LocalOtaPolicy.h require its presence.
+function checkProductPolicy(options, image, spki) {
+  const tag = spki.subarray(0, 27);
+  let found = false;
+  for (let pos = image.indexOf(tag, options.chip === 'esp8266' ? 4096 : 0);
+       pos >= 0; pos = image.indexOf(tag, pos + tag.length)) {
+    if (pos < 16 || image[pos - 8] !== 0) continue;
+    const marker = image.toString('latin1', pos - 16, pos - 8);
+    if (!/^[A-Z0-9]{8}$/.test(marker)) continue;
+    requireTrue(!found, 'ambiguous embedded policy');
+    requireTrue(marker === options.marker && image.readUInt32LE(pos - 4) === Number(options.sequence) &&
+      image.subarray(pos, pos + spki.length).equals(spki), 'embedded policy does not match release');
+    found = true;
+  }
+  requireTrue(!options.requirePolicy || found, 'missing embedded policy');
+}
+
 function prefix(options, image, spki) {
   const {marker, sequence, mac, chip} = options;
   policy(options, spki);
@@ -157,6 +177,7 @@ function prefix(options, image, spki) {
       image.readUInt32LE(32) === 0xabcd5432, 'wrong ESP32 chip or not an application');
     validateEsp32(image);
   }
+  checkProductPolicy(options, image, spki);
   const header = Buffer.alloc(54);
   header.write(marker, 0, 8, 'ascii');
   header.writeUInt32BE(Number(sequence), 8);
@@ -227,9 +248,12 @@ async function main([action, ...args]) {
   };
   requireTrue(Object.hasOwn(required, action), 'choose policy, sign, check or send');
   const names = required[action];
-  const {values, tokens} = parseArgs({args, tokens:true, options:
-    Object.fromEntries(names.map(k => [k,{type:'string'}]))});
-  requireTrue(tokens.length === names.length && names.every(n => values[n]), 'missing or repeated argument');
+  const spec = Object.fromEntries(names.map(k => [k,{type:'string'}]));
+  if (action !== 'policy') spec['require-policy'] = {type:'boolean'};
+  const {values, tokens} = parseArgs({args, tokens:true, options:spec});
+  values.requirePolicy = values['require-policy'] === true;
+  requireTrue(tokens.length === names.length + Number(values.requirePolicy) && names.every(n => values[n]),
+    'missing or repeated argument');
   const pub = read(values.public, 91);
   if (action === 'policy') {
     fs.writeFileSync(values.out, policy(values, pub), {flag:'wx'});

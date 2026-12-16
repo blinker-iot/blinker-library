@@ -64,9 +64,13 @@ node tools/signed-ota.cjs policy --public signer.spki.der --marker LAB32S31 --se
 3. 将签名绑定到真实目标板。ESP32 读取出厂 eFuse 基础 MAC，ESP8266 读取 STA MAC。命令中 MAC 为 12 位小写十六进制，不带分隔符。check 仅读取并验证独立公钥、目标、序号、签名和镜像。
 
 ```text
-node tools/signed-ota.cjs sign --public signer.spki.der --key release.pem --chip esp32s3 --marker LAB32S31 --sequence 13 --mac 020102030405 --image app.bin --dir release13
-node tools/signed-ota.cjs check --public signer.spki.der --chip esp32s3 --marker LAB32S31 --sequence 13 --mac 020102030405 --dir release13
+node tools/signed-ota.cjs sign --require-policy --public signer.spki.der --key release.pem --chip esp32s3 --marker LAB32S31 --sequence 13 --mac 020102030405 --image app.bin --dir release13
+node tools/signed-ota.cjs check --require-policy --public signer.spki.der --chip esp32s3 --marker LAB32S31 --sequence 13 --mac 020102030405 --dir release13
 ```
+
+使用本库生成的 `LocalOtaPolicy.h` 时，签发、复核和投递都带 `--require-policy`。工具按 ESP 的 `Policy` 内存布局核对应用内唯一的标记、序号和 P-256 公钥。识别出冲突或多份策略时始终拒绝。若链接优化丢弃了策略，带此参数的命令也会拒绝，需要检查最终产物。通用流接收器仍可处理不嵌入此结构的独立产品。
+
+这项检查用于防止误签旧包，不能证明设备运行时使用了该结构。跨重启的防重放还需要设备端保留已接受的最高序号。
 
 4. 真正投递前先确认设备、授权、窗口、分区、恢复方案和升级包哈希。只在已授权的局域网使用 send。主机必须明确指定单个私网 IPv4。参数沿用 check，再加 `--host` 和经核对的 `--sha256`。没有自动发现、重试或自动复位。工具返回的 STAGED 是应用待启动回执。连接在发送后丢失一律按 OUTCOME_UNKNOWN 处理，先核原状态，禁止自动重发。
 
