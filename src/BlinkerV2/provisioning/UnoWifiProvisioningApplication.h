@@ -18,6 +18,18 @@ public:
     virtual Result validate(UnoWifiPurpose purpose) = 0;
 };
 
+// Preserve the concrete journal through both UNO carriers. A plain sink
+// remains usable for ports that do not expose a two-slot credential store.
+class UnoWifiWriteTarget {
+public:
+    UnoWifiWriteTarget(WifiCredentialStore& store) : sink_(store), journal_(&store) {}
+    UnoWifiWriteTarget(IWifiCredentialSink& sink) : sink_(sink), journal_(nullptr) {}
+private:
+    friend class UnoWifiProvisioningApplication;
+    IWifiCredentialSink& sink_;
+    WifiCredentialStore* journal_;
+};
+
 // One physical setup window per object, max 60s including handshake/persistence.
 // Product may destroy it only after retiring the endpoint and its callbacks.
 // A fresh object is NOT recovery permission after an unresolved storage write.
@@ -26,7 +38,7 @@ class UnoWifiProvisioningApplication final : public ILocalProvisioningApplicatio
 public:
     enum : size_t { maximumRequestSize=106U, maximumResponseSize=90U };
     UnoWifiProvisioningApplication(const DeviceInstanceId& instance, IRandom& random,
-        IClock& clock, IDeviceAccessStore& access, IWifiCredentialSink& wifi,
+        IClock& clock, IDeviceAccessStore& access, UnoWifiWriteTarget wifi,
         IUnoWifiSetupAdmission& admission);
     ~UnoWifiProvisioningApplication() override;
     Result beginSession(ByteView locator) override;
@@ -43,10 +55,11 @@ private:
     Result reject(ErrorCode error) { endSession(); return Result::failure(error); }
     Result root(ControllerCredential& credential, bool capture);
     Result validateWifiWrite() override;
+    Result prepareReplacement(const WifiNetworkConfig& next);
     UnoWifiProofContext context() const;
     const DeviceInstanceId& instance_;
     IRandom& random_; IClock& clock_; IDeviceAccessStore& access_;
-    IWifiCredentialSink& wifi_; IUnoWifiSetupAdmission& admission_;
+    UnoWifiWriteTarget wifi_; IUnoWifiSetupAdmission& admission_;
     InitialCloudWifiOnly mailbox_;
     uint8_t locator_[8], session_[16], transcript_[32], deviceNonce_[16];
     uint8_t admin_[16], clientNonce_[16], profileDigest_[32];

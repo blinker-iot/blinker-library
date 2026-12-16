@@ -16,7 +16,7 @@ class UnoWifiProvisioningReceiver : private IUnoWifiSetupAdmission {
 public:
     UnoWifiProvisioningReceiver(IBleModeLink& link,IClock& clock,IRandom& random,
         INoiseCryptoProvider& crypto,const DeviceInstanceId& instance,
-        IDeviceAccessStore& access,IWifiCredentialSink& wifi,IUnoWifiSetupAdmission& physical);
+        IDeviceAccessStore& access,UnoWifiWriteTarget wifi,IUnoWifiSetupAdmission& physical);
     ~UnoWifiProvisioningReceiver();
     // Timestamp is captured by the product at the original physical action,
     // never taken from a peer or recomputed at connection/application start.

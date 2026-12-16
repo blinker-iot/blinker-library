@@ -43,7 +43,7 @@ class RenesasUnoSecureCarrierExtension:public Base,private IUnoWifiSetupAdmissio
  };
  struct WifiStage{
   UnoWifiProvisioningApplication app;UnoSecureCarrierParticipant participant;
-  WifiStage(const DeviceInstanceId& id,IRandom& random,IClock& clock,IDeviceAccessStore& access,IWifiCredentialSink& sink,
+  WifiStage(const DeviceInstanceId& id,IRandom& random,IClock& clock,IDeviceAccessStore& access,WifiCredentialStore& sink,
       IUnoWifiSetupAdmission& wifiAdmission,IUnoSecureCarrierTransport& port,IUnoSecureCarrierAdmission& admission)
     :app(id,random,clock,access,sink,wifiAdmission),participant(app,port,clock,admission){}
  };

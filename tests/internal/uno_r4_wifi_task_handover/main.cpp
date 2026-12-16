@@ -176,7 +176,8 @@ void beforeSelector() {
     else prefs::state().rpcHook = beforeSelector;
 }
 
-void checkBoot(Host& host, const char* selected, const Entries& identityAndTasks, bool replace) {
+void checkBoot(Host& host, const char* selected, const Entries& identityAndTasks, bool replace,
+               uint32_t generation = 0, const char* password = "fixture8", const char* rollback = nullptr) {
     host.reboot();
     const auto before = prefs::state().putCalls;
     {
@@ -195,9 +196,9 @@ void checkBoot(Host& host, const char* selected, const Entries& identityAndTasks
         CHECK(g.wifi.load(profile));
         CHECK(profile.ssidLength == strlen(selected) && !memcmp(profile.ssid, selected, profile.ssidLength));
         const bool old = !strcmp(selected, "OLD");
-        CHECK(profile.generation == (replace && !old ? 2U : 1U));
+        CHECK(profile.generation == (generation ? generation : (replace && !old ? 2U : 1U)));
         CHECK(profile.confirmed() == old);
-        CHECK(profile.credentialLength == 8 && !memcmp(profile.credential, "fixture8", 8));
+        CHECK(profile.credentialLength == 8 && !memcmp(profile.credential, password, 8));
         clearWifiCredentialProfile(profile);
         TaskPollReport report;
         host.advance(60000);
@@ -216,6 +217,122 @@ void checkBoot(Host& host, const char* selected, const Entries& identityAndTasks
     TaskPollReport report;
     host.advance(60000);
     CHECK(g.tasks.poll(report) && !report.callbackInvoked && host.callbacks == 1);
+    if (rollback) {
+        const auto kept = snapshot(false);
+        CHECK(g.wifi.rollbackToPrevious());
+        WifiCredentialProfile previous;
+        CHECK(g.wifi.load(previous) && previous.confirmed());
+        CHECK(previous.ssidLength == strlen(rollback) && !memcmp(previous.ssid, rollback, previous.ssidLength));
+        clearWifiCredentialProfile(previous);
+        CHECK(snapshot(false) == kept);
+    }
+}
+
+Graph* withdrawing;
+void withdrawAfterSelector() {
+    if (prefs::state().putCalls == firstPut) withdrawing->window = false;
+    else prefs::state().rpcHook = withdrawAfterSelector;
+}
+
+// Recreate both owners between authenticated attempts. B is durable, but
+// association may not have completed by the time a user selects C.
+enum class Next { Different, Same, Password, Confirmed, Empty, Original, Withdraw, CorruptPrior, Rotate };
+bool consecutive(Next which, unsigned faultAt = 0, prefs::PutMode mode = prefs::PutNormally) {
+    prefs::reset();
+    Host host;
+    const bool empty = which == Next::Empty, confirmed = which == Next::Confirmed;
+    Entries identityAndTasks;
+    {
+        Graph g(host, host, host, host);
+        seed(g, host, !empty);
+        identityAndTasks = snapshot(false);
+        CHECK(queue(g, host, !empty, network("SECOND")));
+        g.app.poll();
+        CHECK(g.app.committed());
+        if (confirmed) CHECK(g.wifi.confirmActive());
+    }
+    host.reboot();
+    const bool same = which == Next::Same, password = which == Next::Password;
+    const bool original = which == Next::Original, withdrawn = which == Next::Withdraw;
+    const bool corrupt = which == Next::CorruptPrior, rotate = which == Next::Rotate;
+    const char* target = original ? "OLD" : same || password ? "SECOND" : "THIRD";
+    bool ok;
+    {
+        Graph g(host, host, host, host);
+        CHECK(g.coldStart(network("FALLBACK")) && g.tasks.count() == 4);
+        WifiCredentialProfile active;
+        CHECK(g.wifi.load(active) && active.confirmed() == confirmed);
+        CHECK(active.ssidLength == 6 && !memcmp(active.ssid, "SECOND", 6));
+        clearWifiCredentialProfile(active);
+        if (corrupt) {
+            // The UNO bank has two physical records per logical credential slot.
+            for (const char* key : {"w00", "w01"}) {
+                CHECK(prefs::find(key));
+                prefs::find(key)->value[0] ^= 1;
+            }
+        }
+        const auto prior = snapshot(true);
+        const unsigned queued = prefs::state().putCalls;
+        auto candidate = network(target);
+        if (password) candidate.credential = ByteView(reinterpret_cast<const uint8_t*>("changed8"), 8);
+        CHECK(queue(g, host, true, candidate));
+        CHECK(prefs::state().putCalls == queued);
+        if (rotate) {
+            auto newer = host.admin;
+            ++newer.credentialVersion;
+            newer.secret[0] ^= 1;
+            CHECK(g.access.rotateVerified(host.admin.credentialVersion, newer));
+            identityAndTasks = snapshot(false);
+        }
+        const unsigned before = prefs::state().putCalls;
+        if (faultAt == 1) prefs::failNext(mode);
+        if (faultAt > 1) {
+            firstPut = before + faultAt - 1;
+            selectorFault = mode;
+            prefs::state().rpcHook = beforeSelector;
+        }
+        if (withdrawn) {
+            firstPut = before + 1;
+            withdrawing = &g;
+            prefs::state().rpcHook = withdrawAfterSelector;
+        }
+        g.app.poll();
+        prefs::state().rpcHook = nullptr;
+        withdrawing = nullptr;
+        const unsigned writes = prefs::state().putCalls - before;
+        const unsigned expected = faultAt ? faultAt : (same || corrupt || rotate) ? 0U :
+            (original || withdrawn) ? 1U : (confirmed || empty) ? 2U : 3U;
+        const bool failed = faultAt || withdrawn || corrupt || rotate;
+        ok = writes == expected && g.app.requiresRecovery() == failed && g.app.committed() != failed;
+        if (same || corrupt || rotate) ok &= snapshot(true) == prior;
+        g.app.poll();
+        CHECK(prefs::state().putCalls == before + writes && snapshot(false) == identityAndTasks);
+        std::cout << "next=" << int(which) << " fault=" << faultAt << "/" << int(mode)
+                  << " writes=" << writes << " committed=" << g.app.committed();
+    }
+    const bool applied = mode != prefs::RejectNextPut && mode != prefs::CorruptNextPut;
+    const bool second = corrupt || rotate || (faultAt == 1 && !applied);
+    const bool old = withdrawn || original || (faultAt && !second && !(faultAt == 3 && applied));
+    const char* selected = old ? "OLD" : second ? "SECOND" : target;
+    const char* rollback = old || empty || corrupt ? nullptr : confirmed ? "SECOND" : "OLD";
+    host.reboot();
+    {
+        Graph verify(host, host, host, host);
+        CHECK(verify.openExisting());
+        WifiCredentialProfile p;
+        const bool selectedOk = verify.wifi.load(p) && p.confirmed() == old &&
+            p.ssidLength == strlen(selected) && !memcmp(p.ssid, selected, p.ssidLength);
+        clearWifiCredentialProfile(p);
+        const bool retained = !rollback || (verify.wifi.loadPrevious(p) && p.confirmed() &&
+            p.ssidLength == strlen(rollback) && !memcmp(p.ssid, rollback, p.ssidLength));
+        clearWifiCredentialProfile(p);
+        ok &= selectedOk && retained;
+        std::cout << " selected=" << selectedOk << " rollback=" << retained << " ok=" << ok << '\n';
+    }
+    if (!ok) return false;
+    checkBoot(host, selected, identityAndTasks, true, old ? 1 : confirmed ? 3 : 2,
+              password ? "changed8" : "fixture8", rollback);
+    return true;
 }
 
 void run(bool replace, unsigned faultAt, prefs::PutMode mode, bool rotate = false) {
@@ -318,6 +435,15 @@ bool fallbackProfile(const WifiNetworkConfig& candidate, bool existing) {
 }
 
 int main() {
+    bool replacementsOk = true;
+    for (Next next : {Next::Different, Next::Same, Next::Password, Next::Confirmed, Next::Empty,
+                      Next::Original, Next::Withdraw, Next::CorruptPrior, Next::Rotate})
+        replacementsOk &= consecutive(next);
+    for (auto mode : {prefs::ApplyButReportFailure, prefs::ApplyButFailReadback,
+                      prefs::ApplyButFailMetadata, prefs::CorruptNextPut, prefs::RejectNextPut})
+        for (unsigned fault = 1; fault <= 3; ++fault)
+            replacementsOk &= consecutive(Next::Different, fault, mode);
+    CHECK(replacementsOk);
     bool profilesOk = true;
     for (bool replace : {false, true}) {
         auto candidate = network("TEST");

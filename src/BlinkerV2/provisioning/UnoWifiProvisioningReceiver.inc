@@ -4,7 +4,7 @@
 namespace blinker {
 UnoWifiProvisioningReceiver::UnoWifiProvisioningReceiver(IBleModeLink& link,IClock& clock,
     IRandom& random,INoiseCryptoProvider& crypto,const DeviceInstanceId& instance,
-    IDeviceAccessStore& access,IWifiCredentialSink& wifi,IUnoWifiSetupAdmission& physical)
+    IDeviceAccessStore& access,UnoWifiWriteTarget wifi,IUnoWifiSetupAdmission& physical)
     :link_(link),clock_(clock),random_(random),physical_(physical),rx_(),tx_(),packet_(),
     plaintext_(),operation_(),response_(),application_(instance,random,clock,access,wifi,*this),
     channel_(link,clock,crypto,random,MutableByteSpan(rx_,sizeof(rx_)),MutableByteSpan(tx_,sizeof(tx_)),

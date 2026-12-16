@@ -24,7 +24,7 @@ struct Busy {
 };
 }
 UnoWifiProvisioningApplication::UnoWifiProvisioningApplication(const DeviceInstanceId& instance,
-    IRandom& random,IClock& clock,IDeviceAccessStore& access,IWifiCredentialSink& wifi,
+    IRandom& random,IClock& clock,IDeviceAccessStore& access,UnoWifiWriteTarget wifi,
     IUnoWifiSetupAdmission& admission)
     :instance_(instance),random_(random),clock_(clock),access_(access),wifi_(wifi),admission_(admission),
     mailbox_(),locator_(),session_(),transcript_(),deviceNonce_(),admin_(),clientNonce_(),profileDigest_(),
@@ -168,6 +168,37 @@ Result UnoWifiProvisioningApplication::handle(ByteView req,MutableByteSpan works
     if(r && live()){++sequence_;response=ByteView(out.data,size);return r;}
     endSession();return r?Result::failure(ErrorCode::StateConflict):r;
 }
+Result UnoWifiProvisioningApplication::prepareReplacement(const WifiNetworkConfig& next) {
+    if (purpose_ != UnoWifiPurpose::ReplaceNetwork || !wifi_.journal_) return Result::success();
+    WifiCredentialStore& store = *wifi_.journal_;
+    const uint32_t generation = store.activeGeneration();
+    // No predecessor on the first generation. Leave exhaustion and exact
+    // retries at UINT32_MAX to the journal's normal commit rules.
+    if (generation <= 1U || generation == UINT32_MAX) return Result::success();
+
+    Result r = validateUnoWifiStationProfile(next);
+    if (r) r = validateWifiWrite();
+    if (!r) return r;
+    WifiCredentialProfile profile;
+    r = store.load(profile);
+    const WifiNetworkConfig active = profile.networkConfig();
+    const bool different = r && !profile.confirmed() &&
+        (active.authentication != next.authentication || active.hidden != next.hidden ||
+         !constantTimeEqual(active.ssid, next.ssid) ||
+         !constantTimeEqual(active.credential, next.credential));
+    clearWifiCredentialProfile(profile);
+    if (!different) return r;
+
+    // A is confirmed and B was selected but never associated. Preserve A
+    // before reusing B's slot. A failed rollback must stop the transaction.
+    r = store.loadPrevious(profile);
+    const bool restore = r && profile.confirmed();
+    clearWifiCredentialProfile(profile);
+    if (!restore) return r;
+    r = validateWifiWrite();
+    return r ? store.rollbackToPrevious() : r;
+}
+
 void UnoWifiProvisioningApplication::poll(){
     if(busy_ || !openedWindow_)return;
     if(!live()){endSession();return;}
@@ -177,7 +208,11 @@ void UnoWifiProvisioningApplication::poll(){
     if(!mailbox_.take(profile))return;
     // Validation failure is terminal as well. No retry and no identity/task write.
     writeAttempted_=true;
-    const Result r=commitInitialCloudWifiOnly(profile,*this,wifi_);
+    Result r=prepareReplacement(profile.networkConfig());
+    // Recheck the physical window and administrator even after a successful
+    // selector rollback. Never confirm a candidate in the setup owner.
+    if(r)r=commitInitialCloudWifiOnly(profile,*this,wifi_.sink_);
+    else clearWifiCredentialProfile(profile);
     writeError_=r.code();mailbox_.finish(r);
 }
 } // namespace blinker
