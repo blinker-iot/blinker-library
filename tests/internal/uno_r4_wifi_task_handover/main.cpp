@@ -109,7 +109,7 @@ void seed(Graph& g, Host& host, bool replace) {
 
 // Use the actual administrative proof application below its secure transport.
 // No claim is made about performing an NN handshake or driving ArduinoBLE.
-void queue(Graph& g, Host& host, bool replace) {
+Result queue(Graph& g, Host& host, bool replace, const WifiNetworkConfig& profile = network("TEST")) {
     g.window = true;
     g.expected = replace ? UnoWifiPurpose::ReplaceNetwork : UnoWifiPurpose::EmptyNetwork;
     uint8_t locator[8] = {1}, transcript[32] = {2}, client[16] = {3};
@@ -119,17 +119,18 @@ void queue(Graph& g, Host& host, bool replace) {
     auto send = [&](uint8_t op, size_t length, size_t expectedSize) {
         req[1] = req[5] = op;
         ByteView reply;
-        CHECK(g.app.handle(ByteView(req, length), MutableByteSpan(workspace, sizeof workspace),
-                           MutableByteSpan(out, sizeof out), reply));
-        CHECK(reply.size == expectedSize && out[1] == (op | 0x80) && out[5] == op);
+        const Result result = g.app.handle(ByteView(req, length), MutableByteSpan(workspace, sizeof workspace),
+                                           MutableByteSpan(out, sizeof out), reply);
+        if (result) CHECK(reply.size == expectedSize && out[1] == (op | 0x80) && out[5] == op);
+        return result;
     };
-    send(1, 6, 90);
+    CHECK(send(1, 6, 90));
     memcpy(hello, out, 90);
     CHECK(!memcmp(hello + 6, g.id.bytes, 16));
     CHECK(g.app.secureSessionReady(ByteView(transcript, 32)));
     req[6] = static_cast<uint8_t>(g.expected);
     memcpy(req + 7, client, 16);
-    send(2, 23, 38);
+    CHECK(send(2, 23, 38));
     UnoWifiProofContext c;
     c.instance = ByteView(g.id.bytes, 16);
     c.session = ByteView(hello + 22, 16);
@@ -146,21 +147,25 @@ void queue(Graph& g, Host& host, bool replace) {
     CHECK(computeUnoWifiAdminProof(host.admin.authenticationSecret(), c, UnoWifiProofRole::Device,
                                   MutableByteSpan(expectedProof, 32)));
     CHECK(!memcmp(out + 6, expectedProof, 32));
-    const auto profile = network("TEST");
     CHECK(unoWifiProfileDigest(profile, MutableByteSpan(req + 6, 32)));
     c.profileDigest = ByteView(req + 6, 32);
     CHECK(computeUnoWifiAdminProof(host.admin.authenticationSecret(), c, UnoWifiProofRole::App,
                                   MutableByteSpan(req + 38, 32)));
-    send(3, 70, 6);
+    CHECK(send(3, 70, 6));
+    const size_t size = 10 + profile.ssid.size + profile.credential.size;
+    CHECK(size <= sizeof req);
     req[6] = static_cast<uint8_t>(profile.authentication);
-    req[7] = 0;
-    req[8] = 4;
-    req[9] = 8;
-    memcpy(req + 10, profile.ssid.data, 4);
-    memcpy(req + 14, profile.credential.data, 8);
-    send(4, 22, 6);
-    send(5, 6, 7);
+    req[7] = profile.hidden ? 1 : 0;
+    req[8] = uint8_t(profile.ssid.size);
+    req[9] = uint8_t(profile.credential.size);
+    memcpy(req + 10, profile.ssid.data, profile.ssid.size);
+    if (profile.credential.size)
+        memcpy(req + 10 + profile.ssid.size, profile.credential.data, profile.credential.size);
+    const Result staged = send(4, size, 6);
+    if (!staged) return staged;
+    CHECK(send(5, 6, 7));
     CHECK(out[6] == static_cast<uint8_t>(InitialCloudWifiOnlyState::Pending) && !g.app.committed());
+    return Result::success();
 }
 
 // Inject one SDK failure after the profile write but before the selector write.
@@ -222,7 +227,7 @@ void run(bool replace, unsigned faultAt, prefs::PutMode mode, bool rotate = fals
         Graph g(host, host, host, host);
         seed(g, host, replace);
         const unsigned before = prefs::state().putCalls;
-        queue(g, host, replace);
+        CHECK(queue(g, host, replace));
         CHECK(before == prefs::state().putCalls);
         if (rotate) {
             auto rotated = host.admin;
@@ -268,9 +273,71 @@ void run(bool replace, unsigned faultAt, prefs::PutMode mode, bool rotate = fals
     }
     checkBoot(host, chosen, identityAndTasks, replace);
 }
+
+// The generic credential codec admits more profiles than WiFiS3 can start.
+// Keep the signed bytes valid and exercise the real owner, journal and reboot.
+bool stationProfile(const WifiNetworkConfig& candidate, bool replace, bool supported) {
+    prefs::reset();
+    Host host;
+    Entries identityAndTasks;
+    bool ok;
+    {
+        Graph g(host, host, host, host);
+        seed(g, host, replace);
+        identityAndTasks = snapshot(false);
+        const auto wifiBefore = snapshot(true);
+        const auto before = prefs::state().putCalls;
+        const Result stage = queue(g, host, replace, candidate);
+        CHECK(prefs::state().putCalls == before);
+        g.app.poll();
+        const auto writes = prefs::state().putCalls - before;
+        CHECK(snapshot(false) == identityAndTasks);
+        ok = supported ? stage && g.app.committed() && writes == 2
+                       : stage.code() == ErrorCode::UnsupportedFeature && !g.app.committed() &&
+                         !g.app.requiresRecovery() && !writes && snapshot(true) == wifiBefore;
+        std::cout << "auth=" << unsigned(candidate.authentication) << " length=" << candidate.credential.size
+                  << " replace=" << replace << " staged=" << stage.ok() << " writes=" << writes << '\n';
+    }
+    if (!supported && replace && ok) checkBoot(host, "OLD", identityAndTasks, true);
+    return ok;
+}
+
+bool fallbackProfile(const WifiNetworkConfig& candidate, bool existing) {
+    prefs::reset();
+    Host host;
+    Graph g(host, host, host, host);
+    seed(g, host, existing);
+    const auto journal = snapshot(true), other = snapshot(false);
+    const auto before = prefs::state().putCalls;
+    const Result result = prepareUnoWifiStoredProfile(g.wifi, candidate);
+    const auto writes = prefs::state().putCalls - before;
+    std::cout << "raw PSK fallback existing=" << existing << " writes=" << writes << '\n';
+    return (existing ? result.ok() : result.code() == ErrorCode::UnsupportedFeature) &&
+           !writes && journal == snapshot(true) && other == snapshot(false);
+}
 }
 
 int main() {
+    bool profilesOk = true;
+    for (bool replace : {false, true}) {
+        auto candidate = network("TEST");
+        for (auto mode : {WifiAuthentication::Wpa3Personal, WifiAuthentication::Wpa2Wpa3Personal}) {
+            candidate.authentication = mode;
+            profilesOk &= stationProfile(candidate, replace, false);
+        }
+        uint8_t hex[64];
+        memset(hex, 'a', sizeof hex);
+        candidate.authentication = WifiAuthentication::Wpa2Personal;
+        candidate.credential = ByteView(hex, sizeof hex);
+        profilesOk &= stationProfile(candidate, replace, false);
+        profilesOk &= fallbackProfile(candidate, replace);
+        candidate.credential = ByteView(hex, 63);
+        profilesOk &= stationProfile(candidate, replace, true);
+        candidate.authentication = WifiAuthentication::Open;
+        candidate.credential = ByteView();
+        profilesOk &= stationProfile(candidate, replace, true);
+    }
+    CHECK(profilesOk);
     run(false, 0, prefs::PutNormally);
     run(true, 0, prefs::PutNormally);
     run(true, 0, prefs::PutNormally, true);

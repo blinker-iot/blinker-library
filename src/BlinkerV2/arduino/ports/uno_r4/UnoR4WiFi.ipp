@@ -1,5 +1,5 @@
 #include <BlinkerV2/core/SecureMemory.h>
-#include <BlinkerV2/provisioning/WifiCredential.h>
+#include <BlinkerV2/provisioning/UnoWifiProfileStartup.h>
 #include <WiFiS3.h>
 #include "UnoR4ModemOwner.h"
 
@@ -23,15 +23,8 @@ inline Result RenesasUnoWifiStation::start(const WifiNetworkConfig& config) {
     if (state_ != WifiStationState::Stopped) {
         return Result::failure(ErrorCode::StateConflict);
     }
-    const Result valid = validateWifiNetworkConfig(config);
+    const Result valid = validateUnoWifiStationProfile(config);
     if (!valid) return valid;
-    if (config.authentication != WifiAuthentication::Open &&
-        config.authentication != WifiAuthentication::Wpa2Personal) {
-        return Result::failure(ErrorCode::UnsupportedFeature);
-    }
-    if (config.credential.size > 63U) {
-        return Result::failure(ErrorCode::UnsupportedFeature);
-    }
 
     char ssid[kWifiSsidMaxSize + 1U] = {};
     char credential[kWifiCredentialMaxSize + 1U] = {};

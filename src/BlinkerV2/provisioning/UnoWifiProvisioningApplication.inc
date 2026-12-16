@@ -1,4 +1,5 @@
 #include "UnoWifiProvisioningApplication.h"
+#include "UnoWifiProfileStartup.h"
 #include "../core/SecureMemory.h"
 #include <string.h>
 
@@ -153,6 +154,7 @@ Result UnoWifiProvisioningApplication::handle(ByteView req,MutableByteSpan works
         if(r && !constantTimeEqual(ByteView(hash,32),ByteView(profileDigest_,32)))
             r=Result::failure(ErrorCode::AuthenticationRequired);
         secureZero(MutableByteSpan(hash,32));
+        if(r)r=validateUnoWifiStationProfile(config);
         if(r)r=validateWifiWrite();
         if(r)r=mailbox_.stage(1U,config);
     }else if(op==5U && req.size==6U && authorized_ && sequence_==4U){
