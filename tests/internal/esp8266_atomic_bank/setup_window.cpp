@@ -38,7 +38,11 @@ enum { LED_BUILTIN, INPUT_PULLUP, OUTPUT, HIGH, LOW, WIFI_OFF, WIFI_AP, WIFI_STA
 enum wl_status_t { WL_NO_SHIELD, WL_IDLE_STATUS, WL_CONNECTED, WL_NO_SSID_AVAIL, WL_CONNECT_FAILED };
 uint32_t millis() { return hw::now; }
 void delay(uint32_t n) { hw::now += n; }
-void pinMode(int, int) {}
+void pinMode(int, int) {
+#ifdef BLINKER_ESP8266_BOOTSTRAP_WINDOW
+    std::abort();
+#endif
+}
 void digitalWrite(int, int) {}
 int digitalRead(int) { return hw::mode == "button" ? HIGH : LOW; }
 void yield() {}
@@ -68,7 +72,10 @@ struct Radio {
     }
     int getMode() const { return state; }
     void macAddress(uint8_t* out) { out[0] = 2; out[5] = 3; }
-    bool softAP(const char*,const char*,int,bool hidden,int limit) {
+    bool softAP(const char* ssid,const char*,int,bool hidden,int limit) {
+#ifdef BLINKER_ESP8266_BOOTSTRAP_WINDOW
+        assert(!strcmp(ssid, "BL8266-000003"));
+#endif
         assert(state == WIFI_OFF && !hidden && limit == 1 && ++hw::starts == 1);
         state = WIFI_AP;
         return true;
@@ -103,8 +110,17 @@ struct Radio {
     void disconnect(bool powerOff) {
         assert(!powerOff && ++hw::stops == 1);
         if (hw::mode == "legacy") hw::legacy = true;
+        if (hw::mode == "changed-bank") hw::flash[0x3f7fff] = 0;
     }
 } WiFi;
+#ifdef BLINKER_ESP8266_BOOTSTRAP_WINDOW
+enum { STATION_IF };
+extern "C" bool wifi_get_macaddr(int, uint8_t* out) {
+    WiFi.macAddress(out);
+    if (hw::mode == "wrong-board") out[5] ^= 1;
+    return true;
+}
+#endif
 
 struct WiFiClient {
     std::string input;
@@ -143,9 +159,15 @@ struct Emulator {
     unsigned getSketchSize() { return 540000; }
     unsigned getChipId() { return 0x123456; }
     bool flashRead(uint32_t address, uint32_t* block, size_t n) {
+#ifdef BLINKER_ESP8266_BOOTSTRAP_WINDOW
+        assert(address >= 0x3f6000 && address + n <= 0x3f8000);
+        memcpy(block, hw::flash.data() + address, n);
+        return true;
+#else
         assert(address >= 0x3fb000 && address + n <= 0x3fc000);
         memset(block, hw::legacy ? 0 : 255, n);
         return true;
+#endif
     }
 } ESP;
 
@@ -186,6 +208,7 @@ const Esp8266AtomicBankLayout layout = {0x3f6000,0x3f7000,0x400000,true,
 struct Selection: Esp8266AtomicBlobBank {
     explicit Selection(Esp8266AtomicBank& raw):Esp8266AtomicBlobBank(raw),raw_(raw){}
     Result requireFreshAdmission() { return raw_.requireFreshAdmission(); }
+    Result admitErasedBankExplicitly() { return raw_.initializeErasedReferenceMedia(); }
     void end() {}
     Esp8266AtomicBank& raw_;
 };
@@ -228,6 +251,9 @@ static blinker::ota::Policy otaPolicy = {"HOSTONLY",1,
      0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07,0x03,0x42,0x00,0x04}};
 bool exclusiveAtomicLayoutApproved(){return true;}
 bool legacyMigrationVerified(const blinker::DeviceInstanceId&){return false;}
+#ifdef BLINKER_ESP8266_BOOTSTRAP_WINDOW
+#include "starter_window.h"
+#else
 #include "../../arduino/Esp8266SetupTasks/Esp8266SetupTasks.ino"
 
 int main(int argc, char** argv) {
@@ -276,3 +302,4 @@ int main(int argc, char** argv) {
     }
     if (!posted) std::cout << "Setup window " << hw::mode << " passed" << std::endl;
 }
+#endif

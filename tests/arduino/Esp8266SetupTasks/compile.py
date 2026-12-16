@@ -43,7 +43,7 @@ def verify_link(directory, atomic=False, objdump=None):
         matches = re.findall(r"(?mi)^\s*0x([0-9a-f]+)\s+(?:PROVIDE \()?" + name + r"\s*=", linked)
         if not matches or any(int(value, 16) != at for value in matches):
             raise RuntimeError(f"Unexpected layout for {name}")
-    required = ["esp8266_setup11SetupWindow3run", "esp8266_setup8Exchange5crypt", "TaskSnapshotBlobStore6commit"]
+    required = ["esp8266_setup11SetupWindow(?:3run|5serve)", "esp8266_setup8Exchange5crypt", "TaskSnapshotBlobStore6commit"]
     if atomic:
         required.extend(["setupAtomicLayoutMatches", "esp8266SelectedAtomicStorage", "stageFirstNetwork",
                          "Esp8266AtomicBank6commit", "SignedReceiver\\S+authorize", "EspUpdate5write"])

@@ -12,7 +12,10 @@ if __name__ == "__main__":
     parser.add_argument("--core", required=True, type=Path)
     parser.add_argument("--app", required=True, type=Path)
     parser.add_argument("--window-core", type=Path, help="Only run the full first-network sketch with this portable host library")
+    parser.add_argument("--starter", action="store_true", help="Use the separate board-bound first-network image")
     args = parser.parse_args()
+    if args.starter and not args.window_core:
+        parser.error("--starter requires --window-core")
     bear = args.core.resolve() / "tools/sdk/ssl/bearssl"
     modules = ("symcipher/aes_ct.c", "symcipher/aes_ct_enc.c", "symcipher/aes_ct_ctr.c",
                "hash/ghash_ctmul32.c", "aead/gcm.c", "codec/dec32be.c", "codec/enc32be.c",
@@ -40,6 +43,10 @@ if __name__ == "__main__":
             host = repo / "tests/internal/esp8266_atomic_bank/setup_window.cpp"
             link = [str(args.window_core.resolve(strict=True))]
             cl.append(f"/I{host.parent}")
+            if args.starter:
+                cl.append("/DBLINKER_ESP8266_BOOTSTRAP_WINDOW=1")
+                for include in ("BoardCommissioning", "SetupAtomicLayout"):
+                    (dest / (include + ".h")).write_text("#pragma once\n")
             # All sketch support is in the isolated host translation unit. No
             # private headers or local board configuration may enter this test.
             for include in ("ESP8266WiFi", "BlinkerWiFi", "BlinkerWiFiOTA", "OtaButton",
@@ -53,9 +60,11 @@ if __name__ == "__main__":
         if not args.window_core:
             subprocess.run(run, cwd=dest, check=True)
         else:
-            for case in ("button", "virgin", "timeout"):
+            gates = ("wrong-board", "tail", "partial", "timeout") if args.starter else ("button", "virgin", "timeout")
+            for case in gates:
                 subprocess.run([str(dest / "host.exe"), case], cwd=dest, check=True, timeout=5)
             for case in ("success", "short", "longer-ssid", "longer-credential",
-                         "wrong-password", "no-ip", "ap-active", "ap-stop", "legacy",
+                         "wrong-password", "no-ip", "ap-active", "ap-stop",
+                         "changed-bank" if args.starter else "legacy",
                          "old-ssid", "old-credential", "config-unreadable", "bad-ip"):
                 subprocess.run([*run, case], cwd=dest, check=True, timeout=20)

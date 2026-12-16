@@ -34,9 +34,29 @@ public:
             if (digitalRead(button) != LOW) return false;
             delay(10);
         }
+        return serve(key, apPassword, candidate, waiting, ESP.getChipId());
+    }
+
+#if defined(BLINKER_ESP8266_BOOTSTRAP_WINDOW) && BLINKER_ESP8266_BOOTSTRAP_WINDOW == 1
+    // Explicit board-bound commissioning image only. Caller verifies empty
+    // independent media first and never calls this on a normal reconnect.
+    bool firstNetwork(const uint8_t (&expected)[6], const uint8_t (&key)[32],
+                      const char (&apPassword)[33], WifiCredentialProfile& candidate) {
+        uint8_t mac[6] = {};
+        if (!wifi_get_macaddr(STATION_IF, mac) || memcmp(mac, expected, 6) ||
+            (mac[0] & 1) || apPassword[32] || strlen(apPassword) != 32) return false;
+        for (size_t i = 0; i < 32; ++i) if (apPassword[i] < 33 || apPassword[i] > 126) return false;
+        const uint32_t suffix = (uint32_t(mac[3]) << 16) | (uint32_t(mac[4]) << 8) | mac[5];
+        return serve(key, apPassword, candidate, [](){}, suffix);
+    }
+#endif
+
+private:
+    bool serve(const uint8_t (&key)[32], const char* apPassword,
+               WifiCredentialProfile& candidate, void (*waiting)(), uint32_t suffix) {
         if (!session_.open(millis(), key)) return false;
         char ssid[24];
-        snprintf(ssid, sizeof(ssid), "BL8266-%06lX", static_cast<unsigned long>(ESP.getChipId()));
+        snprintf(ssid, sizeof(ssid), "BL8266-%06lX", static_cast<unsigned long>(suffix));
         WiFi.persistent(false);
         const IPAddress address(192, 168, 4, 1);
         const bool ready = WiFi.mode(WIFI_OFF) && WiFi.softAP(ssid, apPassword, 1, false, 1) &&
@@ -72,6 +92,7 @@ public:
         return WiFi.mode(WIFI_OFF) && accepted;
     }
 
+public:
     // Never send a candidate to the product's EEPROM journal before proving
     // it works. The AP and the normal Blinker lifecycle are never concurrent.
     static bool verifyStation(const WifiCredentialProfile& candidate) {
@@ -82,12 +103,15 @@ public:
             return false;
         }
         while (WiFi.status() != WL_CONNECTED && uint32_t(millis() - start) < 25000U) delay(50);
-        const IPAddress ip = WiFi.localIP();
-        const bool connected = WiFi.status() == WL_CONNECTED && WiFi.getMode() == WIFI_STA &&
-                               ip[0] != 0 && ip[0] != 127 && ip[0] < 224 &&
-                               matchesStation(candidate);
+        const bool connected = stationMatches(candidate);
         station.stop();
         return connected;
+    }
+
+    static bool stationMatches(const WifiCredentialProfile& candidate) {
+        const IPAddress ip = WiFi.localIP();
+        return WiFi.status() == WL_CONNECTED && WiFi.getMode() == WIFI_STA &&
+               ip[0] != 0 && ip[0] != 127 && ip[0] < 224 && matchesStation(candidate);
     }
 
 private:
