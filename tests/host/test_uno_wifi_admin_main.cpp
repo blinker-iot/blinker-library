@@ -83,9 +83,9 @@ struct Fixture {
     WifiNetworkConfig network(){static const uint8_t s[]={'T','E','S','T'};
         static const uint8_t p[]={'f','i','x','t','u','r','e','8'};WifiNetworkConfig n;
         n.authentication=WifiAuthentication::Wpa2Personal;n.ssid=ByteView(s,4);n.credential=ByteView(p,8);return n;}
-    std::vector<uint8_t> auth(bool mutate=false){auto v=message(3,3,70);
+    std::vector<uint8_t> auth(bool mutate=false, UnoWifiPurpose purpose=UnoWifiPurpose::ReplaceNetwork){auto v=message(3,3,70);
         uint8_t hash[32];(void)unoWifiProfileDigest(network(),MutableByteSpan(hash,32));memcpy(v.data()+6,hash,32);
-        uint8_t client[16];fill(client,16,112);UnoWifiProofContext c;c.purpose=UnoWifiPurpose::ReplaceNetwork;
+        uint8_t client[16];fill(client,16,112);UnoWifiProofContext c;c.purpose=purpose;
         c.instance=ByteView(hello+6,16);c.session=ByteView(hello+22,16);c.locator=ByteView(hello+38,8);
         c.controllerId=ByteView(hello+46,16);c.epoch=get32(hello+62);c.credentialVersion=get32(hello+66);
         c.permissions=get32(hello+70);c.deviceNonce=ByteView(hello+74,16);c.transcript=ByteView(transcript,32);

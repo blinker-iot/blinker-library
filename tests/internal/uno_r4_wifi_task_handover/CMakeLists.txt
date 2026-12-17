@@ -12,3 +12,54 @@ target_include_directories(uno_wifi_task_handover PRIVATE
     ../../host/stubs/renesas_preferences ../../host/support ../arduino/UnoR4WifiTaskHandover ../../../src)
 target_link_libraries(uno_wifi_task_handover PRIVATE "${BLINKER_PORTABLE_CORE}")
 add_test(NAME uno_wifi_task_handover COMMAND uno_wifi_task_handover)
+
+option(BLINKER_UNO_PRODUCT_TESTS "Run the UNO Small product startup tests" OFF)
+if(NOT BLINKER_UNO_PRODUCT_TESTS)
+  return()
+endif()
+
+# The standard host suite defaults to a different Client/transport object
+# layout. Refuse an unknown or incompatible core before touching that ABI.
+get_filename_component(core_dir "${BLINKER_PORTABLE_CORE}" DIRECTORY)
+if(NOT EXISTS "${core_dir}/CMakeCache.txt")
+  get_filename_component(core_dir "${core_dir}" DIRECTORY)
+endif()
+file(STRINGS "${core_dir}/CMakeCache.txt" profile REGEX "^BLINKER_HOST_RESOURCE_PROFILE:STRING=1$")
+file(STRINGS "${core_dir}/CMakeCache.txt" overrides REGEX "^BLINKER_HOST_MAX_(TRANSPORTS|PEER_SESSIONS):STRING=.+")
+if(NOT profile OR overrides)
+  message(FATAL_ERROR "UNO product tests require BLINKER_HOST_RESOURCE_PROFILE=1 without capacity overrides")
+endif()
+set(product_headers stubs ../../host/stubs/renesas_preferences
+    ../../host/stubs/portable_ed25519 ../esp32_product_provision_switch/stubs ../../../src)
+foreach(mode IN ITEMS button legacy manual)
+  set(t uno_wifi_product_${mode})
+  add_executable(${t} button_product.cpp ../../../src/BlinkerV2/implementation/BlinkerUnoR4.cpp)
+  target_compile_features(${t} PRIVATE cxx_std_17)
+  target_compile_definitions(${t} PRIVATE ARDUINO_ARCH_RENESAS_UNO=1 ARDUINO_UNOWIFIR4=1)
+  if(NOT mode STREQUAL "manual")
+    target_compile_definitions(${t} PRIVATE BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER=1 BLINKER_UNO_WIFI_SETUP_BUTTON_PIN=7)
+  endif()
+  if(mode STREQUAL "button")
+    target_compile_definitions(${t} PRIVATE BLINKER_INTERNAL_R4_UNO_BUTTON_FIRST=1)
+  endif()
+  target_include_directories(${t} PRIVATE ${product_headers})
+  target_link_libraries(${t} PRIVATE "${BLINKER_PORTABLE_CORE}")
+  add_test(NAME ${t} COMMAND ${t})
+endforeach()
+
+function(reject name)
+  set(t uno_reject_${name})
+  add_library(${t} OBJECT EXCLUDE_FROM_ALL reject_setup.cpp)
+  target_compile_features(${t} PRIVATE cxx_std_17)
+  target_include_directories(${t} PRIVATE ${product_headers})
+  target_compile_definitions(${t} PRIVATE ARDUINO_ARCH_RENESAS_UNO=1 ARDUINO_UNOWIFIR4=1
+      BLINKER_INTERNAL_R4_UNO_BUTTON_FIRST=1 ${ARGN})
+  add_test(NAME ${t} COMMAND "${CMAKE_COMMAND}"
+      "-DBUILD_DIR=${CMAKE_BINARY_DIR}" "-DCONFIG=$<CONFIG>" "-DTARGET=${t}"
+      "-DEXPECT=UNO button-first setup requires"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/../r4_task_build_contract/expect_failure.cmake")
+endfunction()
+reject(no_button BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER=1)
+reject(no_transport BLINKER_UNO_WIFI_SETUP_BUTTON_PIN=7)
+reject(both BLINKER_UNO_WIFI_SETUP_BUTTON_PIN=7 BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER=1
+    BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN=1)

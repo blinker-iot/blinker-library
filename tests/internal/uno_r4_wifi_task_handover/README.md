@@ -21,11 +21,11 @@ UNO WiFi 和 BLE 产品会沿用已有实例，兼容旧版编号为 6 的有效
 
 ```powershell
 $out = 'build/r24-join'
-cmake -S tests/host -B "$out/core"
+cmake -S tests/host -B "$out/core" -DBLINKER_HOST_RESOURCE_PROFILE=1
 cmake --build "$out/core" --config Release --target blinker_device_v2_core
 $lib = (Resolve-Path "$out/core/Release/blinker_device_v2_core.lib").Path
-cmake -S tests/internal/uno_r4_wifi_task_handover -B "$out/host" "-DBLINKER_PORTABLE_CORE=$lib"
-cmake --build "$out/host" --config Release --target uno_wifi_task_handover
+cmake -S tests/internal/uno_r4_wifi_task_handover -B "$out/host" "-DBLINKER_PORTABLE_CORE=$lib" -DBLINKER_UNO_PRODUCT_TESTS=ON
+cmake --build "$out/host" --config Release
 ctest --test-dir "$out/host" -C Release -V
 ```
 
@@ -46,4 +46,12 @@ arm-none-eabi-nm -S -C "$out/arm/UnoR4WifiTaskHandover.ino.elf" |
 
 标准 Core 只验证上述共用存储组件的 ARM 可链接性。该探针没有受保护 HCI 或 Secure Carrier 接口，也没有手机交互、网络认证、真实任务授权、无线连接或物理断电证据。没有改变受限构建、正式入口或准入条件。
 
-空网络用例直接从未保存网络的存储开始。当前手工 WiFi 发布配置要求在 Sketch 中提供网络。两个内部扩展也会在干净存储上先写入 Sketch 的默认网络，随后按键进入换网流程。空网络用例无法证明在该产品入口能直接发起首次手机配网。
+## 内部按键首配
+
+手工 WiFi 发布配置仍要求 Sketch 提供网络。内部受保护的 UNO R4 WiFi 产品若需要首次从手机接收网络，须在构建中显式启用 `BLINKER_INTERNAL_R4_UNO_BUTTON_FIRST=1`，指定确实已接线的空闲按键 `BLINKER_UNO_WIFI_SETUP_BUTTON_PIN`，并且仅使用一种匹配的内部扩展。可用的扩展为带受保护 HCI 的 `BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN=1` 或带配套桥程序和 Core API v1 的 `BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER=1`。这些宏不能替代所需的 Core、签名配置、传输组件或产品准入。
+
+在此构建里用 `Blinker.begin(deviceKey, "", "", power)` 明确省略预置网络，沿用原设备密钥与业务属性。有效的已选网络仍优先加载。提供非空 SSID 时沿用原有的 Sketch 回退逻辑。只有确认三个网络记录都为空时才会在无网络状态下等待按键。网络记录孤立、损坏或读取失败时不得覆盖。上电时已按住的按钮不会触发窗口，需先松开再长按三秒。
+
+没有管理员记录时，需先由匹配服务签发注册授权，板端用对应签名公钥核验，授权安装完成后才能在同一按键窗口继续配网。已有管理员时也要由匹配原设备身份、授权代次及凭据版本的全权限控制器在安全通道内完成 UNO 双向证明。未保存网络时请求 `EmptyNetwork`，已有网络时请求 `ReplaceNetwork`。配网提交回执只证明存储写入，退出设置后才恢复站点连接。
+
+上面的产品测试需要默认容量的 Small 核心，普通主机套件默认编译 Standard，两种对象布局不可混用。测试通过真实 `Blinker.begin` 检查入口，用 UNO 产品生命周期及 Secure Carrier 执行首配和冷启动。按键、Preferences、WiFiS3 与安全传输桥由主机模拟。空白实例只验证进入注册阶段。另一次启动注入测试管理员后验证双方证明、网络提交、停止和重连。未在板上执行签名注册、实际 HCI 传输、手机操作或物理断电。共用存储用例另行验证四条定时和管理员记录在等待首配与换网时保持不变。既有手工四槽发布配置不变。

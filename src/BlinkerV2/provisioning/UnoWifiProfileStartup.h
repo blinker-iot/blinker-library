@@ -14,6 +14,18 @@ inline Result validateUnoWifiStationProfile(const WifiNetworkConfig& config) {
     return Result::success();
 }
 
+// A genuine empty journal waits for physical setup. Never adopt an orphan or
+// invent a fallback on a read error. The station will load a selected network.
+inline Result prepareUnoWifiButtonFirst(WifiCredentialStore& store) {
+    if (!store.ready()) return Result::failure(ErrorCode::NotConfigured);
+    if (!store.hasActiveProfile()) return store.verifyInitialNetworkEmpty();
+    WifiCredentialProfile current;
+    Result result = store.load(current);
+    if (result) result = validateUnoWifiStationProfile(current.networkConfig());
+    clearWifiCredentialProfile(current);
+    return result;
+}
+
 // Explicit UNO setup profile only. A Sketch fallback must not overwrite the
 // network just committed through the authenticated receiver after cold boot.
 inline Result prepareUnoWifiStoredProfile(WifiCredentialStore& store,const WifiNetworkConfig& fallback){

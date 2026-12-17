@@ -2,6 +2,19 @@
 #define BLINKER_V2_ARDUINO_WIFI_PRODUCT_H
 
 #include "ArduinoRuntime.h"
+#if defined(BLINKER_INTERNAL_R4_UNO_BUTTON_FIRST)
+// Opt in only on the internal UNO product with a real setup button and
+// exactly one authenticated setup transport. Never change manual WiFi.
+#if BLINKER_INTERNAL_R4_UNO_BUTTON_FIRST != 1 || !defined(ARDUINO_ARCH_RENESAS_UNO) || \
+    ARDUINO_ARCH_RENESAS_UNO != 1 || \
+    !defined(ARDUINO_UNOWIFIR4) || ARDUINO_UNOWIFIR4 != 1 || \
+    !defined(BLINKER_UNO_WIFI_SETUP_BUTTON_PIN) || \
+    (defined(BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) && defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)) || \
+    (!(defined(BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) && BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN == 1) && \
+     !(defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER) && BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER == 1))
+#error "UNO button-first setup requires the internal UNO R4 WiFi board, a button and one setup transport"
+#endif
+#endif
 #if (defined(BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) && BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) || (defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER) && BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
 #include <BlinkerV2/provisioning/UnoWifiProfileStartup.h>
 #endif
@@ -276,6 +289,16 @@ public:
             return remember(ErrorCode::AlreadyExists);
         }
 
+#if defined(BLINKER_INTERNAL_R4_UNO_BUTTON_FIRST)
+        // Explicit empty strings mean no Sketch fallback. A missing argument
+        // or a password without an SSID must still fail ordinary validation.
+        if (ssid.data && ssid.empty() && password.data && password.empty()) {
+            const Result key = deviceKey_.configure(deviceKey);
+            if (!key) return remember(key.code());
+            setupConfigured_ = true;
+            return Result::success();
+        }
+#endif
         WifiNetworkConfig network;
         network.ssid = asBytes(ssid);
         network.authentication = password.empty()
@@ -377,7 +400,11 @@ private:
                                          : WifiAuthentication::Wpa2Personal;
             network.credential = ByteView(
                 setupCredential_, setupCredentialSize_);
-#if (defined(BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) && BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) || (defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER) && BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
+#if defined(BLINKER_INTERNAL_R4_UNO_BUTTON_FIRST)
+            WifiCredentialStore& store = stack_.platform().wifiCredentials();
+            result = setupSsidSize_ == 0U ? prepareUnoWifiButtonFirst(store)
+                                           : prepareUnoWifiStoredProfile(store, network);
+#elif (defined(BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) && BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) || (defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER) && BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
             result = prepareUnoWifiStoredProfile(stack_.platform().wifiCredentials(),network);
 #else
             result = stack_.platform().wifiCredentials().commit(network);

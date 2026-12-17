@@ -106,6 +106,13 @@ void seed(Graph& g, Host& host, bool replace) {
         CHECK(g.tasks.mutateVerified(testAuthority(), c, receipt));
     }
     CHECK(g.tasks.count() == 4 && prefs::find("ts0") && prefs::find("ts1"));
+    // The internal button-first entry must neither seed WiFi under these
+    // records nor forget the existing network when awaiting a change.
+    const auto original = snapshot(true);
+    const unsigned writes = prefs::state().putCalls;
+    CHECK(prepareUnoWifiButtonFirst(g.wifi));
+    CHECK(g.wifi.hasActiveProfile() == replace);
+    CHECK(snapshot(true) == original && prefs::state().putCalls == writes);
 }
 
 // Use the actual administrative proof application below its secure transport.
