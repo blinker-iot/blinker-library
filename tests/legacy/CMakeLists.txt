@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.13)
+project(blinker_legacy_tests LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 11)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Optionally link an existing default-profile host archive of the same build.
+# Otherwise build only the portable units from tests/host/CMakeLists.txt.
+# Adding that entire project would register unrelated tests with CTest.
+add_compile_definitions(BLINKER_RESOURCE_PROFILE=2)
+set(BLINKER_LEGACY_CORE "" CACHE FILEPATH "Existing Standard host core archive")
+if(BLINKER_LEGACY_CORE)
+    add_library(blinker_device_v2_core STATIC IMPORTED)
+    set_target_properties(blinker_device_v2_core PROPERTIES IMPORTED_LOCATION "${BLINKER_LEGACY_CORE}")
+else()
+    set(units Api Control Core Identity Model Protocol ProvisioningBle
+        ProvisioningController ProvisioningWifi Runtime Security Transport)
+    list(TRANSFORM units PREPEND "../../src/BlinkerV2/implementation/Blinker")
+    list(TRANSFORM units APPEND ".cpp")
+    add_library(blinker_device_v2_core STATIC ${units})
+    target_include_directories(blinker_device_v2_core PRIVATE ../../src)
+endif()
+add_executable(legacy_runtime test_runtime.cpp)
+target_include_directories(legacy_runtime PRIVATE stubs ../../src)
+target_compile_definitions(legacy_runtime PRIVATE BLINKER_WIFI)
+target_link_libraries(legacy_runtime PRIVATE blinker_device_v2_core)
+if(MSVC)
+    target_compile_options(legacy_runtime PRIVATE /W4 /WX /utf-8)
+else()
+    target_compile_options(legacy_runtime PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+enable_testing()
+add_test(NAME legacy_runtime COMMAND legacy_runtime)

@@ -21,6 +21,8 @@ Core 3.3.11, a matching library-wide profile, the fixed
 its ZIP alone neither initializes tasks nor opens admission. Do not install
 normal and restricted Blinker copies side by side or edit the SDK.
 
+Migrating a WiFi sketch from Blinker 0.4.2? See the [旧版 API 对照表和可选兼容层](docs/LEGACY-API-MAP.zh-CN.md).
+
 ## WiFi QuickStart
 
 ```cpp
