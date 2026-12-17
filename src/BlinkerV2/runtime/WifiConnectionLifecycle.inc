@@ -216,15 +216,14 @@ void WifiConnectionLifecycle::poll() {
         return;
     }
 
-    const uint32_t now = clock_.monotonicMillis();
-
     if (state_ == WifiConnectionState::RetryBackoff) {
-        if (retryDue(now)) (void)startStation();
+        if (retryDue(clock_.monotonicMillis())) (void)startStation();
         return;
     }
 
     station_.poll();
     const WifiStationState stationState = station_.state();
+    const uint32_t now = clock_.monotonicMillis();
 
     if (state_ == WifiConnectionState::ConfirmingCandidate) {
         if (stationState != WifiStationState::Connected) {
@@ -248,6 +247,18 @@ void WifiConnectionLifecycle::poll() {
         return;
     }
 
+    // The final SDK poll can itself cross the join deadline. Apply the
+    // timeout before accepting its result, but never expire an established
+    // link or a durable-confirmation retry that way.
+    if (stationState == WifiStationState::Failed ||
+        connectionTimedOut(now)) {
+        const ErrorCode error = stationState == WifiStationState::Failed
+                                    ? station_.lastError()
+                                    : ErrorCode::NotConnected;
+        (void)handleConnectionFailure(error);
+        return;
+    }
+
     if (stationState == WifiStationState::Connected) {
         if (profile_.confirmed()) {
             lastError_ = ErrorCode::Ok;
@@ -255,15 +266,6 @@ void WifiConnectionLifecycle::poll() {
         } else {
             (void)confirmCandidate();
         }
-        return;
-    }
-
-    if (stationState == WifiStationState::Failed ||
-        connectionTimedOut(now)) {
-        const ErrorCode error = stationState == WifiStationState::Failed
-                                    ? station_.lastError()
-                                    : ErrorCode::NotConnected;
-        (void)handleConnectionFailure(error);
     }
 }
 

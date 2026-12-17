@@ -96,9 +96,9 @@ struct Boot {
 };
 
 #if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
-enum class Replacement { Failed, ColdTimeout, Confirmed, NoConfirmedPrior, DamagedPrior, WriteFailed };
+enum class Replacement { Failed, ColdTimeout, ColdRecheck, Confirmed, NoConfirmedPrior, DamagedPrior, WriteFailed };
 
-int replaceNetwork(Replacement test) {
+int replaceNetwork(Replacement test, uint32_t lastCheckMs = 0U) {
     prefs::reset();
     WiFi.reset();
     {
@@ -168,7 +168,8 @@ int replaceNetwork(Replacement test) {
             b.tick();
             CHECK(b.lifecycle.status().networkReady && WiFi.ssidCalls == reads);
         }
-        if (test != Replacement::ColdTimeout && test != Replacement::DamagedPrior) {
+        if (test != Replacement::ColdTimeout && test != Replacement::ColdRecheck &&
+            test != Replacement::DamagedPrior) {
             const unsigned writes = prefs::state().putCalls;
             if (test == Replacement::WriteFailed) prefs::failNext(prefs::RejectNextPut);
             WiFi.statusResult = WL_CONNECT_FAILED;
@@ -200,9 +201,31 @@ int replaceNetwork(Replacement test) {
         prefs::reboot();
     }
     const unsigned writes = prefs::state().putCalls;
+    if (test == Replacement::ColdRecheck) prefs::state().nowMillis = UINT32_MAX - 15000U;
     Boot b;
     CHECK(b.start("OTHER", "password"));
     CHECK(!strcmp(WiFi.lastSsid, test == Replacement::Failed ? "OLD" : "TEST"));
+    if (test == Replacement::ColdRecheck) {
+        // Start and match the requested SSID inside the join window. Only
+        // the final connected result can reach the deadline, across wrap.
+        WiFi.statusResult = WL_CONNECTED;
+        b.tick(29997U);
+        b.tick(1U);
+        CHECK(WiFi.ssidCalls == 1 && !b.lifecycle.status().networkReady);
+        CHECK(prefs::state().putCalls == writes);
+        b.tick(lastCheckMs - 29998U);
+        const bool onTime = lastCheckMs < 30000U;
+        if (b.lifecycle.status().networkReady != onTime) {
+            fprintf(stderr, "Final association at %lu ms: networkReady=%d\n",
+                    static_cast<unsigned long>(lastCheckMs), int(!onTime));
+        }
+        CHECK(b.lifecycle.status().networkReady == onTime);
+        CHECK(WiFi.beginCalls == (onTime ? 1U : 2U));
+        CHECK(!strcmp(WiFi.lastSsid, onTime ? "TEST" : "OLD"));
+        CHECK(prefs::state().putCalls == writes + 1);
+        if (!onTime) CHECK(b.finishJoin() == 0);
+        return 0;
+    }
     if (test == Replacement::ColdTimeout || test == Replacement::DamagedPrior) {
         if (test == Replacement::ColdTimeout) {
             WiFi.statusResult = WL_CONNECTED;
@@ -364,6 +387,9 @@ int main() {
     for (Replacement test : {Replacement::Failed, Replacement::ColdTimeout, Replacement::Confirmed,
                              Replacement::NoConfirmedPrior, Replacement::DamagedPrior, Replacement::WriteFailed}) {
         CHECK(replaceNetwork(test) == 0);
+    }
+    for (uint32_t ms : {29999U, 30000U, 30001U}) {
+        CHECK(replaceNetwork(Replacement::ColdRecheck, ms) == 0);
     }
     puts("Authorized replacement recovers only the previous confirmed network.");
 #else

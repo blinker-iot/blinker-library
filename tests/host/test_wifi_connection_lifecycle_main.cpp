@@ -126,7 +126,10 @@ public:
         return blinker::Result::success();
     }
 
-    void poll() override { ++pollCalls; }
+    void poll() override {
+        ++pollCalls;
+        if (pollClock) pollClock->advance(pollDurationMs);
+    }
     blinker::WifiStationState state() const override { return stateValue; }
     blinker::ErrorCode lastError() const override { return errorValue; }
 
@@ -153,6 +156,8 @@ public:
     uint32_t startCalls;
     uint32_t stopCalls;
     uint32_t pollCalls;
+    FakeClock* pollClock = nullptr;
+    uint32_t pollDurationMs = 0U;
     uint8_t ssid[32];
     size_t ssidLength;
 };
@@ -364,6 +369,63 @@ void testManualCandidateRetriesWithoutRollbackOrWrites(
     CHECK_EQ(generation, fixture.credentials.activeGeneration());
 }
 
+void testJoinDeadlineIncludesStationPoll() {
+    using blinker::WifiCandidateFailurePolicy;
+    using blinker::WifiConnectionState;
+    for (WifiCandidateFailurePolicy policy : {WifiCandidateFailurePolicy::Retry,
+                                             WifiCandidateFailurePolicy::Rollback,
+                                             WifiCandidateFailurePolicy::Stop}) {
+        Fixture fixture(policy);
+        fixture.clock.now = UINT32_MAX - 45U;
+        CHECK_TRUE(fixture.lifecycle.start());
+        CHECK_TRUE(fixture.credentials.commit(network("home", "home-pass")));
+        fixture.lifecycle.poll();
+        const uint32_t before = writes(fixture);
+        fixture.clock.advance(98U);
+        fixture.station.pollClock = &fixture.clock;
+        fixture.station.pollDurationMs = 2U;
+        fixture.station.connect();
+        fixture.lifecycle.poll();
+        CHECK_TRUE(!fixture.lifecycle.online());
+        CHECK_EQ(before, writes(fixture));
+        CHECK_EQ(policy == WifiCandidateFailurePolicy::Retry ? WifiConnectionState::RetryBackoff :
+                 policy == WifiCandidateFailurePolicy::Stop ? WifiConnectionState::Fault :
+                 WifiConnectionState::CandidateRejected, fixture.lifecycle.state());
+    }
+}
+
+void testJoinDeadlineDoesNotExpireAnEstablishedLink() {
+    Fixture fixture;
+    CHECK_TRUE(fixture.lifecycle.start());
+    CHECK_TRUE(fixture.credentials.commit(network("home", "home-pass")));
+    fixture.lifecycle.poll();
+    fixture.clock.advance(98U);
+    fixture.station.pollClock = &fixture.clock;
+    fixture.station.pollDurationMs = 1U;
+    fixture.slot0.replaceError = blinker::ErrorCode::InternalError;
+    fixture.station.connect();
+    fixture.lifecycle.poll();
+    CHECK_EQ(blinker::WifiConnectionState::ConfirmingCandidate, fixture.lifecycle.state());
+    fixture.clock.advance(100U);
+    fixture.lifecycle.poll();
+    CHECK_TRUE(fixture.lifecycle.online());
+    fixture.clock.advance(100U);
+    fixture.lifecycle.poll();
+    CHECK_TRUE(fixture.lifecycle.online());
+
+    // A confirmed profile still has a fresh deadline on every reconnect.
+    const uint32_t before = writes(fixture);
+    fixture.station.fail(blinker::ErrorCode::NotConnected);
+    fixture.lifecycle.poll();
+    fixture.clock.advance(20U);
+    fixture.lifecycle.poll();
+    fixture.clock.advance(99U);
+    fixture.station.connect();
+    fixture.lifecycle.poll();
+    CHECK_EQ(blinker::WifiConnectionState::RetryBackoff, fixture.lifecycle.state());
+    CHECK_EQ(before, writes(fixture));
+}
+
 void testManualNewGenerationAndPolicyAdmission() {
     Fixture fixture(blinker::WifiCandidateFailurePolicy::Retry);
     CHECK_EQ(blinker::ErrorCode::InvalidArgument,
@@ -419,6 +481,8 @@ int main() {
     testCandidateFailureRollsBackOnlyToConfirmed();
     testFirstCandidateFailureNeedsProvisioning();
     testConfirmationFailureGatesNetworkUntilDurable();
+    testJoinDeadlineIncludesStationPoll();
+    testJoinDeadlineDoesNotExpireAnEstablishedLink();
     testManualCandidateRetriesWithoutRollbackOrWrites(false, false);
     testManualCandidateRetriesWithoutRollbackOrWrites(true, false);
     testManualCandidateRetriesWithoutRollbackOrWrites(false, true);
