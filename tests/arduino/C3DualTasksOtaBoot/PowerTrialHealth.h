@@ -1,7 +1,7 @@
 #pragma once
 #include <BlinkerEsp32OtaBoot.h>
 
-// Reference policy for this C3 fixture only. Cloud and timer readiness are
+// Reference policy for the C3 and S3 fixtures. Cloud and timer readiness are
 // mandatory for this trial; an offline-first product needs different checks.
 class PowerTrialHealth {
 public:

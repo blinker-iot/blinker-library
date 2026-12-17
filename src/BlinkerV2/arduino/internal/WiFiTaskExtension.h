@@ -50,6 +50,13 @@ protected:
     void setTaskReady(bool ready) { lifecycle_.setTaskReady(ready); }
     // Shared original adapter: local and cloud must never own separate sessions/stores.
     bool taskManagementReady() const { TaskAuthorityBinding root; return lifecycle_.managementReady() && authority_.root(root).ok(); }
+    // A loaded module can be recovering, awaiting another owner, or retired.
+    // None of those states establishes a usable timer service at trial boot.
+    bool taskExecutionReady() {
+        const TaskEngineState state = tasks_.engine().state();
+        return (state == TaskEngineState::Empty || state == TaskEngineState::Ready) &&
+               !taskStorageFailed() && taskManagementReady();
+    }
     TaskCommandAdapter& taskCommandAdapter() { return adapter_; }
     TaskRootSources& rootSources() { return roots_; }
     bool initialCloudKeyCommitActive() const { return tasks_.initialCloudKeyCommitActive(); }

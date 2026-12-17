@@ -74,6 +74,8 @@ add_executable(network_maintenance_without_ble_tasks network_maintenance_secure.
 target_link_libraries(network_maintenance_without_ble_tasks PRIVATE maintenance_portable)
 target_include_directories(network_maintenance_without_ble_tasks PRIVATE "../esp32_normal_ble_tasks/stubs" stubs "${REPO}/tests/host/stubs" "${REPO}/tests/host/support")
 target_compile_definitions(network_maintenance_without_ble_tasks PRIVATE $<TARGET_PROPERTY:network_maintenance_direct,COMPILE_DEFINITIONS>)
+add_test(NAME actual_network_secure_task_damaged COMMAND network_maintenance_secure task-damaged)
+add_test(NAME actual_network_secure_task_health COMMAND network_maintenance_secure task-health)
 foreach(profile secure without_ble_tasks)
  foreach(case limited replay reconnect blocked expired rotated revoked handoff preserve foreign)
   add_test(NAME actual_network_${profile}_${case} COMMAND network_maintenance_${profile} ${case})

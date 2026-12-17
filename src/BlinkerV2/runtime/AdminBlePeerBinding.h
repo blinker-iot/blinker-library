@@ -24,9 +24,12 @@ public:
  explicit AdminBleCurrentAuthority(const DeviceInstanceId& actual):actual_(actual){}
  void invalidate(){valid_=false;}
  void publish(const DeviceAccessAdminSelector& selector,uint32_t version,uint32_t root){published_=actual_;selector_=selector;version_=version;root_=root;uint8_t instanceBits=0,controllerBits=0;for(size_t i=0;i<16;++i){instanceBits|=actual_.bytes[i];controllerBits|=selector.controllerId[i];}valid_=root && version && selector.accessEpoch && instanceBits && controllerBits;}
+ bool current(uint32_t root) const {
+ return valid_ && root==root_ && constantTimeEqual(ByteView(actual_.bytes,16),ByteView(published_.bytes,16));
+ }
  bool matches(const AdminBlePeerBinding& p,uint32_t root) const override {
- return valid_ && root==root_ && p.epoch==selector_.accessEpoch && p.version==version_ && p.permissions==15 &&
- constantTimeEqual(ByteView(actual_.bytes,16),ByteView(published_.bytes,16)) && constantTimeEqual(ByteView(p.controllerId,16),ByteView(selector_.controllerId,16));
+ return current(root) && p.epoch==selector_.accessEpoch && p.version==version_ && p.permissions==15 &&
+ constantTimeEqual(ByteView(p.controllerId,16),ByteView(selector_.controllerId,16));
  }
 };
 class AdminBlePeerController final : public security::IDirectSecureSessionController {

@@ -101,6 +101,10 @@ void check(const std::string& scenario) {
     seed();
     if (scenario == "preserve") seedOwnedTask();
     if (scenario == "foreign") seedPreservedTask();
+    if (scenario == "task-damaged") {
+        seedOwnedTask();
+        hw::blobs.at("bl_v2_tasks").back() ^= 1;
+    }
     Fixture f;
     const auto baseline = hw::blobs;
     if (scenario == "preserve") CHECK(!baseline.at("bl_v2_tasks").empty());
@@ -108,6 +112,38 @@ void check(const std::string& scenario) {
     const auto verify = [&] {
         CHECK(hw::overlaps == 0 && hw::blobs == baseline && hw::writes == writes && hw::clears == clears);
     };
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    auto& taskService = f.native.extension();
+    // A limited peer coexists with the original full owner. Service health
+    // belongs to that owner; the limited connection is still denied below.
+    if (scenario == "task-damaged") {
+        CHECK(!taskService.taskServiceReady());
+        f.poll(2);
+        CHECK(!taskService.taskServiceReady());
+        verify();
+        return;
+    }
+    CHECK(taskService.taskServiceReady() == (scenario != "foreign"));
+    if (scenario == "task-health") {
+        CHECK(taskService.enterMaintenance());
+        CHECK(!taskService.taskServiceReady());
+        taskService.leaveMaintenance();
+        CHECK(taskService.taskServiceReady());
+        CHECK(taskService.beginDeviceAccessChange());
+        CHECK(!taskService.taskServiceReady());
+        taskService.endDeviceAccessChange(Result::success());
+        CHECK(!taskService.taskServiceReady()); // Must not refresh the dirty root.
+        CHECK(!taskService.taskServiceReady());
+        f.poll(2);
+        CHECK(taskService.taskServiceReady());
+        CHECK(taskService.beginDeviceAccessChange());
+        taskService.endDeviceAccessChange(Result::failure(ErrorCode::StateConflict));
+        f.poll(2);
+        CHECK(!taskService.taskServiceReady());
+        verify();
+        return;
+    }
+#endif
     CHECK(!(f.hello(features) & bbp2::FeatureNetworkMaintenance));
     f.authenticate();
     CHECK(!Esp32NimBleLink::instance->session.authenticated);
@@ -220,6 +256,9 @@ void check(const std::string& scenario) {
     CHECK(nativeStep(f, requestBody(1, 0, 10))[2] == 1);
     f.poll(6);
     CHECK(hw::starts == 2 && hw::schemes.back() == 0);
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    CHECK(!taskService.taskServiceReady()); // Neither radio handoff proves restoration.
+#endif
     reconnect();
     CHECK(nativeStep(f, requestBody(2, 0, 10))[2] == 3);
     verify();

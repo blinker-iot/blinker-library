@@ -74,6 +74,8 @@ def build():
     sketch.mkdir()
     for name in (HERE.name + '.ino', 'BootPolicy.cpp', 'NvsPreservation.cpp', 'partitions.csv'):
         (sketch / name).write_bytes((HERE / name).read_bytes())
+    health = HERE.parent / 'C3DualTasksOtaBoot' / 'PowerTrialHealth.h'
+    (sketch / health.name).write_bytes(health.read_bytes())
     (sketch / 'LocalOtaPolicy.h').write_bytes(sys.stdin.buffer.read())
     digests = stage(opts.profile, src)
     defs = ' '.join('-DBLINKER_' + flag for flag in FLAGS)

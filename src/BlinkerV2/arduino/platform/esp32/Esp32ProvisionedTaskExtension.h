@@ -47,6 +47,17 @@ public:
     }
 #if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
     AdminBleCurrentAuthority& adminBleAuthority() { return adminAuthority_; }
+    // Read-only observation from the cooperative product loop after run().
+    // Never refresh credentials, open task storage or consume a dirty mark.
+    // This is a readiness signal only, not authority to dispatch a command.
+    bool taskServiceReady() {
+        if (!gate_.enterOwner()) return false;
+        const bool ready = active_ && !initialKeyArmed_ && !initialKeyFailed_ &&
+            !gate_.uncertain() && adminAuthority_.current(this->taskCommandAdapter().rootGeneration()) &&
+            this->taskExecutionReady();
+        gate_.leaveOwner();
+        return ready;
+    }
     TaskCommandAdapter& adminBleTaskAdapter() { return this->taskCommandAdapter(); }
 #endif
 #if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
