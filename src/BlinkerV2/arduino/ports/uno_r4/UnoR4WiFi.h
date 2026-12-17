@@ -6,6 +6,11 @@
 #endif
 
 #include <BlinkerV2/interface/IWifiStation.h>
+#include <BlinkerV2/provisioning/WifiCredential.h>
+
+#if (defined(BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) && BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) || (defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER) && BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
+#define BLINKER_UNO_R4_CHECK_ASSOCIATION 1
+#endif
 
 namespace blinker {
 
@@ -24,10 +29,17 @@ private:
 
     WifiStationState state_;
     ErrorCode lastError_;
+#if defined(BLINKER_UNO_R4_CHECK_ASSOCIATION)
+    enum class Check : uint8_t { Status, Ssid, Recheck };
+    Check check_ = Check::Status;
+    char pendingSsid_[kWifiSsidMaxSize + 1U] = {};
+    void clearAssociation();
+#endif
 };
 
 } // namespace blinker
 
 #include "UnoR4WiFi.ipp"
+#undef BLINKER_UNO_R4_CHECK_ASSOCIATION
 
 #endif

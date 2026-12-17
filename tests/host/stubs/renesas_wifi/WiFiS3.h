@@ -42,6 +42,10 @@ public:
     }
 
     uint8_t status() { ++statusCalls; return static_cast<uint8_t>(statusResult); }
+    const char* SSID() {
+        ++ssidCalls;
+        return associatedSsid ? associatedSsid : lastSsid;
+    }
     void setTimeout(unsigned long timeout) { timeoutValue = timeout; }
 
     int disconnect() {
@@ -57,6 +61,8 @@ public:
     unsigned long timeoutValue;
     unsigned int beginCalls;
     unsigned int statusCalls;
+    unsigned int ssidCalls = 0;
+    const char* associatedSsid = nullptr;
     unsigned int disconnectCalls;
     bool openBegin;
     char lastSsid[33];

@@ -42,6 +42,28 @@ struct Boot {
         prefs::state().nowMillis += elapsed;
         lifecycle.poll(5000);
     }
+    int finishJoin() {
+        WiFi.statusResult = WL_CONNECTED;
+        const unsigned reads = WiFi.ssidCalls;
+#if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
+        const unsigned statuses = WiFi.statusCalls;
+        const unsigned writes = prefs::state().putCalls;
+        tick();
+        CHECK(WiFi.statusCalls == statuses + 1 && WiFi.ssidCalls == reads);
+        CHECK(!lifecycle.status().networkReady && prefs::state().putCalls == writes);
+        tick();
+        CHECK(WiFi.statusCalls == statuses + 1 && WiFi.ssidCalls == reads + 1);
+        CHECK(!lifecycle.status().networkReady && prefs::state().putCalls == writes);
+#endif
+        tick();
+        CHECK(lifecycle.status().networkReady);
+#if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
+        CHECK(WiFi.statusCalls == statuses + 2 && WiFi.ssidCalls == reads + 1);
+#else
+        CHECK(WiFi.ssidCalls == reads);
+#endif
+        return 0;
+    }
 #if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
     bool press(Bridge& bridge) {
         modem.bridge = &bridge;
@@ -83,9 +105,7 @@ int replaceNetwork(Replacement test) {
         Boot b;
         CHECK(b.start("OLD", "password"));
         if (test != Replacement::NoConfirmedPrior) {
-            WiFi.statusResult = WL_CONNECTED;
-            b.tick();
-            CHECK(b.lifecycle.status().networkReady);
+            CHECK(b.finishJoin() == 0);
         }
     }
     prefs::reboot();
@@ -123,9 +143,30 @@ int replaceNetwork(Replacement test) {
         CHECK(WiFi.beginCalls == 2 && !strcmp(WiFi.lastSsid, "TEST"));
         CHECK(!b.lifecycle.status().networkReady);
         if (test == Replacement::Confirmed) {
+            // The modem can still report its old association, or no SSID,
+            // after the zero-wait begin. Neither confirms a new profile.
+            const unsigned writes = prefs::state().putCalls;
             WiFi.statusResult = WL_CONNECTED;
+            for (const char* ssid : {"OLD", "", "TEST-2", "TES", "test"}) {
+                WiFi.associatedSsid = ssid;
+                b.tick(1000);
+                b.tick();
+                CHECK(!b.lifecycle.status().networkReady);
+                CHECK(prefs::state().putCalls == writes);
+                CHECK(WiFi.beginCalls == 2);
+            }
+            WiFi.associatedSsid = "TEST";
+            // A match is insufficient if the association then disappears.
             b.tick();
-            CHECK(b.lifecycle.status().networkReady);
+            b.tick();
+            WiFi.statusResult = WL_IDLE_STATUS;
+            b.tick();
+            CHECK(!b.lifecycle.status().networkReady && prefs::state().putCalls == writes);
+            CHECK(b.finishJoin() == 0);
+            CHECK(b.lifecycle.status().networkReady && prefs::state().putCalls == writes + 1);
+            const unsigned reads = WiFi.ssidCalls;
+            b.tick();
+            CHECK(b.lifecycle.status().networkReady && WiFi.ssidCalls == reads);
         }
         if (test != Replacement::ColdTimeout && test != Replacement::DamagedPrior) {
             const unsigned writes = prefs::state().putCalls;
@@ -163,18 +204,24 @@ int replaceNetwork(Replacement test) {
     CHECK(b.start("OTHER", "password"));
     CHECK(!strcmp(WiFi.lastSsid, test == Replacement::Failed ? "OLD" : "TEST"));
     if (test == Replacement::ColdTimeout || test == Replacement::DamagedPrior) {
+        if (test == Replacement::ColdTimeout) {
+            WiFi.statusResult = WL_CONNECTED;
+            WiFi.associatedSsid = "OLD";
+            b.tick();
+            b.tick();
+        }
         b.tick(29999);
-        CHECK(WiFi.beginCalls == 1);
+        CHECK(WiFi.beginCalls == 1 && !b.lifecycle.status().networkReady);
+        CHECK(prefs::state().putCalls == writes);
         b.tick(1);
+        WiFi.statusResult = WL_IDLE_STATUS;
         b.tick(5000);
         const bool restore = test == Replacement::ColdTimeout;
         CHECK(WiFi.beginCalls == 2 && !strcmp(WiFi.lastSsid, restore ? "OLD" : "TEST"));
         CHECK(prefs::state().putCalls == writes + (restore ? 1U : 0U));
     }
     CHECK(!b.lifecycle.status().networkReady);
-    WiFi.statusResult = WL_CONNECTED;
-    b.tick();
-    CHECK(b.lifecycle.status().networkReady);
+    CHECK(b.finishJoin() == 0);
     return 0;
 }
 #endif
@@ -256,9 +303,7 @@ int main() {
         b.tick(5000);
         CHECK(WiFi.beginCalls == 2 && !strcmp(WiFi.lastSsid, "TEST"));
         CHECK(!b.lifecycle.status().networkReady && prefs::state().putCalls == before + 2);
-        WiFi.statusResult = WL_CONNECTED;
-        b.tick();
-        CHECK(b.lifecycle.status().networkReady);
+        CHECK(b.finishJoin() == 0);
         puts("Admin EmptyNetwork committed after authorization. First station start after carrier close.");
     }
     prefs::reboot();
@@ -314,9 +359,7 @@ int main() {
     prefs::reset();
     { Boot b; CHECK(b.start("OLD", "password"));
       CHECK(WiFi.beginCalls == 1 && !strcmp(WiFi.lastSsid, "OLD"));
-      WiFi.statusResult = WL_CONNECTED;
-      b.tick();
-      CHECK(b.lifecycle.status().networkReady); }
+      CHECK(b.finishJoin() == 0); }
 #if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
     for (Replacement test : {Replacement::Failed, Replacement::ColdTimeout, Replacement::Confirmed,
                              Replacement::NoConfirmedPrior, Replacement::DamagedPrior, Replacement::WriteFailed}) {
