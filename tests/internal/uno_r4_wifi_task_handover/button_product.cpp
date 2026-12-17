@@ -42,7 +42,7 @@ struct Boot {
         prefs::state().nowMillis += elapsed;
         lifecycle.poll(5000);
     }
-#if defined(BLINKER_INTERNAL_R4_UNO_BUTTON_FIRST)
+#if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
     bool press(Bridge& bridge) {
         modem.bridge = &bridge;
         buttonLevel = LOW;
@@ -72,6 +72,112 @@ struct Boot {
 #endif
     }
 };
+
+#if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
+enum class Replacement { Failed, ColdTimeout, Confirmed, NoConfirmedPrior, DamagedPrior, WriteFailed };
+
+int replaceNetwork(Replacement test) {
+    prefs::reset();
+    WiFi.reset();
+    {
+        Boot b;
+        CHECK(b.start("OLD", "password"));
+        if (test != Replacement::NoConfirmedPrior) {
+            WiFi.statusResult = WL_CONNECTED;
+            b.tick();
+            CHECK(b.lifecycle.status().networkReady);
+        }
+    }
+    prefs::reboot();
+    Fixture phone;
+    {
+        RenesasUnoPreferencesBlobBank bank(RenesasUnoStorageConfig::product());
+        CHECK(bank.begin());
+        DeviceAccessStore access(bank.deviceAccessBlob());
+        CHECK(access.bootstrapAccess(7, phone.admin));
+        bank.end();
+    }
+    prefs::reboot();
+    WiFi.reset();
+    {
+        Bridge bridge;
+        Boot b;
+        CHECK(b.start("OTHER", "password") && !strcmp(WiFi.lastSsid, "OLD"));
+        CHECK(b.press(bridge) && bridge.mode == Mode::AdminWifi);
+        const unsigned before = prefs::state().putCalls;
+        CHECK(b.send(bridge, Fixture::message(1,1), Kind::InitiatorHandshake));
+        CHECK(bridge.output.size() == sizeof(phone.hello));
+        memcpy(phone.hello, bridge.output.data(), sizeof(phone.hello));
+        auto challenge = Fixture::message(2,2,23);
+        challenge[6] = static_cast<uint8_t>(UnoWifiPurpose::ReplaceNetwork);
+        fill(challenge.data()+7,16,112);
+        CHECK(b.send(bridge, challenge));
+        CHECK(b.send(bridge, phone.auth(false, UnoWifiPurpose::ReplaceNetwork)));
+        CHECK(b.send(bridge, phone.stage()) && prefs::state().putCalls == before);
+        CHECK(b.send(bridge, Fixture::message(5,5)));
+        CHECK(b.send(bridge, Fixture::message(6,6)) && bridge.output.size() == 8 && bridge.output[6] == 4);
+        CHECK(b.product.extension().wifiCommitObserved() && prefs::state().putCalls == before + 2);
+        CHECK(WiFi.beginCalls == 1);
+        b.tick(60000);
+        CHECK(bridge.state == State::Closed && !b.product.extension().requiresRecovery());
+        CHECK(WiFi.beginCalls == 2 && !strcmp(WiFi.lastSsid, "TEST"));
+        CHECK(!b.lifecycle.status().networkReady);
+        if (test == Replacement::Confirmed) {
+            WiFi.statusResult = WL_CONNECTED;
+            b.tick();
+            CHECK(b.lifecycle.status().networkReady);
+        }
+        if (test != Replacement::ColdTimeout && test != Replacement::DamagedPrior) {
+            const unsigned writes = prefs::state().putCalls;
+            if (test == Replacement::WriteFailed) prefs::failNext(prefs::RejectNextPut);
+            WiFi.statusResult = WL_CONNECT_FAILED;
+            b.tick();
+            CHECK(!b.lifecycle.status().networkReady);
+            b.tick(5000);
+            if (test == Replacement::WriteFailed) {
+                CHECK(WiFi.beginCalls == 2 && !b.lifecycle.status().networkReady);
+                CHECK(prefs::state().putCalls == writes + 1);
+            } else {
+                const bool restore = test == Replacement::Failed;
+                CHECK(!strcmp(WiFi.lastSsid, restore ? "OLD" : "TEST"));
+                CHECK(WiFi.beginCalls == 3);
+                b.tick();
+                b.tick(5000);
+                CHECK(WiFi.beginCalls == 4 && !strcmp(WiFi.lastSsid, restore ? "OLD" : "TEST"));
+                CHECK(prefs::state().putCalls == writes + (restore ? 1U : 0U));
+            }
+        }
+    }
+    prefs::reboot();
+    WiFi.reset();
+    if (test == Replacement::DamagedPrior) {
+        RenesasUnoPreferencesBlobBank bank(RenesasUnoStorageConfig::product());
+        CHECK(bank.begin());
+        const uint8_t invalid[] = {1, 2, 3};
+        CHECK(bank.wifiSlot0Blob().replace(ByteView(invalid, sizeof invalid)));
+        bank.end();
+        prefs::reboot();
+    }
+    const unsigned writes = prefs::state().putCalls;
+    Boot b;
+    CHECK(b.start("OTHER", "password"));
+    CHECK(!strcmp(WiFi.lastSsid, test == Replacement::Failed ? "OLD" : "TEST"));
+    if (test == Replacement::ColdTimeout || test == Replacement::DamagedPrior) {
+        b.tick(29999);
+        CHECK(WiFi.beginCalls == 1);
+        b.tick(1);
+        b.tick(5000);
+        const bool restore = test == Replacement::ColdTimeout;
+        CHECK(WiFi.beginCalls == 2 && !strcmp(WiFi.lastSsid, restore ? "OLD" : "TEST"));
+        CHECK(prefs::state().putCalls == writes + (restore ? 1U : 0U));
+    }
+    CHECK(!b.lifecycle.status().networkReady);
+    WiFi.statusResult = WL_CONNECTED;
+    b.tick();
+    CHECK(b.lifecycle.status().networkReady);
+    return 0;
+}
+#endif
 }
 
 int main() {
@@ -145,6 +251,11 @@ int main() {
         b.tick(60000);
         CHECK(bridge.state == State::Closed && !b.product.extension().requiresRecovery());
         CHECK(WiFi.beginCalls == 1 && !strcmp(WiFi.lastSsid, "TEST"));
+        WiFi.statusResult = WL_CONNECT_FAILED;
+        b.tick();
+        b.tick(5000);
+        CHECK(WiFi.beginCalls == 2 && !strcmp(WiFi.lastSsid, "TEST"));
+        CHECK(!b.lifecycle.status().networkReady && prefs::state().putCalls == before + 2);
         WiFi.statusResult = WL_CONNECTED;
         b.tick();
         CHECK(b.lifecycle.status().networkReady);
@@ -202,7 +313,30 @@ int main() {
 #endif
     prefs::reset();
     { Boot b; CHECK(b.start("OLD", "password"));
-      CHECK(WiFi.beginCalls == 1 && !strcmp(WiFi.lastSsid, "OLD")); }
+      CHECK(WiFi.beginCalls == 1 && !strcmp(WiFi.lastSsid, "OLD"));
+      WiFi.statusResult = WL_CONNECTED;
+      b.tick();
+      CHECK(b.lifecycle.status().networkReady); }
+#if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
+    for (Replacement test : {Replacement::Failed, Replacement::ColdTimeout, Replacement::Confirmed,
+                             Replacement::NoConfirmedPrior, Replacement::DamagedPrior, Replacement::WriteFailed}) {
+        CHECK(replaceNetwork(test) == 0);
+    }
+    puts("Authorized replacement recovers only the previous confirmed network.");
+#else
+    prefs::reboot();
+    WiFi.reset();
+    {
+        Boot b;
+        CHECK(b.start("NEW", "password"));
+        const unsigned writes = prefs::state().putCalls;
+        WiFi.statusResult = WL_CONNECT_FAILED;
+        b.tick();
+        b.tick(5000);
+        CHECK(WiFi.beginCalls == 2 && !strcmp(WiFi.lastSsid, "NEW"));
+        CHECK(!b.lifecycle.status().networkReady && prefs::state().putCalls == writes);
+    }
+#endif
 #if defined(BLINKER_INTERNAL_R4_UNO_BUTTON_FIRST)
     prefs::reset();
     WiFi.reset();

@@ -346,6 +346,30 @@ public:
     Extension& extension() { return extension_; }
 
     Result start() override {
+#if (defined(BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) && BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN) || (defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER) && BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
+        // The setup owner stops and restarts this lifecycle without a new
+        // attach(). Re-evaluate the selected profile on resume AND cold boot.
+        if (stack_.initialized() && lifecycle_.state() == WifiCloudLifecycleState::Stopped) {
+            WifiCredentialStore& store = stack_.platform().wifiCredentials();
+            WifiCandidateFailurePolicy policy = WifiCandidateFailurePolicy::Retry;
+            if (store.activeGeneration() > 1U) {
+                WifiCredentialProfile profile;
+                const Result selected = store.load(profile);
+                const bool candidate = selected && !profile.confirmed();
+                clearWifiCredentialProfile(profile);
+                if (!selected) return remember(selected.code());
+                // Only a verified, usable predecessor permits a selector change.
+                // The journal rechecks both records at rollback time.
+                if (candidate && store.loadPrevious(profile) && profile.confirmed() &&
+                    validateUnoWifiStationProfile(profile.networkConfig())) {
+                    policy = WifiCandidateFailurePolicy::Rollback;
+                }
+                clearWifiCredentialProfile(profile);
+            }
+            const Result configured = stack_.wifiLifecycle().setCandidateFailurePolicy(policy);
+            if (!configured) return remember(configured.code());
+        }
+#endif
         const Result result = stack_.initialized()
                                   ? lifecycle_.start()
                                   : Result::failure(
