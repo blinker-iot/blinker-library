@@ -23,15 +23,32 @@ class Esp8266AtomicBlobBank {
  static size_t cap(size_t id){return id==0?DeviceInstanceIdStore::serializedSize:id==1?WifiCredentialStore::serializedSelectorSize:WifiCredentialStore::serializedProfileSize;}
  static size_t offset(size_t id){size_t n=0;for(size_t i=0;i<id;++i)n+=2*(16+cap(i));return n;}
  static bool blank(const uint8_t*p,size_t n){for(size_t i=0;i<n;++i)if(p[i]!=255)return false;return true;}
- bool valid(size_t id,const uint8_t*p)const{
-  size_t n=u16(p+8);return p[0]==0xb2&&p[1]==0xe6&&p[2]==1&&u32(p+4)>0&&p[10]==0&&p[11]==0&&
-   ((p[3]==2&&n==0&&u32(p+12)==0)||(p[3]==1&&n==cap(id)&&u32(p+12)==computeCrc32(ByteView(p+16,n))));
+ // First identify every record the old Esp8266EepromBlobBank could select.
+ // Treating a readable but unsupported tombstone as a missing slot would
+ // silently resurrect the previous identity or Wi-Fi credentials.
+ bool legacyReadable(size_t id,const uint8_t*p)const{
+  const size_t n=u16(p+8);
+  if(p[0]!=0xb2||p[1]!=0xe6||p[2]!=1)return false;
+  if(p[3]==2)return n==0&&u32(p+12)==0;
+  return p[3]==1&&n>0&&n<=cap(id)&&u32(p+12)==computeCrc32(ByteView(p+16,n));
+ }
+ bool admissible(size_t id,const uint8_t*p)const{
+  return u32(p+4)!=0&&p[10]==0&&p[11]==0&&(p[3]==2||u16(p+8)==cap(id));
  }
  Result select(size_t id,const uint8_t*& p)const{
-  const uint8_t*a=image_+offset(id),*b=a+16+cap(id);bool x=valid(id,a),y=valid(id,b);p=nullptr;
+  const uint8_t*a=image_+offset(id),*b=a+16+cap(id);p=nullptr;
+  const bool x=legacyReadable(id,a),y=legacyReadable(id,b);
   if(!x&&!y)return Result::failure(blank(a,2*(16+cap(id)))?ErrorCode::NotFound:ErrorCode::InvalidEncoding);
-  if(x&&y&&u32(a+4)==u32(b+4)&&memcmp(a,b,16+cap(id)))return Result::failure(ErrorCode::InvalidEncoding);
-  p=y&&(!x||int32_t(u32(b+4)-u32(a+4))>0)?b:a;return Result::success();
+  if((x&&!admissible(id,a))||(y&&!admissible(id,b)))return Result::failure(ErrorCode::InvalidEncoding);
+  const uint32_t left=u32(a+4),right=u32(b+4);
+  // Legacy updates alternate slots and increment by one. Their CRC covers
+  // only payload bytes, so a damaged sequence can reverse the apparent order.
+  if(x&&y){
+   if(left==right){
+    if(memcmp(a,b,16+cap(id)))return Result::failure(ErrorCode::InvalidEncoding);
+   }else if(left+1U!=right&&right+1U!=left)return Result::failure(ErrorCode::InvalidEncoding);
+  }
+  p=y&&(!x||right>left)?b:a;return Result::success();
  }
  Result validate()const{for(size_t i=0;i<4;++i){const uint8_t*p;Result r=select(i,p);if(!r&&(i==0||r.code()!=ErrorCode::NotFound))return Result::failure(ErrorCode::InvalidEncoding);}return Result::success();}
  Result validateLogical(){

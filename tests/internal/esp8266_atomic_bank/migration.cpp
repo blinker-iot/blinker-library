@@ -42,6 +42,42 @@ int main(){Esp8266EepromBlobBank old;CHECK(old.begin());Random random;DeviceInst
  const bool clearRejected = rejectsMigration("later tombstone", f.b);
  CHECK(dirtyRejected && clearRejected);
  CHECK(!memcmp(original, EEPROM.bytes, sizeof original) && commits == EEPROM.commits);
+ // Use the actual legacy writer for the tombstone. The old sequence is not
+ // covered by its payload CRC. Never import a stale identity if the other
+ // generation is ambiguous or wraps to zero after clearing.
+ const auto rejectsClearedIdentity = [&](uint32_t prior, uint32_t cleared, bool damagedReserved) {
+     constexpr size_t second = 16 + DeviceInstanceIdStore::serializedSize;
+     const auto putSequence = [](uint8_t* slot, uint32_t sequence) {
+         for (unsigned i = 0; i < 4; ++i) slot[4 + i] = uint8_t(sequence >> (8 * i));
+     };
+     memcpy(EEPROM.bytes, original, sizeof original);
+     putSequence(EEPROM.bytes, prior);
+     CHECK(old.deviceInstanceBlob().clear());
+     CHECK(EEPROM.bytes[second + 3] == 2);
+     if (cleared != prior + 1U) putSequence(EEPROM.bytes + second, cleared);
+     if (damagedReserved) EEPROM.bytes[second + 10] = 0xff;
+     DeviceInstanceId missing;
+     CHECK(ids.load(missing).code() == ErrorCode::NotFound);
+     const auto before = EEPROM.commits;
+     uint8_t snapshot[1024];
+     memcpy(snapshot, EEPROM.bytes, sizeof snapshot);
+     ObservedFlash media;
+     media.b = empty;
+     Esp8266AtomicBank bank(media, layout);
+     Esp8266AtomicBlobBank destination(bank);
+     const Result result = destination.migrateLegacySnapshot(ByteView(snapshot, sizeof snapshot));
+     std::printf("legacy clear %08x -> %08x: accepted=%d erases=%u writes=%u\n",
+                 unsigned(prior), unsigned(cleared), result.ok(), media.erases, media.writes);
+     CHECK(!memcmp(snapshot, EEPROM.bytes, sizeof snapshot) && before == EEPROM.commits);
+     CHECK(result.code() == ErrorCode::InvalidEncoding && !media.erases && !media.writes && media.b == empty);
+     return 0;
+ };
+ const int halfRange = rejectsClearedIdentity(1U, 0x80000001U, false);
+ const int wrapped = rejectsClearedIdentity(0xffffffffU, 0U, false);
+ const int reserved = rejectsClearedIdentity(1U, 2U, true);
+ CHECK(halfRange == 0 && wrapped == 0 && reserved == 0);
+ memcpy(EEPROM.bytes, original, sizeof original);
+ commits = EEPROM.commits;
  for(int cut=0;cut<1044;++cut){f.b=empty;f.cut=cut;Esp8266AtomicBank a(f,layout);Esp8266AtomicBlobBank migration(a);CHECK(!migration.migrateLegacySnapshot(ByteView(original,1024)));Esp8266AtomicBank reopened(f,layout);Esp8266AtomicBlobBank view(reopened);Result r=view.begin();if(r){DeviceInstanceId recovered;DeviceInstanceIdStore store(view.deviceInstanceBlob());CHECK(store.load(recovered));WifiCredentialStore restored(view.wifiSelectorBlob(),view.wifiSlot0Blob(),view.wifiSlot1Blob(),cfg);CHECK(restored.begin());WifiCredentialProfile p;CHECK(restored.load(p));CHECK(p.ssidLength==sizeof(ssid)-1&&!memcmp(p.ssid,ssid,p.ssidLength));}CHECK(!memcmp(original,EEPROM.bytes,1024)&&commits==EEPROM.commits);}
  f.cut=-1;
  for(int cut=0;cut<4096;++cut){f.b=empty;f.eraseCut=cut;Esp8266AtomicBank ar(f,layout);Esp8266AtomicBlobBank v(ar);CHECK(!v.migrateLegacySnapshot(ByteView(original,1024)));Esp8266AtomicBank rr(f,layout);Esp8266AtomicBlobBank reopened(rr);CHECK(!reopened.begin());CHECK(!memcmp(original,EEPROM.bytes,1024)&&commits==EEPROM.commits);}
