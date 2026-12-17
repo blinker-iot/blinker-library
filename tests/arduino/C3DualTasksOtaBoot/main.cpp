@@ -34,6 +34,13 @@ bool stationOnline() {
     return ip && ip != 0xffffffffU;
 }
 
+#if defined(BLINKER_C3_TRIAL_CHECK_TASKS)
+// Keep a distinct product check in the LTO image for the offline call audit.
+__attribute__((noinline)) bool timerServiceReady() {
+    return blinker::integration::official_detail::esp32WifiBleProduct().extension().taskServiceReady();
+}
+#endif
+
 TrialHealth businessHealth() {
     const auto status = Blinker.status();
     const bool fatal = !started || !status.started ||
@@ -42,7 +49,11 @@ TrialHealth businessHealth() {
     uint64_t utc = 0;
     const bool ready = status.state == blinker::ProductLifecycleState::Active &&
         status.networkReady && status.cloudReady && status.lastError == blinker::ErrorCode::Ok &&
-        stationOnline() && Blinker.time(utc);
+        stationOnline() &&
+#if defined(BLINKER_C3_TRIAL_CHECK_TASKS)
+        timerServiceReady() &&
+#endif
+        Blinker.time(utc);
     return health.observe(millis(), fatal, ready, utc);
 }
 }

@@ -198,6 +198,8 @@ def main():
             (work / "BlinkerEsp32OtaBoot.h").write_bytes((boot_source / "BlinkerEsp32OtaBoot.h").read_bytes())
             (work / "PowerTrialHealth.h").write_bytes((HERE / "PowerTrialHealth.h").read_bytes())
             compile_args += ["-DBLINKER_C3_TRIAL_COMPILE_ONLY=1"]
+            if args.current:
+                compile_args += ["-DBLINKER_C3_TRIAL_CHECK_TASKS=1"]
             sources = [HERE / "main.cpp", HERE.parent / "CompileEsp32OtaBoot/BootPolicy.cpp"]
         sketch = []
         for source in sources:
@@ -247,10 +249,30 @@ def verify_current(library, work, symbols, trial):
     deps = (work / source).read_text(errors="replace").replace("\\", "/")
     for path in ("platform/esp32/Esp32WiFiBLEProduct.h", "ports/esp32/Esp32WiFiProv.ipp"):
         require((library / "BlinkerV2/arduino" / path).as_posix() in deps, path)
+    verify_timer_code(symbols)
+
+
+def verify_timer_code(symbols):
+    # nm -C --defined-only. A data object or a debug string is not a linked function.
+    functions = [line.split(None, 2)[2] for line in symbols.splitlines()
+                 if re.match(r"^[0-9a-f]+ [tTWw] \S", line)]
     for name in ("Esp32WifiProvAdapter::prepareCandidateSlot(",
                  "Esp32WifiProvAdapter::commitConnectedNetwork()",
-                 "WifiCredentialStore::rollbackToPrevious()"):
-        require(name in symbols, name)
+                 "WifiCredentialStore::rollbackToPrevious()",
+                 "Esp32NvsAtomicBlobStore::load(", "Esp32NvsAtomicBlobStore::replace(",
+                 "TaskEngine::persist(", "TaskEngine::runOne(",
+                 "TaskSnapshotStore::load(", "TaskSnapshotStore::replace(",
+                 "TaskProductLifecycle<blinker::integration::official_detail::Esp32TaskModule<4u>, "
+                 "blinker::BorrowedTaskProductOwner>::poll("):
+        require(any(f.startswith("blinker::" + name) for f in functions), name)
+
+
+def verify_timer_trial(loop, check):
+    function = "_ZN12_GLOBAL__N_117timerServiceReadyEv"
+    require(re.search(r"\bjal\s+\w+ <" + function + ">", loop), "missing task health call")
+    for target in ("17TaskRootOwnerGate10enterOwnerEv", "24AdminBleCurrentAuthority7currentEm",
+                   "19taskManagementReadyEv", "17TaskRootOwnerGate10leaveOwnerEv"):
+        require(re.search(r"\bjal\s+\w+ <[^>]*" + target + ">", check), target)
 
 
 def verify(work, tool, previous, trial, current_library=None):
@@ -281,6 +303,12 @@ def verify(work, tool, previous, trial, current_library=None):
         elif name == "_Z5setupv":
             require(("inspectBoot" in dis) == trial, "sketch inspection")
         else:
+            expected_health = bool(trial and current_library)
+            if expected_health:
+                check = capture(tool("objdump"), "-d", "--disassemble=_ZN12_GLOBAL__N_117timerServiceReadyEv", elf)
+                verify_timer_trial(dis, check)
+            else:
+                require("timerServiceReady" not in dis, "unexpected task health check on legacy build")
             for call in ("confirmHealthyBoot", "selectRollback"):
                 require(bool(re.search(r"\bjal\s+\w+ <[^>]*" + call, dis)) == trial, call)
     if trial:
@@ -289,6 +317,7 @@ def verify(work, tool, previous, trial, current_library=None):
                          "esp_ota_mark_app_valid_cancel_rollback", "esp_ota_check_rollback_is_possible"):
             require(required in symbols, required)
     return {"bytes":len(image), "gatewaySlack":LIMIT-len(image), "slotSlack":SLOT-len(image),
+            "timerHealthChecked":bool(trial and current_library),
             "roundedGatewaySlack":LIMIT-((len(image)+4095)&~4095), "hook":hook[2], "hookAddress":hook[1],
             "imageSha256":hashlib.sha256(image).hexdigest(), "elfSha256":digest(elf)}
 

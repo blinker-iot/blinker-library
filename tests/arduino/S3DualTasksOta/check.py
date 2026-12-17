@@ -8,6 +8,81 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build import FLAGS, HEADERS, FQBN, digest
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ClassicEsp32DualOta'))
+from xtensa_elf import check_functions, signed_functions, task_functions
+
+TRIAL = '_ZL10checkTrialv'
+ACCEPT = '_ZN7blinker3ota18confirmHealthyBootERKNS0_10BootReviewE'
+REVERT = '_ZN7blinker3ota14selectRollbackERKNS0_10BootReviewE'
+INSPECT = '_ZN7blinker3ota11inspectBootEv'
+OWNER = '_ZNK7blinker24AdminBleCurrentAuthority7currentEm'
+MANAGEMENT = ('_ZNK7blinker11integration15official_detail17WifiTaskExtensionINS1_18DeviceKeyWifiStack'
+              'INS1_20Esp32WifiBlePlatformENS1_12ArduinoClockELt361EEENS1_17Esp32WifiTaskPortILj4EE'
+              'ENS_24BorrowedTaskProductOwnerEE19taskManagementReadyEv')
+FUNCTIONS = {
+    **task_functions('Esp32TaskModule', 'BorrowedTaskProductOwner', 'm'),
+    **signed_functions('NetworkClient', 'm'),
+    'Esp32NvsAtomicBlobStore::load': '_ZN7blinker23Esp32NvsAtomicBlobStore4loadENS_15MutableByteSpanERj',
+    'Esp32NvsAtomicBlobStore::replace': '_ZN7blinker23Esp32NvsAtomicBlobStore7replaceENS_8ByteViewE',
+    'trial': TRIAL, 'inspectBoot': INSPECT, 'confirmHealthyBoot': ACCEPT, 'selectRollback': REVERT,
+    'currentAdmin': OWNER, 'taskManagementReady': MANAGEMENT, 'setup': '_Z5setupv', 'loop': '_Z4loopv',
+    **{name: name for name in (
+        'verifyRollbackLater', 'initArduino', 'esp_ota_mark_app_valid_cancel_rollback',
+        'esp_ota_mark_app_invalid_rollback', 'nvs_get_blob', 'nvs_set_blob', 'nvs_commit',
+        '__wrap_esp_partition_erase_range', 'mbedtls_pk_verify', 'mbedtls_ecdsa_verify',
+    )},
+}
+CALLS = {
+    'initArduino': ('verifyRollbackLater',),
+    '_Z5setupv': (INSPECT,),
+    '_Z4loopv': (TRIAL,),
+    TRIAL: (OWNER, MANAGEMENT, ACCEPT, REVERT),
+}
+
+
+def linked_application(elf, image):
+    # This SDK writes the ELF SHA-256 in the fixed application descriptor.
+    # Do not give a new ELF credit for a different, previously signed binary.
+    require(image[176:208].hex() == digest(elf), 'application/ELF digest mismatch')
+    return check_functions(elf, FUNCTIONS)
+
+
+def trial_calls(inspect):
+    symbols = {}
+    for addr, size, name in re.findall(r'^([a-f0-9]+)\s+([a-f0-9]+)\s+[TtWw]\s+(\S+)$',
+                                       inspect('nm', '-S', '--defined-only'), re.M):
+        if name in CALLS or any(name in targets for targets in CALLS.values()):
+            require(name not in symbols, 'ambiguous trial symbol ' + name)
+            symbols[name] = (int(addr, 16), int(size, 16))
+    observed = []
+    for caller, callees in CALLS.items():
+        require(caller in symbols, 'missing caller ' + caller)
+        start, size = symbols[caller]
+        end = start + size
+        listing = inspect('objdump', '-d', '--disassemble=' + caller)
+
+        def has_call(entry, code):
+            for pc, target in re.findall(r'^\s*([a-f0-9]+):\s+[a-f0-9]+\s+call8\s+([a-f0-9]+)\b', code, re.M):
+                if start <= int(pc, 16) <= end - 3 and int(target, 16) == entry:
+                    return True
+            return False
+
+        for callee in callees:
+            require(callee in symbols, 'missing callee ' + callee)
+            target, _ = symbols[callee]
+            found = has_call(target, listing)
+            if not found:
+                # Xtensa alignment bytes after a return can desynchronise a
+                # linear disassembly. Restart only on actual local branch targets.
+                labels = re.findall(r'\s([a-f0-9]+) <' + re.escape(caller) + r'\+0x[a-f0-9]+>', listing)
+                for pc in sorted({int(label, 16) for label in labels}, reverse=True):
+                    if start < pc < end and has_call(target, inspect(
+                            'objdump', '-d', f'--start-address={pc}', f'--stop-address={end}')):
+                        found = True
+                        break
+            require(found, f'missing call {caller} -> {callee}')
+            observed.append([caller, callee])
+    return observed
 
 NAME = 'S3DualTasksOta.ino'
 PARTITIONS = 'e0f50a169cdba2c14cc13bc562466f5e657241451f3477aaa19d45c5b8300b37'
@@ -99,12 +174,15 @@ def check_build(out, tools):
     image = (target / (NAME + '.bin')).read_bytes()
     sig = json.loads((out / 'signature.json').read_text())
     check_policy(image, sig)
+    linked = linked_application(elf.read_bytes(), image)
+    calls = trial_calls(inspect)
     boot = (target / (NAME + '.bootloader.bin')).stat().st_size
     require(0 < boot <= 0x8000, 'unexpected bootloader size')
     return dict(**capacity(table, image), installable=False, hardwareAccess=False,
                 imageSha256=digest(image), elfSha256=digest(elf.read_bytes()), tableSha256=digest(table),
                 inputsSha256=digest((out / 'inputs.json').read_bytes()), bootloaderBytes=boot,
                 linkedSymbols=REQUIRED, startupHook=hook[0], libraryUnits=len(sources),
+                executableFunctions=linked['executableFunctions'], trialCalls=calls,
                 sketchUnits=len(sketch), embeddedPolicyMatches=True)
 
 
