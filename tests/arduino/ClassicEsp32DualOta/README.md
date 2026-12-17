@@ -21,8 +21,19 @@ so do not substitute an untrusted build tree.
 ```powershell
 $test = 'tests/arduino/ClassicEsp32DualOta'
 python -I -B "$test/test_check.py"
+python -I -B "$test/test_task_elf.py"
 node "$test/run.cjs" --sdk "$sdk" --reference "$reference" --mode app --output "$newOutput"
 ```
+
+To audit a retained application without rebuilding or writing into its directory,
+run `python -I -B tests/arduino/ClassicEsp32DualOta/check.py --verify-elf <ota.elf>`.
+This reads the ELF symbol table directly. It requires defined functions in
+executable sections for the four-task lifecycle, scheduling, snapshot load and
+replace, NVS reads, writes and commit, Wi-Fi/BLE provisioning, signed reception
+and the platform signature verifier. A missing or inlined function requires
+review of the new build. The normal build still checks the layout, toolchain
+and remaining symbols separately. An ELF check cannot establish runtime
+behavior, flash persistence or the signature of a particular update.
 
 | Mode | Recompiled inputs | Optimization |
 | --- | --- | --- |

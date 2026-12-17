@@ -3,11 +3,72 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import re
+import subprocess
+import sys
 
 here = Path(__file__).resolve().parent
 repo = here.parents[2]
+sys.path.insert(0, str(here.parent / "ClassicEsp32DualOta"))
+from xtensa_elf import check_functions, signed_functions, task_functions
+
+
+SETUP = (
+    "_ZN7blinker13esp8266_setup11SetupWindow3runEhRA32_KhPKcRNS_21WifiCredentialProfileEPFvvE",
+    "_ZN7blinker13esp8266_setup11SetupWindow5serveERA32_KhPKcRNS_21WifiCredentialProfileEPFvvEj")
+STAGE_FIRST = "_ZN7blinker21Esp8266AtomicBlobBank17stageFirstNetworkERNS_7IRandomERKNS_17WifiNetworkConfigE"
+ATOMIC_STORAGE = "_ZN7blinker28esp8266SelectedAtomicStorageEv"
+
+
+def required_functions(atomic, commissioned):
+    if commissioned and not atomic:
+        raise ValueError("Commissioned tasks require the atomic layout")
+    required = {
+        **task_functions("Esp8266TaskModule", "NoTaskProductOwner", "j"),
+        "Esp8266TaskSnapshotBlobStore::load": "_ZN7blinker28Esp8266TaskSnapshotBlobStore4loadENS_15MutableByteSpanERj",
+        "Esp8266TaskSnapshotBlobStore::replace": "_ZN7blinker28Esp8266TaskSnapshotBlobStore7replaceENS_8ByteViewE",
+        "Esp8266TaskSnapshotBlobStore::commit": "_ZN7blinker28Esp8266TaskSnapshotBlobStore6commitENS_8ByteViewEb",
+        "Esp8266TaskFlash::read": "_ZN7blinker16Esp8266TaskFlash4readEjNS_15MutableByteSpanE",
+        "Esp8266TaskFlash::write": "_ZN7blinker16Esp8266TaskFlash5writeEjNS_8ByteViewE",
+    }
+    if commissioned:
+        required.update({
+            "continuation::existingNetwork":
+                "_ZN12continuation15existingNetworkIN7blinker21Esp8266EepromBlobBankEEEbRT_RA16_KhRNS1_21WifiCredentialProfileE",
+            "continuation::ownedTasks":
+                "_ZN12continuation10ownedTasksERN7blinker17IEsp8266TaskFlashERKNS0_26Esp8266TaskReferenceLayoutERKNS0_20TaskAuthorityBindingE",
+            "continuation::expectedOwner":
+                "_ZN12continuation13expectedOwnerERA16_KhS2_N7blinker10StringViewERNS3_20TaskAuthorityBindingE",
+        })
+    else:
+        required.update({
+            "SetupWindow::run/serve": SETUP,
+            "Exchange::crypt": "_ZN7blinker13esp8266_setup8Exchange5cryptEbj",
+        })
+    if atomic:
+        required.update({
+            **signed_functions("WiFiClient", "j"),
+            "blinkerOtaVerifyP256": "blinkerOtaVerifyP256",
+            "thunk_blinkerOtaVerifyP256": "thunk_blinkerOtaVerifyP256",
+            "EspUpdate::write": "_ZN7blinker3ota6detail9EspUpdate5writeEPhj",
+            "setupAtomicLayoutMatches": "_ZN7blinker24setupAtomicLayoutMatchesEv",
+            "esp8266SelectedAtomicStorage": ATOMIC_STORAGE,
+            "Esp8266AtomicBank::load": "_ZN7blinker17Esp8266AtomicBank4loadENS_15MutableByteSpanERj",
+            "Esp8266AtomicBank::commit": "_ZN7blinker17Esp8266AtomicBank6commitENS_8ByteViewEb",
+        })
+        if not commissioned:
+            required["Esp8266AtomicBlobBank::stageFirstNetwork"] = STAGE_FIRST
+    else:
+        required["Esp8266EepromBlobBank::load"] = "_ZN7blinker21Esp8266EepromBlobBank4loadENS0_6BlobIdENS_15MutableByteSpanERj"
+        required["Esp8266EepromBlobBank::write"] = "_ZN7blinker21Esp8266EepromBlobBank5writeENS0_6BlobIdEhNS_8ByteViewE"
+    return required
+
+
+def verify_elf(elf, atomic, commissioned):
+    forbidden = (*SETUP, STAGE_FIRST) if commissioned else ()
+    if not atomic:
+        forbidden = (ATOMIC_STORAGE, "blinkerOtaVerifyP256")
+    return check_functions(elf, required_functions(atomic, commissioned), forbidden)
 
 
 def verify_storage(directory, objdump, atomic, name="Esp8266SetupTasks"):
@@ -33,6 +94,7 @@ def verify_storage(directory, objdump, atomic, name="Esp8266SetupTasks"):
 
 def verify_link(directory, atomic=False, objdump=None, commissioned=False):
     sketch = "Esp8266CommissionedTasks" if commissioned else "Esp8266SetupTasks"
+    audit = verify_elf((Path(directory) / (sketch + ".ino.elf")).read_bytes(), atomic, commissioned)
     linked = (Path(directory) / (sketch + ".ino.map")).read_text(errors="replace")
     end = 0x405F6000 if atomic else 0x405F8000
     expected = [("_FS_start", 0x40400000), ("_FS_end", end),
@@ -72,6 +134,7 @@ def verify_link(directory, atomic=False, objdump=None, commissioned=False):
         if not len(image) or int.from_bytes(image[4112:4116], "little") != len(image) or reserved * 2 > 0x200000:
             raise RuntimeError("Image length or OTA staging geometry mismatch")
         report = {
+            **audit,
             "compileOnly": True, "installable": False, "physicalBoardVerified": False,
             "sha256": hashlib.sha256(image).hexdigest(), "imageBytes": len(image),
             "stagingBytesByLayout": 0x200000 - reserved, "sameSizeRemainingBytes": 0x200000 - 2 * reserved,
@@ -88,7 +151,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", default="arduino-cli")
     parser.add_argument("--config-file")
-    parser.add_argument("--build-path", required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--build-path")
+    action.add_argument("--verify-elf", type=Path, help="check an existing linked ELF only, without building or writing")
     parser.add_argument("--atomic-ota", action="store_true", help="separate 4M2M lab layout with four reserved sectors")
     parser.add_argument("--commissioned", action="store_true", help="V1 continuation only, without setup or admission")
     parser.add_argument("--pubsub-library", type=Path)
@@ -97,6 +162,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.commissioned and not args.atomic_ota:
         parser.error("--commissioned requires --atomic-ota")
+    if args.verify_elf:
+        print(json.dumps(verify_elf(args.verify_elf.read_bytes(), args.atomic_ota, args.commissioned)))
+        sys.exit(0)
     if args.atomic_ota and not args.objdump:
         parser.error("--atomic-ota requires --objdump to verify the active storage implementation")
     config = ["--config-file", args.config_file] if args.config_file else []

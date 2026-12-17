@@ -60,7 +60,16 @@ python tests/arduino/Esp8266SetupTasks/compile.py --cli <arduino-cli> --config-f
 python tests/arduino/Esp8266SetupTasks/compile.py --cli <arduino-cli> --config-file <arduino-cli.yaml> --build-path <独立组合构建目录> --atomic-ota --objdump <xtensa-lx106-elf-objdump>
 ```
 
-两条命令均可追加 `--pubsub-library <已安装的PubSubClient目录>`。默认编译也可加 `--objdump` 核对存储实现。脚本读取最终 ELF 的库实现和四个存储访问器，校验链接布局，生成构建目录内的 `layout-check.json`。其中容量按 4 KiB 对齐和预留窗口静态估算。链接检查不证明实板可用堆、签名授权、启动、掉电恢复或 OTA 验收。主机断电模拟见 `tests/internal/esp8266_atomic_bank/combined.cpp`。
+两条命令均可追加 `--pubsub-library <已安装的PubSubClient目录>`。默认编译也可加 `--objdump` 核对存储实现。脚本检查最终 ELF 中四任务轮询、快照读写、定时执行和 Flash 读写函数是否定义在可执行段内。原子版还检查独立存储、签名接收和 P-256 校验。指定 `--objdump` 时另查库实现和四个存储访问器，在构建目录生成 `layout-check.json`。其中容量按 4 KiB 对齐和预留窗口静态估算。链接检查不证明实板可用堆、签名授权、启动、掉电恢复或 OTA 验收。主机断电模拟见 `tests/internal/esp8266_atomic_bank/combined.cpp`。
+
+已有构建可只读复核，无需重编或写入原目录。以下命令依次对应普通首配、原子首配和已配网接续版，仅核对 ELF 函数，完整构建另查布局与存储路由。
+
+```text
+python -I -B tests/arduino/Esp8266SetupTasks/compile.py --verify-elf <EEPROM版.ino.elf>
+python -I -B tests/arduino/Esp8266SetupTasks/compile.py --verify-elf <原子首配版.ino.elf> --atomic-ota
+python -I -B tests/arduino/Esp8266SetupTasks/compile.py --verify-elf <接续版.ino.elf> --atomic-ota --commissioned
+python -I -B tests/arduino/ClassicEsp32DualOta/test_task_elf.py
+```
 
 在安装有 MSVC 的 x64 开发人员命令行中，指定 ESP8266 Core 3.1.2 源目录和已安装锁定依赖的 APP 工作树。Node.js 22 的 WebCrypto 执行实际发送适配，替换网络为本机标准输入输出，对端编译同一份 C++ 验证器和 Core BearSSL，完全离线。测试覆盖最大长度、空格保留、HTTP 头和长度、认证、逐字符篡改、错序、重放、超时及计时回绕。
 

@@ -1,7 +1,40 @@
 """Offline checks for the synthetic ESP32 partition table, app and linked symbols."""
+import argparse
 import hashlib
+import json
+from pathlib import Path
 import struct
 import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from xtensa_elf import check_functions, signed_functions, task_functions
+
+
+REQUIRED = {
+    **task_functions("Esp32TaskModule", "BorrowedTaskProductOwner", "m"),
+    **signed_functions("NetworkClient", "m"),
+    "Esp32NvsAtomicBlobStore::load": "_ZN7blinker23Esp32NvsAtomicBlobStore4loadENS_15MutableByteSpanERj",
+    "Esp32NvsAtomicBlobStore::replace": "_ZN7blinker23Esp32NvsAtomicBlobStore7replaceENS_8ByteViewE",
+    "TaskCommandAdapter::receiveAdminCommitWithDeviceProof":
+        "_ZN7blinker18TaskCommandAdapter33receiveAdminCommitWithDeviceProofERKNS_17TaskCommandSourceENS_8ByteViewES4_NS_15MutableByteSpanERS4_S5_S6_",
+    "ControllerGrantVerifier::verify":
+        "_ZN7blinker23ControllerGrantVerifier6verifyENS_8ByteViewES1_RKNS_34ControllerGrantVerificationContextENS_15MutableByteSpanERNS_15ControllerGrantE",
+    "NetworkMaintenanceTransport::receiveThunk":
+        "_ZN7blinker27NetworkMaintenanceTransport12receiveThunkEPvNS_8ByteViewERKNS_9RxContextE",
+    "UpdateClass::begin": "_ZN11UpdateClass5beginEjiihPKc",
+    "UpdateClass::write": "_ZN11UpdateClass5writeEPhj",
+    **{name: name for name in (
+        "esp_wifi_init", "ble_gap_adv_start", "network_prov_mgr_start_provisioning",
+        "__wrap_protocomm_req_handle", "__wrap_esp_partition_erase_range",
+        "nvs_get_blob", "nvs_set_blob", "nvs_commit", "mbedtls_ssl_handshake",
+        "mbedtls_pk_verify", "mbedtls_ecdsa_verify", "esp_ota_set_boot_partition",
+    )},
+}
+
+
+def verify_elf(elf):
+    return check_functions(elf, REQUIRED)
 
 
 def capacity(table, image):
@@ -34,6 +67,7 @@ def capacity(table, image):
 
 def verify(target, compiler, out):
     result = capacity((out / "partitions.bin").read_bytes(), (out / "ota.bin").read_bytes())
+    audit = verify_elf((out / "ota.elf").read_bytes())
     boot = (target / "bootloader/bootloader.bin").stat().st_size
     if not 0 < boot <= 0x7000:
         raise ValueError("Bootloader does not fit below 0x8000")
@@ -48,4 +82,10 @@ def verify(target, compiler, out):
     missing = [s for s in required if s not in linked]
     if missing:
         raise ValueError(f"Missing symbols: {missing}")
-    return {**result, "bootFreeBytes": 0x7000 - boot, "linkedSymbols": required}
+    return {**result, **audit, "bootFreeBytes": 0x7000 - boot, "linkedSymbols": required}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Read-only Classic ESP32 ELF check (no SDK or build)")
+    parser.add_argument("--verify-elf", type=Path, required=True)
+    print(json.dumps(verify_elf(parser.parse_args().verify_elf.read_bytes())))
