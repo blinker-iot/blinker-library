@@ -193,7 +193,8 @@ public:
           initialProvisioning_()
 #if defined(BLINKER_ESP32_PROVISIONING_DUAL)
           , provisioningTransport_(ProvisioningTransport::Ble),
-          requestedTransport_(ProvisioningTransport::Ble), switchPending_(false)
+          requestedTransport_(ProvisioningTransport::Ble), switchPending_(false),
+          switchFromProvisioning_(false)
 #endif
           {
 #if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
@@ -484,6 +485,7 @@ private:
         if (state_ == Esp32WifiBleProductState::Active)
             provisioningStartedMs_ = stack_.clock().monotonicMillis();
         requestedTransport_ = transport;
+        switchFromProvisioning_ = state_ == Esp32WifiBleProductState::Provisioning;
         switchPending_ = true;
         extension_.provisioning();
         shutdown_.reset();
@@ -609,7 +611,10 @@ private:
 
 #if defined(BLINKER_ESP32_PROVISIONING_DUAL)
     void cancelSwitchOnWindowError() {
-        if (!switchPending_) return;
+        // The adapter retains a failed window's first error until the next
+        // manager claim. An Active product has already retired that window.
+        // Only a handoff from a live provisioning window can inherit its error.
+        if (!switchPending_ || !switchFromProvisioning_) return;
         const ErrorCode error = provisioner_.windowError();
         if (error == ErrorCode::Ok) return;
         switchPending_ = false;
@@ -768,7 +773,8 @@ private:
     InitialProvisioningWindowIntent initialProvisioning_;
 #if defined(BLINKER_ESP32_PROVISIONING_DUAL)
     ProvisioningTransport provisioningTransport_, requestedTransport_;
-    bool switchPending_;
+    bool switchPending_ : 1;
+    bool switchFromProvisioning_ : 1;
 #endif
 
     Esp32WifiBleProduct(const Esp32WifiBleProduct&);

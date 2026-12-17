@@ -256,7 +256,35 @@ static void deadline(const std::string& name) {
  if(name=="deadline-before")CHECK(hw::direct);
  else CHECK(f.product.status().state==ProductLifecycleState::Fault);
 }
+static void restartAfterFault(bool nextBle) {
+ seedTask();seedRoots();
+ Fixture f;
+ const auto before=hw::blobs;
+ const int writes=hw::writes,clears=hw::clears;
+ auto first=nextBle?ProvisioningTransport::SoftAp:ProvisioningTransport::Ble;
+ auto next=nextBle?ProvisioningTransport::Ble:ProvisioningTransport::SoftAp;
+ f.select(first);f.poll(4);f.scheme(nextBle?1:0);
+ const auto old=hw::cfg.app_event_handler;
+ // The old SDK window faulted without writing any credentials.
+ hw::emit(NETWORK_PROV_WIFI_CRED_RECV,nullptr);
+ f.poll(4);
+ CHECK(f.product.status().state==ProductLifecycleState::Fault);
+ CHECK(f.native.status().lastError==ErrorCode::InvalidArgument);
+ CHECK(!hw::manager&&!f.native.hasPendingStop());
+ f.product.end();f.poll(4);
+ CHECK(f.product.begin());f.poll(2);
+ CHECK(hw::direct&&!hw::manager);
+ f.select(next);f.pending();f.poll(4);
+ std::cout<<"fresh switch starts="<<hw::starts<<" manager="<<hw::manager<<"\n";
+ CHECK(hw::starts==2);
+ f.scheme(nextBle?0:1);
+ old.event_cb(old.user_data,NETWORK_PROV_WIFI_CRED_RECV,nullptr);
+ f.poll(2);f.scheme(nextBle?0:1);getInfo();
+ CHECK(hw::blobs==before&&hw::writes==writes&&hw::clears==clears&&!hw::overlaps);
+}
 static void scenario(const std::string&name){
+ if(name=="restart-after-fault-ble"||name=="restart-after-fault-ap")
+  return restartAfterFault(name=="restart-after-fault-ble");
  if(name.rfind("deadline-",0)==0)return deadline(name);
  if(name.rfind("replace-",0)==0)return replacement(name);
  if(name=="failed-ble-ap"||name=="failed-ap-ble"||name=="failed-first"||
