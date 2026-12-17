@@ -236,6 +236,25 @@ void lifecycleProvisioningSwitchPreservesTaskStore() {
     CHECK(t.f.lifecycle.accessResets == 0U && t.f.lifecycle.networkResets == 0U);
 }
 
+void lifecycleProvisioningTransitionsDeferDueTask() {
+    nvs = Nvs(); TaskProductFixture t; t.install();
+    const unsigned commits = nvs.commits, opens = nvs.opens;
+    const auto durable = nvs.durable;
+    t.f.tick.now += 100U; // Countdown becomes due as the transport enters setup.
+    t.f.lifecycle.duringPoll = [&]() { t.lifecycle.setTaskReady(false); };
+    t.product.run();
+    CHECK(t.f.calls == 0U && nvs.commits == commits);
+    t.product.run();
+    CHECK(t.f.calls == 0U && nvs.commits == commits);
+    t.f.lifecycle.duringPoll = [&]() { t.lifecycle.setTaskReady(true); };
+    t.product.run(); // Completing setup cannot execute the waiting countdown.
+    CHECK(t.f.calls == 0U && nvs.commits == commits && nvs.durable == durable);
+    t.product.run();
+    CHECK(t.f.calls == 1U && nvs.commits == commits + 2U);
+    t.product.run();
+    CHECK(t.f.calls == 1U && nvs.commits == commits + 2U && nvs.opens == opens);
+}
+
 void lifecycleRunAndNetwork() {
     nvs = Nvs(); TaskProductFixture t;
     CHECK(t.lifecycle.taskError() == ErrorCode::Ok && t.f.lifecycle.timeAttaches == 1U);
@@ -1054,6 +1073,7 @@ extern "C" esp_err_t nvs_commit(nvs_handle_t handle) {
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--provision-switch-only") == 0) {
         lifecycleProvisioningSwitchPreservesTaskStore();
+        lifecycleProvisioningTransitionsDeferDueTask();
         std::cout << "Task lifecycle provisioning switch: actual wrapper and store checks passed\n";
         return 0;
     }
@@ -1094,6 +1114,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     lifecycleProvisioningSwitchPreservesTaskStore();
+    lifecycleProvisioningTransitionsDeferDueTask();
     propertyAdmissionAndCallbacks(); coherentTime();
     moduleAndRecovery<4>(); moduleAndRecovery<8>(); moduleAndRecovery<10>(); nvsFailureBoundaries(); nvsRetirement();
     nvsRetirementMarker();

@@ -76,14 +76,17 @@ public:
         }
         if (!Owner::enterTaskOwner()) return;
         polling_ = true;
-        if (taskReady_) prepareTasks();
+        // A provisioning poll may bring the transport online. Admit tasks on
+        // the next poll, never while completing that handoff.
+        const bool admitted = taskReady_;
+        if (admitted) prepareTasks();
         if (managementStarted_) management_->poll();
         transport_.poll(totalBudgetMicros); // Consume retirement before execution.
         // A cooperative local Presence mutation can dirty the held owner.
         // Reacquire through the original product seam so root refresh/fencing
         // precedes management and execution. A native writer may win this gap.
         Owner::leaveTaskOwner();
-        if (Owner::enterTaskOwner()) {
+        if (admitted && Owner::enterTaskOwner()) {
             if (taskReady_ && running_) prepareTasks();
             if (managementStarted_) management_->poll();
             const TaskEngineState state = tasks_.engine().state();

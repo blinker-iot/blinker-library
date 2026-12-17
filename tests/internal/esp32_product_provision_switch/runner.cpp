@@ -65,6 +65,8 @@ static void networkResult(const std::string& name) {
  seedTask();seedRoots();
  if(first){hw::blobs.erase("wifi0");hw::blobs.erase("selector");}
  Fixture f;
+ int taskReads=0;
+ if(name=="retry-connected")hw::onLoad=[&](const std::string& key){if(key=="bl_v2_tasks")++taskReads;};
  const auto before=hw::blobs;
  const int writes=hw::writes,clears=hw::clears;
  if(!first){f.select(ap?ProvisioningTransport::SoftAp:ProvisioningTransport::Ble);f.poll(4);}
@@ -105,8 +107,15 @@ static void networkResult(const std::string& name) {
   CHECK(loaded.credentialLength==8&&!memcmp(loaded.credential,"fixture8",8));
   clearWifiCredentialProfile(loaded);CHECK(store.loadPrevious(loaded)&&loaded.confirmed());
   clearWifiCredentialProfile(loaded);
+  CHECK(taskReads==0);
   hw::emit(NETWORK_PROV_END);hw::emit(NETWORK_PROV_DEINIT);f.poll();
   CHECK(hw::direct&&!hw::manager&&hw::overlaps==0);
+  const int transitionReads=taskReads;
+  f.poll();
+  hw::onLoad=nullptr;
+  std::cout<<"task loads on Active transition="<<transitionReads<<" after next poll="<<taskReads<<"\n";
+  CHECK(transitionReads==0&&taskReads==1);
+  CHECK(hw::blobs.at("bl_v2_tasks")==before.at("bl_v2_tasks"));
   return;
  }
  f.select(ap?ProvisioningTransport::Ble:ProvisioningTransport::SoftAp);f.poll(4);
