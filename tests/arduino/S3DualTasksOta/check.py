@@ -19,9 +19,8 @@ OWNER = '_ZNK7blinker24AdminBleCurrentAuthority7currentEm'
 MANAGEMENT = ('_ZNK7blinker11integration15official_detail17WifiTaskExtensionINS1_18DeviceKeyWifiStack'
               'INS1_20Esp32WifiBlePlatformENS1_12ArduinoClockELt361EEENS1_17Esp32WifiTaskPortILj4EE'
               'ENS_24BorrowedTaskProductOwnerEE19taskManagementReadyEv')
-FUNCTIONS = {
+DUAL_FUNCTIONS = {
     **task_functions('Esp32TaskModule', 'BorrowedTaskProductOwner', 'm'),
-    **signed_functions('NetworkClient', 'm'),
     'Esp32NvsAtomicBlobStore::load': '_ZN7blinker23Esp32NvsAtomicBlobStore4loadENS_15MutableByteSpanERj',
     'Esp32NvsAtomicBlobStore::replace': '_ZN7blinker23Esp32NvsAtomicBlobStore7replaceENS_8ByteViewE',
     'trial': TRIAL, 'inspectBoot': INSPECT, 'confirmHealthyBoot': ACCEPT, 'selectRollback': REVERT,
@@ -32,6 +31,7 @@ FUNCTIONS = {
         '__wrap_esp_partition_erase_range', 'mbedtls_pk_verify', 'mbedtls_ecdsa_verify',
     )},
 }
+FUNCTIONS = {**DUAL_FUNCTIONS, **signed_functions('NetworkClient', 'm')}
 CALLS = {
     'initArduino': ('verifyRollbackLater',),
     '_Z5setupv': (INSPECT,),
@@ -40,11 +40,11 @@ CALLS = {
 }
 
 
-def linked_application(elf, image):
+def linked_application(elf, image, functions=FUNCTIONS):
     # This SDK writes the ELF SHA-256 in the fixed application descriptor.
     # Do not give a new ELF credit for a different, previously signed binary.
     require(image[176:208].hex() == digest(elf), 'application/ELF digest mismatch')
-    return check_functions(elf, FUNCTIONS)
+    return check_functions(elf, functions)
 
 
 def trial_calls(inspect):
@@ -86,14 +86,15 @@ def trial_calls(inspect):
 
 NAME = 'S3DualTasksOta.ino'
 PARTITIONS = 'e0f50a169cdba2c14cc13bc562466f5e657241451f3477aaa19d45c5b8300b37'
-REQUIRED = (
+DUAL_REQUIRED = (
     'network_prov_scheme_ble', 'network_prov_scheme_softap', 'network_prov_mgr_start_provisioning',
     'ProvisioningModeMaintenance::', 'NetworkMaintenanceTransport::', 'AdminBleTaskTransport::',
     'ControllerGrantVerifier::verify', 'DeviceProof', 'TaskEngine::', 'TaskSnapshotStore::load',
     'mbedtls_ssl_handshake', '__wrap_protocomm_security1', '__wrap_protocomm_req_handle',
-    '__wrap_esp_partition_erase_range', 'SignedReceiver<', 'MaintenanceWindow<',
-    'UpdateClass::begin', 'esp_ota_set_boot_partition', 'blinker::ota::inspectBoot()',
+    '__wrap_esp_partition_erase_range', 'blinker::ota::inspectBoot()',
 )
+REQUIRED = DUAL_REQUIRED + ('SignedReceiver<', 'MaintenanceWindow<', 'UpdateClass::begin',
+                            'esp_ota_set_boot_partition')
 
 
 def require(ok, label):
@@ -127,18 +128,18 @@ def check_policy(image, sig):
     require(digest(image[pos:pos + 91]) == sig['pubSha'], 'unexpected embedded public key')
 
 
-def check_build(out, tools):
+def inspect_graph(out, tools, *, name, flags, headers, functions, required, forbidden=()):
     target = out / 'target'
     data = json.loads((out / 'inputs.json').read_text())
-    require(data['flags'] == FLAGS and data['profile'] == HEADERS and data['fqbn'] == FQBN,
+    require(data['flags'] == flags and data['profile'] == headers and data['fqbn'] == FQBN,
             'unexpected profile')
     require('src/BlinkerV2/arduino/ota/Esp32BootGuard.h' in data['sources'], 'missing boot guard')
     for item, expected in data['sources'].items():
         require(digest((out / 'lib' / item).read_bytes()) == expected, 'staged source changed')
     for item, expected in data['fixture'].items():
-        require(digest((out / 'S3DualTasksOta' / item).read_bytes()) == expected, 'sketch changed')
+        require(digest((out / Path(name).stem / item).read_bytes()) == expected, 'sketch changed')
     config = out / 'lib/src/BlinkerV2/arduino/config'
-    for header, expected in HEADERS.items():
+    for header, expected in headers.items():
         require(digest((config / header).read_bytes()) == expected, 'public profile changed')
     objs = target / 'libraries/lib/BlinkerV2/implementation'
     sources = set((config.parent.parent / 'implementation').glob('*.cpp'))
@@ -147,11 +148,11 @@ def check_build(out, tools):
         require((objs / (src.name + '.o')).stat().st_size > 0, 'missing library object')
     commands = json.loads((target / 'compile_commands.json').read_text())
     files = {Path(row['file']): row['arguments'] for row in commands}
-    sketch = {target / 'sketch' / item for item in (NAME + '.cpp', 'BootPolicy.cpp', 'NvsPreservation.cpp')}
+    sketch = {target / 'sketch' / item for item in (name + '.cpp', 'BootPolicy.cpp', 'NvsPreservation.cpp')}
     for src in sources | sketch:
         args = files[src]
         defs = [a[10:] for a in args if a.startswith('-DBLINKER_')]
-        require(sorted(defs) == sorted(FLAGS) and
+        require(sorted(defs) == sorted(flags) and
                 Path(args[args.index('-include') + 1]) == config / 'OfficialConfig.h',
                 'inconsistent target flags: ' + str(src.name))
     for src in sketch:
@@ -159,31 +160,40 @@ def check_build(out, tools):
     cfg = (target / 'sdkconfig').read_text().splitlines()
     for key in ('CONFIG_APP_ROLLBACK_ENABLE=y', 'CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y'):
         require(key in cfg, 'missing ' + key)
-    elf = target / (NAME + '.elf')
+    elf = target / (name + '.elf')
     def inspect(tool, *args):
         return subprocess.check_output([tools / ('xtensa-esp32s3-elf-' + tool + '.exe'), *args, elf],
                                        encoding='utf-8', errors='replace')
     symbols = inspect('nm', '-C', '--defined-only')
-    for symbol in REQUIRED:
+    for symbol in required:
         require(symbol in symbols, 'code dropped from final link: ' + symbol)
+    for symbol in forbidden:
+        require(symbol not in symbols, 'unexpected code in final link: ' + symbol)
     hook = re.findall(r'^(\w+) T verifyRollbackLater$', symbols, re.M)
     require(len(hook) == 1, 'expected one strong rollback hook')
     entry = inspect('objdump', '-d', '--disassemble=initArduino')
     require(re.search(r'\bcall8\s+' + hook[0] + r' <verifyRollbackLater>', entry), 'startup hook unused')
-    table = (target / (NAME + '.partitions.bin')).read_bytes()
-    image = (target / (NAME + '.bin')).read_bytes()
-    sig = json.loads((out / 'signature.json').read_text())
-    check_policy(image, sig)
-    linked = linked_application(elf.read_bytes(), image)
+    table = (target / (name + '.partitions.bin')).read_bytes()
+    image = (target / (name + '.bin')).read_bytes()
+    linked = linked_application(elf.read_bytes(), image, functions)
     calls = trial_calls(inspect)
-    boot = (target / (NAME + '.bootloader.bin')).stat().st_size
+    boot = (target / (name + '.bootloader.bin')).stat().st_size
     require(0 < boot <= 0x8000, 'unexpected bootloader size')
-    return dict(**capacity(table, image), installable=False, hardwareAccess=False,
+    return dict(**capacity(table, image), hardwareAccess=False,
                 imageSha256=digest(image), elfSha256=digest(elf.read_bytes()), tableSha256=digest(table),
                 inputsSha256=digest((out / 'inputs.json').read_bytes()), bootloaderBytes=boot,
-                linkedSymbols=REQUIRED, startupHook=hook[0], libraryUnits=len(sources),
+                linkedSymbols=required, startupHook=hook[0], libraryUnits=len(sources),
                 executableFunctions=linked['executableFunctions'], trialCalls=calls,
-                sketchUnits=len(sketch), embeddedPolicyMatches=True)
+                sketchUnits=len(sketch))
+
+
+def check_build(out, tools):
+    report = inspect_graph(out, tools, name=NAME, flags=FLAGS, headers=HEADERS,
+                           functions=FUNCTIONS, required=REQUIRED)
+    image = (out / 'target' / (NAME + '.bin')).read_bytes()
+    require(digest(image) == report['imageSha256'], 'image changed after link verification')
+    check_policy(image, json.loads((out / 'signature.json').read_text()))
+    return dict(report, installable=False, embeddedPolicyMatches=True)
 
 
 if __name__ == '__main__':

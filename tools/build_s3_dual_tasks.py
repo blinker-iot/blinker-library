@@ -1,0 +1,171 @@
+"""Compile and verify the S3 dual Tasks4 pilot. No upload, signing or device I/O."""
+import argparse
+from dataclasses import replace
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+ROOT = Path(__file__).resolve().parents[1]
+ARDUINO = ROOT / "tests/arduino"
+sys.path[:0] = [str(ROOT / "tools"), str(ARDUINO / "S3DualTasksOta")]
+import arduino_release_profile as release
+import build as recipe
+import check as audit
+
+PROFILE = "esp32s3-dual-tasks4-v1"
+SPKI = "02879e20a6ad6e021ed7e6c857f0a351db14b1568c467db519aac09920b6d061"
+NAME = "S3DualTasksPilot"
+FLAGS = [*recipe.DUAL_FLAGS, "INTERNAL_S3_DUAL_TASKS_PILOT=1"]
+PREFIX = "src/BlinkerV2/arduino/config/"
+REQUIRED = audit.DUAL_REQUIRED + (
+    "TaskCloudTransport<", "buildTaskListPage(", "verifyTypedTaskManagementGrant(",
+    "TaskManagementSession::bindTypedGrant(",
+)
+FORBIDDEN = ("SignedReceiver<", "MaintenanceWindow<", "UpdateClass::begin", "WiFiWindow::")
+digest = recipe.digest
+require = audit.require
+
+
+def unique_object(pairs):
+    value = dict(pairs)
+    require(len(value) == len(pairs), "duplicate JSON fields")
+    return value
+
+
+def external(path, limit):
+    path = path.resolve(strict=True)
+    require(path.is_file() and not path.is_relative_to(ROOT) and path.stat().st_size <= limit,
+            "expected a small external configuration file")
+    raw = path.read_bytes()
+    return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object), digest(raw)
+
+
+def profile_for_pilot(payload):
+    require(isinstance(payload, dict) and type(payload.get("schema")) is int, "expected schema 1")
+    p = release.parse_profile(payload)
+    require(p.cloud_task_pilot and p.allow_plain_storage,
+            "expected D4 public profile with explicit support for plain NVS")
+    raw = p.p256_keys[0].public_key
+    point = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw)
+    spki = point.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    require(digest(spki) == SPKI, "wrong company signer")
+    for pem in (p.cloud_session_ca_pem, p.mqtt_ca_pem):
+        require(re.fullmatch(r"(?:\s*-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+"
+                             r"-----END CERTIFICATE-----\s*)+", pem) and
+                x509.load_pem_x509_certificates(pem.encode()), "expected public CA certificates only")
+    # The manual-WiFi D4 graph is not this product. Keep the exact transport,
+    # firmware version, public key and storage decision; select the dual graph.
+    return replace(p, task_profile=None)
+
+
+def provisioning(value):
+    require(isinstance(value, dict) and set(value) == {"pop"} and isinstance(value["pop"], str)
+            and re.fullmatch(r"[!-~]{16,64}", value["pop"])
+            and value["pop"] != "LABTEST000000001", "invalid Security1 provisioning configuration")
+    return value["pop"]
+
+
+def render_headers(p):
+    portable = release.render_key_header(p, p256=False)
+    manual = release.cloud_task_guard()
+    require(portable.startswith(manual), "portable key header changed")
+    guard = ('#if !defined(BLINKER_INTERNAL_S3_DUAL_TASKS_PILOT) || '
+             '!BLINKER_ESP32_PROVISIONING_DUAL || !BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS\n'
+             '#error "S3 dual Tasks4 pilot only"\n#endif\n')
+    return {name: (guard + content).encode() for name, content in {
+        "OfficialConfig.h": release.render_config(p),
+        "Esp32ServerKeys.h": release.render_key_header(p, p256=True),
+        "PortableServerKeys.h": portable[len(manual):],
+    }.items()}
+
+
+def sketch_files():
+    files = {item: (recipe.HERE / item).read_bytes() for item in
+             ("BootPolicy.cpp", "NvsPreservation.cpp", "partitions.csv")}
+    files["PowerTrialHealth.h"] = (ARDUINO / "C3DualTasksOtaBoot/PowerTrialHealth.h").read_bytes()
+    files[NAME + ".ino"] = (ARDUINO / NAME / (NAME + ".ino")).read_bytes()
+    return files
+
+
+def embedded(image, p, pop):
+    for value in (p.control_host, p.firmware_version, p.cloud_session_ca_pem, p.mqtt_ca_pem, pop):
+        require(value.encode() + b"\x00" in image, "expected pilot configuration absent from image")
+    require(p.p256_keys[0].public_key in image, "company public key absent from image")
+    require(b"LAB3S327" not in image and b"LABTEST000000001" not in image, "probe data in image")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    for key in ("cli", "config", "profile", "provisioning", "output"):
+        parser.add_argument("--" + key, required=True, type=Path)
+    opts = parser.parse_args()
+    out = opts.output.resolve()
+    require(not out.exists() and not out.is_relative_to(ROOT) and not re.search(r"\s", str(out)),
+            "use a new, private output outside the repository, without spaces")
+    cli = opts.cli.resolve(strict=True)
+    config = opts.config.resolve(strict=True)
+    tools = config.parent / ".arduino-data/packages/esp32/tools/esp-x32/2601/bin"
+    require(cli.is_file() and config.is_file() and tools.is_dir(), "expected pinned Arduino SDK")
+    try:
+        public, profile_hash = external(opts.profile, 65536)
+        p = profile_for_pilot(public)
+    except (ValueError, TypeError, OSError) as exc:
+        raise SystemExit("Invalid external D4 public profile. Check TLS, key pin and storage policy.") from None
+    try:
+        pop = provisioning(external(opts.provisioning, 1024)[0])
+    except (ValueError, TypeError, OSError):
+        raise SystemExit("Expected an external JSON object containing only a new Security1 pop.") from None
+
+    headers = render_headers(p)
+    files = recipe.tracked_library()
+    files.update({PREFIX + k: v for k, v in headers.items()})
+    fixtures = sketch_files()
+    sketch = out / NAME
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    sketch.mkdir()
+    sources = recipe.write_library(files, out / "lib")
+    for name, data in fixtures.items():
+        (sketch / name).write_bytes(data)
+    # Never expose the provisioning value in build properties, arguments or receipts.
+    (sketch / "PilotProvisioning.h").write_text(
+        "#define BLINKER_V2_WIFI_PROV_POP " + release.cpp_string(pop) + "\n", encoding="ascii")
+    profile = {k: digest(v) for k, v in headers.items()}
+    inputs = dict(source=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+                  profileId=PROFILE, publicProfileSha256=profile_hash,
+                  libraryIdentitySha=sources[release.LIBRARY_IDENTITY_HEADER],
+                  sources=sources, flags=FLAGS, fqbn=recipe.FQBN, profile=profile,
+                  fixture={k: digest(v) for k, v in fixtures.items()}, writeAuthorized=False)
+    (out / "inputs.json").write_text(json.dumps(inputs, indent=2), encoding="utf-8")
+    command = recipe.compile_command(cli, config, out, FLAGS)
+    with (out / "compile.log").open("xb") as log:
+        result = subprocess.run(command + [sketch], stdout=log, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL)
+    if result.returncode:
+        raise SystemExit("Compilation failed. Check the private compile.log.")
+    require(json.loads((out / "inputs.json").read_bytes()) == inputs, "build inputs changed")
+    report = audit.inspect_graph(out, tools, name=NAME + ".ino", flags=FLAGS, headers=profile,
+                                 functions=audit.DUAL_FUNCTIONS, required=REQUIRED, forbidden=FORBIDDEN)
+    target = out / "target"
+    image = (target / (NAME + ".ino.bin")).read_bytes()
+    require(digest(image) == report["imageSha256"], "image changed after verification")
+    embedded(image, p, pop)
+    report.update(schema=1, profileId=PROFILE, signatureAlgorithm=2, keyId=1, p256SpkiSha256=SPKI,
+                  p256RawSha256=digest(p.p256_keys[0].public_key), publicProfileSha256=profile_hash,
+                  taskCapacity=4, taskTargets=["power:bool"], taskList=True, typedBle=True,
+                  deviceProof=True, cloudTasks=True, cloudTls=True, mqttTls=True, controlHost=p.control_host,
+                  controlPort=p.control_port, firmwareVersion=p.firmware_version, allowPlainStorage=True,
+                  otaWindow=False, hardwareVerified=False, writeAuthorized=False, runtimeSigningMatched=False,
+                  bootloaderSha256=digest((target / (NAME + ".ino.bootloader.bin")).read_bytes()))
+    with (out / "verification.json").open("x", encoding="utf-8") as dest:
+        json.dump(report, dest, indent=2)
+    print("S3 pilot verified locally:", len(image), "bytes, SHA256", report["imageSha256"])
+
+
+if __name__ == "__main__":
+    main()

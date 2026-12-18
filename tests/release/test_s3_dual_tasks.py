@@ -1,0 +1,192 @@
+"""Offline checks for the S3 pilot. No SDK invocation, real PoP or target keys."""
+import copy
+import hashlib
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tests/release")]
+import build_s3_dual_tasks as pilot
+from test_cloud_task_profile import payload
+from test_cloud_wifi_profile import preprocessor
+
+# SHA256 of the existing public 2G test point's DER SubjectPublicKeyInfo.
+FIXTURE_PIN = "dc0ce633dbcc913dafafa4b89ac44d8ce683fdfc3f60c8bdf21213b9f2b534ba"
+POP = "synthetic-only-01"
+
+
+def fixture():
+    config = payload()
+    config["control"]["host"] = "test-host.example.org"
+    config["firmware_version"] = "s3-test-build"
+    return config
+
+
+class PilotInputs(unittest.TestCase):
+    def test_approved_pin_cannot_be_selected_by_json(self):
+        with self.assertRaisesRegex(ValueError, "wrong company signer"):
+            pilot.profile_for_pilot(fixture())
+        with self.assertRaises(ValueError):
+            pilot.profile_for_pilot(dict(fixture(), spki_sha256=FIXTURE_PIN))
+
+    @patch.object(pilot, "SPKI", FIXTURE_PIN)
+    def test_same_public_material_without_manual_graph(self):
+        source = fixture()
+        p = pilot.profile_for_pilot(source)
+        self.assertIsNone(p.task_profile)
+        self.assertEqual(p.control_host, source["control"]["host"])
+        self.assertEqual(p.p256_keys[0].public_key.hex(), source["server_keys"]["p256"][0]["public_key"])
+        headers = pilot.render_headers(p)
+        self.assertEqual(set(headers), set(pilot.recipe.HEADERS))
+        for header in headers.values():
+            self.assertIn(b"BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS", header)
+            self.assertNotIn(pilot.release.cloud_task_guard().encode(), header)
+            self.assertNotIn(POP.encode(), header)
+        self.assertIn(b"P256ServerPublicKey(1U", headers["Esp32ServerKeys.h"])
+        self.assertIn(b"serverSigningKeys = nullptr", headers["PortableServerKeys.h"])
+
+    @patch.object(pilot, "SPKI", FIXTURE_PIN)
+    def test_reject_incompatible_profile_and_extra_data(self):
+        changes = [
+            lambda p: p.update(schema=True), lambda p: p.update(allow_plain_storage=False),
+            lambda p: p.update(channel="production"), lambda p: p.update(device_key="extra"),
+            lambda p: p["control"].update(host="bad.invalid"), lambda p: p["control"].update(port=80),
+            lambda p: p["control"].update(mqtt_tls=False), lambda p: p["control"].update(cloud_session_tls=False),
+            lambda p: p["control"].update(mqtt_ca_pem=p["control"]["mqtt_ca_pem"] + "\nextra"),
+            lambda p: p["control"].update(cloud_session_ca_pem="-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----"),
+            lambda p: p["server_keys"]["p256"][0].update(id=2),
+            lambda p: p["server_keys"]["p256"][0].update(public_key="04" + "00" * 64),
+            lambda p: p["server_keys"]["p256"][0].update(private_key="extra"),
+        ]
+        for i, change in enumerate(changes):
+            config = fixture()
+            change(config)
+            with self.subTest(case=i), self.assertRaises(ValueError):
+                pilot.profile_for_pilot(config)
+
+    def test_pop_explicit_no_extra_fields_or_conflicting_json(self):
+        self.assertEqual(pilot.provisioning({"pop": POP}), POP)
+        self.assertEqual(pilot.provisioning({"pop": "X" * 64}), "X" * 64)
+        for invalid in [None, {}, [], {"pop": POP, "ssid": "example"}, {"pop": POP, "password": "example"},
+                        *({"pop": v} for v in [None, 5, "x" * 15, "x" * 65, "LABTEST000000001",
+                                              POP + "\0", POP + "\n", POP + " "])]:
+            with self.assertRaises(ValueError):
+                pilot.provisioning(invalid)
+        with self.assertRaises(ValueError):
+            json.loads('{"pop":"first","pop":"second"}', object_pairs_hook=pilot.unique_object)
+        with self.assertRaises(ValueError):
+            pilot.external(Path(__file__), 65536)
+
+    @patch.object(pilot, "SPKI", FIXTURE_PIN)
+    def test_no_old_image_or_mismatched_embedded_inputs(self):
+        p = pilot.profile_for_pilot(fixture())
+        parts = [p.p256_keys[0].public_key] + [v.encode() + b"\x00" for v in
+                 (p.control_host, p.firmware_version, p.cloud_session_ca_pem, p.mqtt_ca_pem, POP)]
+        parts = list(dict.fromkeys(parts))
+        image = b"".join(parts)
+        pilot.embedded(image, p, POP)
+        for part in parts:
+            with self.assertRaises(ValueError):
+                pilot.embedded(image.replace(part, b""), p, POP)
+        for marker in (b"LABTEST000000001", b"LAB3S327"):
+            with self.assertRaises(ValueError):
+                pilot.embedded(image + marker, p, POP)
+
+
+class PilotBuild(unittest.TestCase):
+    def test_compile_only_and_isolated_from_ota_fixture(self):
+        self.assertEqual(pilot.recipe.FLAGS, [*pilot.recipe.DUAL_FLAGS, "S3_OTA_LINK_TEST=1"])
+        cmd = pilot.recipe.compile_command("cli", "config", Path("out"), pilot.FLAGS)
+        self.assertEqual(cmd[1], "compile")
+        self.assertNotIn("upload", cmd)
+        self.assertNotIn("--port", cmd)
+        self.assertIn("FlashSize=16M,PartitionScheme=custom,PSRAM=disabled", pilot.recipe.FQBN)
+        self.assertIn("EraseFlash=none", pilot.recipe.FQBN)
+        self.assertIn("upload.maximum_size=3145728", cmd)
+        for item in ("esp_partition_erase_range", "protocomm_security1", "protocomm_req_handle"):
+            self.assertIn("--wrap=" + item, " ".join(map(str, cmd)))
+        for flag in ("ESP32_PROVISIONING_DUAL", "INTERNAL_PROVISION_MODE_MAINTENANCE",
+                     "ENABLE_ADMIN_BLE_TASK_DEVICE_PROOF", "ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS",
+                     "ENABLE_ADMIN_BLE_TASK_MANAGEMENT", "ENABLE_TASK_LIST", "ENABLE_TASKS"):
+            self.assertIn(flag + "=1", pilot.FLAGS)
+        self.assertIn("TASK_CAPACITY=4", pilot.FLAGS)
+        self.assertNotIn("S3_OTA_LINK_TEST=1", pilot.FLAGS)
+        sketch = pilot.sketch_files()
+        source = sketch[pilot.NAME + ".ino"].decode()
+        for bad in ("BlinkerWiFiOTA.h", ".arm(", "digitalWrite(", "pinMode(", "analogWrite(",
+                    "WiFi.begin(", "requestInitialProvisioningWindow(", "ESP.restart("):
+            self.assertNotIn(bad, source)
+        self.assertIn("Blinker.enableTasks(power) && Blinker.begin(power, uptimeSeconds)", source)
+        self.assertIn(b"BlinkerEsp32OtaNvsPreservation.h", sketch["NvsPreservation.cpp"])
+
+    def test_layout_and_sector_rounding(self):
+        entries = [(1, 2, 0x9000, 0x5000, b"nvs"), (1, 0, 0xe000, 0x2000, b"otadata"),
+                   (0, 0x10, 0x10000, 0x300000, b"app0"), (1, 0x82, 0x310000, 0xe0000, b"spiffs"),
+                   (1, 3, 0x3f0000, 0x10000, b"coredump"), (0, 0x11, 0x400000, 0x300000, b"app1")]
+        table = b"".join(struct.pack("<HBBII16sI", 0x50aa, *part, 0) for part in entries)
+        table += b"\xeb\xeb" + b"\xff" * 14 + hashlib.md5(table, usedforsecurity=False).digest()
+        table = table.ljust(0xc00, b"\xff")
+        image = bytearray(4097)
+        image[0], image[3], image[12] = 0xe9, 0x40, 9
+        report = pilot.audit.capacity(table, image)
+        self.assertEqual(report["slots"], [(0x10000, 0x300000), (0x400000, 0x300000)])
+        self.assertEqual(report["freeAfterRounding"], 0x300000 - 8192)
+        with self.assertRaisesRegex(ValueError, "partition"):
+            pilot.audit.capacity(table.replace(b"nvs", b"bad"), image)
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            pilot.audit.capacity(table, image.ljust(0x300001, b"\xff"))
+        image[12] = 5
+        with self.assertRaisesRegex(ValueError, "S3"):
+            pilot.audit.capacity(table, image)
+
+    @patch.object(pilot, "SPKI", FIXTURE_PIN)
+    def test_failed_compile_preserves_private_output_and_no_success_receipt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out, config = root / "fresh", root / "config"
+            (root / ".arduino-data/packages/esp32/tools/esp-x32/2601/bin").mkdir(parents=True)
+            config.touch()
+            (root / "public.json").write_text(json.dumps(fixture()))
+            (root / "provision.json").write_text(json.dumps({"pop": POP}))
+            args = ["builder", "--cli", sys.executable, "--config", config, "--profile", root / "public.json",
+                    "--provisioning", root / "provision.json", "--output", out]
+            with patch.object(sys, "argv", list(map(str, args))), \
+                    patch.object(pilot.recipe, "tracked_library", return_value={}), \
+                    patch.object(subprocess, "check_output", return_value="host-test"), \
+                    patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
+                with self.assertRaisesRegex(SystemExit, "Compilation failed"):
+                    pilot.main()
+                self.assertNotIn(POP, repr(run.call_args))
+                self.assertNotIn(POP, (out / "inputs.json").read_text())
+                self.assertFalse((out / "verification.json").exists())
+                with self.assertRaisesRegex(ValueError, "new"):
+                    pilot.main()
+                run.assert_called_once()
+
+    @patch.object(pilot, "SPKI", FIXTURE_PIN)
+    def test_actual_task_config_preprocessor(self):
+        compiler = preprocessor()
+        if not compiler:
+            self.skipTest("No host C++ preprocessor")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "graph.cpp"
+            header = pilot.render_headers(pilot.profile_for_pilot(fixture()))["OfficialConfig.h"]
+            path.write_bytes(header + b'\n#include <BlinkerV2/arduino/config/TaskConfig.h>\n')
+            command = [compiler, "-E", "-x", "c++", "-I", str(ROOT / "src"), "-DARDUINO_ARCH_ESP32=1"]
+            command += ["-DBLINKER_" + s for s in pilot.FLAGS]
+            for extra in ([], ["-DBLINKER_ESP32_PROVISIONING_BLE=1"],
+                          ["-DBLINKER_ESP32_PROVISIONING_SOFTAP=1"], ["-DBLINKER_TASK_CAPACITY=5"],
+                          ["-DBLINKER_ENABLE_ADMIN_BLE_TASK_DEVICE_PROOF=0"]):
+                result = subprocess.run(command + extra + [str(path)], capture_output=True, timeout=20)
+                with self.subTest(extra=extra):
+                    self.assertEqual(result.returncode == 0, not extra, result.stderr[:400])
+
+
+if __name__ == "__main__":
+    unittest.main()
