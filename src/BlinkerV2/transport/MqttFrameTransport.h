@@ -5,6 +5,7 @@
 #include "../interface/IMqttClient.h"
 #include "../protocol/bbp2/Frame.h"
 #include "IFrameTransport.h"
+#include "ConnectionStartGate.h"
 
 namespace blinker {
 
@@ -54,6 +55,11 @@ public:
     // transport prevents an unavailable link from triggering blocking
     // DNS/TCP/TLS work while local transports still need service.
     void setNetworkAvailable(bool available);
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    void setConnectGate(ConnectionStartGate::Pending pending, const void* owner) {
+        connectGate_.bind(pending, owner);
+    }
+#endif
     bool networkAvailable() const { return networkAvailable_; }
 
     Result start() override;
@@ -91,6 +97,9 @@ private:
     static bool valid(StringView value);
 
     IMqttClient& mqtt_;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    ConnectionStartGate connectGate_;
+#endif
     IClock& clock_;
     MqttFrameTransportConfig config_;
     SessionCredentials credentials_;

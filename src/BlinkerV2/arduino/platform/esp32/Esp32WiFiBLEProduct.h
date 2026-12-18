@@ -199,6 +199,11 @@ public:
           {
 #if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
         direct_.configureAdminTasks(extension_.adminBleTaskAdapter(), extension_.adminBleAuthority(), stack_.clock());
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS && defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+        stack_.setConnectGate([](const void* owner) {
+            return static_cast<const DirectBleExtension<Platform>*>(owner)->adminExchangePending();
+        }, &direct_);
+#endif
 #endif
 #if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
 #if defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
@@ -220,6 +225,9 @@ public:
         if (client_) direct_.detach(*client_);
 #endif
 #if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS && defined(BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS) && BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS
+        stack_.setConnectGate(nullptr, nullptr);
+#endif
         direct_.releaseAdminTasks();
 #elif defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
         direct_.releaseModeMaintenance();

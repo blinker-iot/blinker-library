@@ -90,6 +90,11 @@ public:
             adminTransport_ = new (adminStorage_) AdminBleTaskTransport(transport_, clock, adapter, adminPeer_, authority,
                 MutableByteSpan(adminWorkspace_, sizeof(adminWorkspace_)), true, &transport_);
     }
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    bool adminExchangePending() const {
+        return adminTransport_ && adminTransport_->exchangePending();
+    }
+#endif
     void releaseAdminTasks() {
 #if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
         releaseModeMaintenance();

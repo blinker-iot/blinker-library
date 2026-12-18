@@ -4,6 +4,7 @@
 #include <BlinkerV2/core/SecureMemory.h>
 #include <BlinkerV2/interface/IClock.h>
 #include <BlinkerV2/interface/IHttpClient.h>
+#include <BlinkerV2/transport/ConnectionStartGate.h>
 
 #include <IPAddress.h>
 
@@ -43,6 +44,12 @@ public:
           statusParsed_(false) {
         host_[0] = '\0';
     }
+
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    void setConnectGate(ConnectionStartGate::Pending pending, const void* owner) {
+        connectGate_.bind(pending, owner);
+    }
+#endif
 
     Result start(const HttpRequest& request) override {
         stop();
@@ -104,6 +111,10 @@ public:
                 return;
             }
             if (phase_ == PhaseConnect) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+                // The original request timeout above still includes this wait.
+                if (connectGate_.defer(clock_.monotonicMillis())) return;
+#endif
                 if (!connectClient(client_, host_, request_.port)) {
                     fail(ErrorCode::NotConnected);
                     return;
@@ -202,6 +213,9 @@ public:
     ErrorCode lastError() const override { return currentError_; }
 
     void stop() override {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+        connectGate_.reset();
+#endif
         client_.stop();
         secureClear(host_, sizeof(host_));
         secureClear(requestHeader_, sizeof(requestHeader_));
@@ -600,6 +614,9 @@ private:
     }
 
     TClient& client_;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    ConnectionStartGate connectGate_;
+#endif
     HttpSecurity actualSecurity_;
     IClock& clock_;
     HttpRequest request_;

@@ -34,7 +34,7 @@ inline bool blockSend=false;
 inline size_t failPacketAbove=0;
 inline bool holdDisconnect=false;
 inline unsigned sendAttempts=0,disconnectRequests=0;
-inline std::function<void()> onLinkPoll,onSendPacket;
+inline std::function<void()> onLinkPoll,onSendPacket,onCloudConnect;
 inline uint8_t expectedGrantDigest[32]={};
 inline unsigned signatureCalls=0;
 inline bool rejectSignature=false;
@@ -112,7 +112,10 @@ public:
 };
 namespace integration{namespace official_detail{
 class FixtureNetworkClient{
-public:void setCACert(const char*){}template<class T>int connect(T,uint16_t,int32_t=0){return 0;}
+public:void setCACert(const char*){}template<class T>int connect(T,uint16_t,int32_t=0){
+ if(native_fixture::onCloudConnect)native_fixture::onCloudConnect();
+ return 0;
+}
  size_t write(const uint8_t*,size_t n){return n;}int available(){return 0;}int read(){return -1;}bool connected(){return false;}void stop(){}
 };
 class FixtureStation:public IWifiStation{

@@ -5,6 +5,7 @@
 #include "../transport/IFrameTransport.h"
 #include "../transport/BleFrameTransport.h"
 #include "AdminBleTaskConfig.h"
+#include "../transport/ConnectionStartGate.h"
 namespace blinker {
 class AdminBleTaskTransport final : public IFrameTransport, public IBleRecordSendLease {
 public:
@@ -13,6 +14,16 @@ public:
  Result start() override { if(!adminTaskHandlerInstalled() || !workspace_.data || workspace_.size!=212 || !secureWire_ || static_cast<IFrameTransport*>(secureWire_)!=&wire_ || hasReplyLeases())return Result::failure(ErrorCode::NotConfigured); auto r=wire_.start();started_=bool(r);return r; }
  void stop() override {started_=false;resetConnection();wire_.stop();}
  bool busy() const {return stage_!=Empty || hasReplyLeases();}
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+ // A prepared session may outlive the outgoing challenge. A Commit, in turn,
+ // consumes the session before both TX1 result/proof leases have drained.
+ bool exchangePending() const {
+     if (leaseFailed_ || !current() || rootGeneration_ != adapter_.rootGeneration()) return false;
+     const uint32_t age = clock_.monotonicMillis() - receivedAt_;
+     return (busy() && age < budget_) ||
+            (age < ConnectionStartGate::maxDelayMillis && adapter_.pending(source_));
+ }
+#endif
  bool adminTaskHandlerInstalled() const override {return BLINKER_ENABLE_ADMIN_BLE_TASKS && enabled_;}
  uint32_t protocolFeatures() const override {AdminBlePeerBinding p;return adminTaskHandlerInstalled() && peer_.observe(p) && (!leaseFailed_ || p.generation!=failedGeneration_) && authority_.matches(p,adapter_.rootGeneration()) ? (bbp2::FeatureTaskManagement | (BLINKER_ENABLE_ADMIN_BLE_TASK_DEVICE_PROOF ? bbp2::FeatureAdminBleTaskDeviceProof : 0U) | (BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS ? bbp2::FeatureAdminBleTaskTypedGrant : 0U)):0;}
  uint32_t sessionPermissions(uint32_t s) const override{return wire_.sessionPermissions(s);}

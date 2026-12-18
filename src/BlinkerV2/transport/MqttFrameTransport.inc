@@ -121,6 +121,9 @@ void MqttFrameTransport::setNetworkAvailable(bool available) {
     }
 
     networkAvailable_ = available;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    connectGate_.reset();
+#endif
     attemptedConnect_ = false;
     if (!started_) {
         return;
@@ -159,6 +162,9 @@ Result MqttFrameTransport::start() {
 }
 
 void MqttFrameTransport::stop() {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    connectGate_.reset();
+#endif
     started_ = false;
     attemptedConnect_ = false;
     notifyDisconnected();
@@ -191,6 +197,9 @@ void MqttFrameTransport::poll(uint32_t budgetMicros) {
     if (!attemptedConnect_ ||
         static_cast<uint32_t>(now - lastConnectAttempt_) >=
             config_.reconnectDelayMillis) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+        if (connectGate_.defer(now)) return;
+#endif
         connectNow();
     }
 }

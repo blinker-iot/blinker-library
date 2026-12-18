@@ -208,6 +208,12 @@ public:
         return cloudSession_;
     }
     MqttFrameTransport& mqttTransport() { return mqttTransport_; }
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    void setConnectGate(ConnectionStartGate::Pending pending, const void* owner) {
+        controlHttp_.setConnectGate(pending, owner);
+        mqttTransport_.setConnectGate(pending, owner);
+    }
+#endif
 
 private:
     Platform& platform_;

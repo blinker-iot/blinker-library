@@ -254,8 +254,169 @@ static void cloudList(bool compact) {
 }
 
 #ifndef BLINKER_TEST_PILOT_MIGRATION
+// The HAL normally fails every HTTP connect immediately. Make its second
+// attempt cost one slow synchronous connect while the proof pair is in flight.
+static void cloudDuringCommit(bool write) {
+    seedSnapshot(!write);
+    const auto before = hw::blobs;
+    ListFixture f;
+    f.negotiate();
+    if (write) {
+        hw::now += 60000; // Pass the engine's cold start write guard.
+        f.poll(2);
+    }
+    TaskReadPrepare read;
+    read.catalog = true;
+    auto c = write ? f.createPrepare() : f.readPrepare(read);
+    const auto writes = hw::writes;
+    const auto signatures = hw::signatureCalls;
+    unsigned calls = 0, framesAtDial = 0;
+    hw::onCloudConnect = [&] {
+        ++calls;
+        for (const auto& p : hw::packets) {
+            ble::FragmentView fragment;
+            CHECK(ble::parseFragment(ByteView(p.data(), p.size()), fragment));
+            if (fragment.header.flags & ble::FragmentFlagEnd) ++framesAtDial;
+        }
+        std::cerr << "native connect while completed frames=" << framesAtDial << "\n";
+        hw::now += 3100;
+    };
+    hw::now += write ? 2100 : 1100; // A real control-plane retry is now due.
+    f.poll(); // Schedule PhaseConnect. The next poll receives Commit.
+    CHECK(!calls);
+    auto response = f.commitTyped(c, write ? TaskGrantOperationTag::Create : TaskGrantOperationTag::Catalog);
+    f.poll(2);
+    hw::onCloudConnect = nullptr;
+    CHECK(calls == 1 && framesAtDial == 2 && f.verifiedMacPairs == 1);
+    CHECK(hw::signatureCalls == signatures + 1);
+    if (write) {
+        CHECK(response.kind == TaskManagementResultKind::Mutation && response.tableRevision == 1);
+        CHECK(!response.mutation.replayed && hw::writes == writes + 1);
+    } else {
+        CHECK(response.kind == TaskManagementResultKind::Catalog && hw::blobs == before);
+    }
+}
+
+static void abandonedPrepare(bool disconnected) {
+    seedSnapshot(true);
+    ListFixture f;
+    f.negotiate();
+    TaskReadPrepare read;
+    read.catalog = true;
+    f.readPrepare(read);
+    unsigned calls = 0;
+    hw::onCloudConnect = [&] { ++calls; };
+    hw::now += 1100;
+    f.poll(4);
+    CHECK(!calls);
+    if (disconnected) {
+        CHECK(Esp32NimBleLink::instance->disconnectSession(91));
+    } else {
+        hw::now += 1899;
+        f.poll(2);
+        CHECK(!calls);
+        hw::now += 1;
+    }
+    f.poll(2);
+    CHECK(calls == 1);
+    hw::onCloudConnect = nullptr;
+}
+
+static void boundedDial() {
+    ArduinoClock clock;
+    FixtureNetworkClient net;
+    bool pending = true;
+    auto hold = [](const void* p) { return *static_cast<const bool*>(p); };
+    ArduinoClientHttpAdapter<FixtureNetworkClient> http(net, HttpSecurity::Tls, clock);
+    http.setConnectGate(hold, &pending);
+    unsigned calls = 0;
+    hw::onCloudConnect = [&] { ++calls; };
+    uint8_t buffer[128];
+    HttpRequest request;
+    request.host = StringView("synthetic");
+    request.port = 443;
+    request.target = StringView("/session");
+    request.responseBuffer = MutableByteSpan(buffer, sizeof(buffer));
+    request.timeoutMillis = 500;
+    CHECK(http.start(request));
+    http.poll(100);
+    CHECK(http.state() == HttpClientState::InProgress && calls == 0);
+    hw::now += 500;
+    http.poll(100);
+    CHECK(http.state() == HttpClientState::Failed && calls == 0);
+    pending = false;
+    CHECK(http.start(request));
+    http.poll(100);
+    CHECK(calls == 1);
+    hw::onCloudConnect = nullptr;
+
+    PubSubClient socket(net);
+    PubSubClientAdapter<> adapter(socket, MqttSecurity::Tls, 512, 1);
+    MqttFrameTransportConfig config;
+    config.maxFrameSize = 256;
+    MqttFrameTransport mqtt(adapter, clock, config);
+    mqtt.setConnectGate(hold, &pending);
+    SessionCredentials credentials;
+    credentials.broker = BrokerKind::Blinker;
+    credentials.host = StringView("synthetic");
+    credentials.port = 8883;
+    credentials.security = MqttSecurity::Tls;
+    credentials.clientId = credentials.username = credentials.password = StringView("fixture");
+    credentials.publishTopic = StringView("up");
+    credentials.subscribeTopic = StringView("down");
+    CHECK(mqtt.configure(credentials) && mqtt.start());
+    hw::now = UINT32_MAX - 1100;
+    pending = true;
+    mqtt.poll(100);
+    CHECK(!socket.connectCalls && mqtt.state() == TransportState::Starting);
+    hw::now += 2999;
+    mqtt.poll(100);
+    CHECK(!socket.connectCalls);
+    ++hw::now;
+    mqtt.poll(100);
+    CHECK(socket.connectCalls == 1 && mqtt.state() == TransportState::Online);
+    const auto polls = socket.loopCalls;
+    mqtt.poll(100);
+    CHECK(socket.loopCalls == polls + 1 && socket.connectedValue);
+    socket.connectedValue = false;
+    mqtt.poll(100);
+    CHECK(mqtt.state() == TransportState::Backoff);
+    hw::now += config.reconnectDelayMillis;
+    mqtt.poll(100);
+    CHECK(socket.connectCalls == 1);
+    pending = false;
+    mqtt.poll(100);
+    CHECK(socket.connectCalls == 2 && mqtt.state() == TransportState::Online);
+    // Suspension cannot hide lost credentials or retry a terminal rejection.
+    pending = true;
+    mqtt.setNetworkAvailable(false);
+    mqtt.poll(100);
+    CHECK(!socket.connectedValue && socket.connectCalls == 2);
+    mqtt.setNetworkAvailable(true);
+    mqtt.poll(100);
+    CHECK(socket.connectCalls == 2);
+    socket.connectResult = false;
+    socket.stateValue = MQTT_CONNECT_UNAUTHORIZED;
+    pending = false;
+    mqtt.poll(100);
+    CHECK(mqtt.state() == TransportState::Error && mqtt.lastError() == ErrorCode::AuthenticationRequired);
+    hw::now += config.reconnectDelayMillis;
+    mqtt.poll(100);
+    CHECK(socket.connectCalls == 3);
+    mqtt.stop();
+}
+
 int main(int argc,char** argv){try{
  CHECK(argc==2);const std::string selected=argv[1];
+ if (selected=="abandoned-prepare" || selected=="disconnected-prepare") {
+  abandonedPrepare(selected=="disconnected-prepare");
+  return 0;
+ }
+ if (selected=="bounded-dial") { boundedDial(); return 0; }
+ if (selected=="cloud-during-commit" || selected=="cloud-during-write") {
+  cloudDuringCommit(selected=="cloud-during-write");
+  return 0;
+ }
  if (selected=="cloud-compact" || selected=="cloud-multipage") {
   cloudList(selected=="cloud-compact");
   return 0;
@@ -272,5 +433,5 @@ int main(int argc,char** argv){try{
   <<",\"records\":"<<seeded.records.size()<<",\"typedTag\":12,\"storeUnchanged\":true,\"successfulReadMacPairs\":"<<f.verifiedMacPairs
   <<",\"staleCommitProducedNoTaskFrame\":"<<(selected=="stale-revision"?"true":"false")<<",\"phoneAcceptance\":false}\n";
  return 0;
-}catch(const std::exception&){std::cerr<<"LIST_SELECTED_FAILED\n";return 1;}}
+}catch(const std::exception& error){std::cerr<<"LIST_SELECTED_FAILED "<<error.what()<<"\n";return 1;}}
 #endif
