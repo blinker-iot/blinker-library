@@ -8,9 +8,11 @@
 #define CHECK(value) do { if (!(value)) { std::fprintf(stderr, "failed line %d\n", __LINE__); std::abort(); } } while (0)
 extern "C" bool verifyRollbackLater(void);
 UpdateFixture Update;
+EspFixture ESP;
 
 namespace {
 using namespace blinker::ota;
+uint32_t flashBytes = 0x800000;
 esp_partition_t running{ESP_PARTITION_TYPE_APP, 17, 0x210000, 0x200000, 4096};
 esp_partition_t previous{ESP_PARTITION_TYPE_APP, 16, 0x10000, 0x200000, 4096};
 esp_partition_t metadata{ESP_PARTITION_TYPE_DATA, 0, 0xe000, 8192, 4096};
@@ -24,13 +26,19 @@ const char* mode;
 bool test(const char* value) { return !std::strcmp(mode, value); }
 }
 
+uint32_t EspFixture::getFlashChipSize() const { return flashBytes; }
 const esp_partition_t* esp_ota_get_running_partition() { return test("missing") ? nullptr : &running; }
 const esp_partition_t* esp_ota_get_boot_partition() { return boot; }
 const esp_partition_t* esp_ota_get_next_update_partition(const esp_partition_t* from) {
     CHECK(!from);
-    return &previous;
+    return test("capacity-factory-only") ? nullptr : &previous;
 }
-esp_err_t esp_partition_read(const esp_partition_t*, uint32_t, void*, size_t) { return ESP_FAIL; }
+esp_err_t esp_partition_read(const esp_partition_t* part, uint32_t offset, void* data, size_t n) {
+    if (!test("capacity-factory") && !test("capacity-factory-only")) return ESP_FAIL;
+    CHECK(part == &metadata && (offset == 0 || offset == metadata.erase_size) && n == 32);
+    std::memset(data, 0xff, n);
+    return ESP_OK;
+}
 const esp_partition_t* esp_partition_find_first(int type, int subtype, const char* label) {
     CHECK(type == ESP_PARTITION_TYPE_DATA && subtype == ESP_PARTITION_SUBTYPE_DATA_OTA && !label);
     return test("missing-metadata") ? nullptr : &metadata;
@@ -57,6 +65,54 @@ esp_err_t esp_ota_mark_app_invalid_rollback() {
     image = ESP_OTA_IMG_INVALID;
     if (!test("rollback-mismatch")) boot = &previous;
     return ESP_OK;
+}
+
+void capacityCases() {
+    image = ESP_OTA_IMG_VALID;
+    esp_partition_t alternate = running;
+    // Historical ClassicEsp32DualOta full -Oz image, size only.
+    constexpr uint32_t classicBytes = 1413792;
+    if (test("capacity-boot-size")) { alternate.size -= 4096; boot = &alternate; }
+    else if (test("capacity-boot-subtype")) { alternate.subtype = 16; boot = &alternate; }
+    else if (test("capacity-duplicate-slot")) previous.subtype = running.subtype;
+    else if (test("capacity-overlap-before")) previous.size += 4096;
+    else if (test("capacity-overlap-after")) previous.address = running.address + 0x10000;
+    else if (test("capacity-slot-metadata")) metadata.address += 4096;
+    else if (test("capacity-running-metadata")) metadata.address = running.address;
+    else if (test("capacity-overflow")) previous.address = 0xffff0000;
+    else if (test("capacity-past-flash")) previous.address = 0x610000;
+    else if (test("capacity-flash-unknown")) flashBytes = 0;
+    else if (test("capacity-erase-unknown")) previous.erase_size = 0;
+    else if (test("capacity-partial-sector")) previous.size -= 1;
+    else if (test("capacity-factory-only")) {
+        flashBytes = 0x200000;
+        running = {ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, 0x10000, 0x1e0000, 4096};
+        slots = 0;
+    } else if (test("capacity-factory")) {
+        running.subtype = ESP_PARTITION_SUBTYPE_APP_FACTORY;
+        slots = 1;
+    } else if (test("capacity-classic")) {
+        flashBytes = 0x400000;
+        running.address = 0x150000;
+        running.size = previous.size = 0x140000;
+    } else if (test("capacity-next-larger")) {
+        flashBytes = 0x400000;
+        running.address = 0x10000;
+        running.size = 0x140000;
+        previous.address = 0x150000;
+        previous.size = 0x1b0000;
+    } else CHECK(false);
+    detail::EspUpdate update;
+    if (test("capacity-classic") || test("capacity-next-larger") || test("capacity-factory")) {
+        CHECK(update.capacity() == previous.size);
+        CHECK(!update.begin(previous.size + 1) && !Update.starts);
+        if (test("capacity-classic")) CHECK(!update.begin(classicBytes) && !Update.starts);
+        CHECK(update.begin(test("capacity-next-larger") ? classicBytes : previous.size) && Update.starts == 1);
+    } else {
+        CHECK(!update.begin(4096) && !Update.starts);
+        CHECK(!update.capacity());
+    }
+    CHECK(!accepts && !rejects);
 }
 
 void trialCases() {
@@ -134,6 +190,7 @@ int main(int argc, char** argv) {
     CHECK(confirmHealthyBoot(noHook) == BootDecision::Refused);
     CHECK(selectRollback(noHook) == BootDecision::Refused);
     CHECK(verifyRollbackLater());
+    if (!std::strncmp(mode, "capacity-", 9)) { capacityCases(); return 0; }
     if (test("trial-business")) { businessChecks(); return 0; }
     if (!std::strncmp(mode, "trial-", 6)) { trialCases(); return 0; }
     if (test("single-slot")) slots = 1;

@@ -495,6 +495,11 @@ foreach(arch ESP32 ESP8266)
     add_test(NAME blinker_ota_station_${arch} COMMAND blinker_ota_station_${arch})
 endforeach()
 foreach(boot_case missing missing-metadata single-slot small-metadata factory staged
+        capacity-boot-size capacity-boot-subtype capacity-duplicate-slot
+        capacity-overlap-before capacity-overlap-after capacity-slot-metadata
+        capacity-running-metadata capacity-overflow capacity-past-flash capacity-partial-sector
+        capacity-flash-unknown capacity-erase-unknown capacity-factory-only
+        capacity-factory capacity-classic capacity-next-larger
         trial-bad-timeout trial-healthy trial-timeout trial-late-healthy trial-failed trial-unknown
         trial-changed trial-lost-fallback trial-stable trial-new trial-business
         bad-query empty-record stable new aborted stale-review no-fallback lost-fallback

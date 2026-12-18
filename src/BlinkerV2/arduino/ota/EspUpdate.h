@@ -38,14 +38,17 @@ public:
         const esp_partition_t* slot = esp_ota_get_next_update_partition(nullptr);
         const esp_partition_t* metadata = esp_partition_find_first(
             ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
-        if (!running || !boot || !slot || running->address != boot->address ||
-            slot->address == running->address || slot->type != ESP_PARTITION_TYPE_APP ||
-            slot->subtype < ESP_PARTITION_SUBTYPE_APP_OTA_MIN ||
-            slot->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_MAX ||
-            !metadata || metadata->erase_size < 4096 || metadata->size / metadata->erase_size < 2) return 0;
+        const uint32_t flash = ESP.getFlashChipSize();
+        if (!regionFits(running, flash) || !regionFits(slot, flash) || !regionFits(metadata, flash) ||
+            !boot || running->type != ESP_PARTITION_TYPE_APP || boot->type != running->type ||
+            boot->address != running->address || boot->size != running->size ||
+            boot->subtype != running->subtype || !otaSlot(slot) || slot->subtype == running->subtype ||
+            overlaps(slot, running) || overlaps(slot, metadata) || overlaps(running, metadata) ||
+            metadata->size / metadata->erase_size < 2) return 0;
         // Boot selection may fall back to the first app on corrupt otadata.
         // No record is normal only for factory or an initial OTA_0 image.
         const bool factory = running->subtype == ESP_PARTITION_SUBTYPE_APP_FACTORY;
+        if (!factory && !otaSlot(running)) return 0;
         esp_ota_img_states_t state = ESP_OTA_IMG_INVALID;
         const esp_err_t query = factory ? ESP_ERR_NOT_FOUND : esp_ota_get_state_partition(running, &state);
         if (query == ESP_OK)
@@ -148,6 +151,28 @@ public:
     }
 
 private:
+#if defined(ARDUINO_ARCH_ESP32)
+    static bool otaSlot(const esp_partition_t* part) {
+        return part->type == ESP_PARTITION_TYPE_APP &&
+            part->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_MIN &&
+            part->subtype < ESP_PARTITION_SUBTYPE_APP_OTA_MAX;
+    }
+
+    // Check the complete erase ranges, not just the two starting addresses.
+    // Subtraction bounds both ends before overlaps() can add them.
+    static bool regionFits(const esp_partition_t* part, uint32_t flash) {
+        if (!part || !part->address || !part->size || part->address >= flash ||
+            part->size > flash - part->address) return false;
+        const uint32_t sector = part->erase_size;
+        return sector >= 4096 && !(sector & (sector - 1U)) &&
+            !((part->address | part->size) & (sector - 1U));
+    }
+
+    static bool overlaps(const esp_partition_t* a, const esp_partition_t* b) {
+        return a->address < b->address + b->size && b->address < a->address + a->size;
+    }
+#endif
+
     void restore() {
 #if defined(ARDUINO_ARCH_ESP8266)
         wifi_set_sleep_type(sleep_);
