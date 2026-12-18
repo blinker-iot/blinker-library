@@ -16,15 +16,10 @@
 #error "Expected the S3 dual provisioning, Cloud and Admin BLE Tasks4 List profile"
 #endif
 
-// Software only. Both task execution and remote writes report the same bool.
-BLINKER_PROPERTY(power, bool, blinker::readWrite());
-BLINKER_PROPERTY(uptimeSeconds, uint32_t, blinker::realtime(1000U));
+#include "PilotPanel.h"
 bool begun = false;
 blinker::ota::BootTrial trial;
 PowerTrialHealth health;
-
-void onPower(bool value) { power.report(value); }
-uint32_t sampleUptime() { return millis() / 1000U; }
 
 bool stationOnline() {
     if (WiFi.getMode() != WIFI_STA || WiFi.status() != WL_CONNECTED) return false;
@@ -48,12 +43,13 @@ static __attribute__((noinline)) void checkTrial() {
 
 void setup() {
     trial.begin(millis(), 120000U);
-    power.onWrite(onPower);
-    uptimeSeconds.onSample(sampleUptime);
-    begun = Blinker.enableTasks(power) && Blinker.begin(power, uptimeSeconds);
+    begun = pilot_panel::begin();
 }
 
 void loop() {
-    if (begun) Blinker.run();
+    if (begun) {
+        Blinker.run();
+        pilot_panel::poll(millis(), Blinker.status().cloudReady);
+    }
     if (trial.state() == blinker::ota::TrialState::Waiting) checkTrial();
 }

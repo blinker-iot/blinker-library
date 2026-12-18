@@ -89,13 +89,19 @@ def sketch_files():
     files = {item: (recipe.HERE / item).read_bytes() for item in
              ("BootPolicy.cpp", "NvsPreservation.cpp", "partitions.csv")}
     files["PowerTrialHealth.h"] = (ARDUINO / "C3DualTasksOtaBoot/PowerTrialHealth.h").read_bytes()
+    files["PilotPanel.h"] = (ARDUINO / NAME / "PilotPanel.h").read_bytes()
     files[NAME + ".ino"] = (ARDUINO / NAME / (NAME + ".ino")).read_bytes()
     return files
+
+
+PANEL_KEYS = ("power", "level", "count", "temperature", "preciseValue", "statusText", "refresh", "uptimeSeconds")
 
 
 def embedded(image, p, pop):
     for value in (p.control_host, p.firmware_version, p.cloud_session_ca_pem, p.mqtt_ca_pem, pop):
         require(value.encode() + b"\x00" in image, "expected pilot configuration absent from image")
+    for key in PANEL_KEYS:
+        require(key.encode("ascii") + b"\x00" in image, "missing pilot panel key: " + key)
     require(p.p256_keys[0].public_key in image, "company public key absent from image")
     require(b"LAB3S327" not in image and b"LABTEST000000001" not in image, "probe data in image")
 
@@ -158,6 +164,7 @@ def main():
     report.update(schema=1, profileId=PROFILE, signatureAlgorithm=2, keyId=1, p256SpkiSha256=SPKI,
                   p256RawSha256=digest(p.p256_keys[0].public_key), publicProfileSha256=profile_hash,
                   taskCapacity=4, taskTargets=["power:bool"], taskList=True, typedBle=True,
+                  embeddedPanelKeys=list(PANEL_KEYS),
                   deviceProof=True, cloudTasks=True, cloudTls=True, mqttTls=True, controlHost=p.control_host,
                   controlPort=p.control_port, firmwareVersion=p.firmware_version, allowPlainStorage=True,
                   otaWindow=False, hardwareVerified=False, writeAuthorized=False, runtimeSigningMatched=False,

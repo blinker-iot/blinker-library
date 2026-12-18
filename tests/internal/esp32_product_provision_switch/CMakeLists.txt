@@ -84,6 +84,7 @@ add_test(NAME actual_network_secure_task_health COMMAND network_maintenance_secu
 add_executable(pilot_migration pilot_migration.cpp)
 target_link_libraries(pilot_migration PRIVATE maintenance_s3)
 target_compile_definitions(pilot_migration PRIVATE $<TARGET_PROPERTY:network_maintenance_direct,COMPILE_DEFINITIONS>)
+add_test(NAME actual_pilot_panel COMMAND pilot_migration panel readings)
 foreach(case ble softap softap-no-info wifi-only bootstrap-only)
  add_test(NAME actual_pilot_migration_${case} COMMAND "${CMAKE_COMMAND}"
           "-DPROGRAM=$<TARGET_FILE:pilot_migration>" "-DSCENARIO=${case}"

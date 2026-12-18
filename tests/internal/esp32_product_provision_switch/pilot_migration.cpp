@@ -5,8 +5,56 @@
 #define BLINKER_V2_WIFI_PROV_POP "synthetic-pilot-only"
 #include "network_maintenance_secure.cpp"
 #include "../esp32_normal_ble_tasks_list/runner.cpp"
+#include <BlinkerWiFiBLE.h>
+#include "../../arduino/S3DualTasksPilot/PilotPanel.h"
 
 namespace {
+void testPanel() {
+    // Run the actual sketch's field registration and reports in a fresh process.
+    namespace panel = pilot_panel;
+    seed();
+    CHECK(panel::begin());
+    for (int i = 0; i < 6; ++i) Blinker.run();
+    CHECK(esp32WifiBleProduct().extension().taskServiceReady());
+    CHECK(panel::snapshot());
+    bool power = true;
+    int32_t level = 0;
+    uint32_t count = 0;
+    float temperature = 0;
+    double precise = 0;
+    StringView text;
+    CHECK(panel::power.current(power) && !power);
+    CHECK(panel::level.current(level) && level == 100);
+    CHECK(panel::statusText.current(text) && std::string(text.data, text.size) == "ready");
+    panel::onPower(true);
+    panel::onLevel(73);
+    std::string message(48, 'X');
+    panel::onStatus(StringView(message.data(), message.size()));
+    message.clear();
+    panel::poll(100, false);
+    CHECK(panel::count.current(count) && count == 0);
+    panel::poll(UINT32_MAX - 95, true);
+    CHECK(panel::count.current(count) && count == 1);
+    CHECK(panel::temperature.current(temperature) && temperature == panel::sampleTemperature());
+    CHECK(panel::preciseValue.current(precise) && precise > 3.141592653589793);
+    CHECK(panel::statusText.current(text) && std::string(text.data, text.size) == std::string(48, 'X'));
+    CHECK(panel::power.current(power) && power);
+    CHECK(panel::level.current(level) && level == 73);
+    panel::poll(4903, true);
+    CHECK(panel::count.current(count) && count == 1);
+    panel::poll(4904, true);
+    CHECK(panel::count.current(count) && count == 2);
+    panel::onRefresh();
+    CHECK(panel::count.current(count) && count == 3);
+    panel::onStatus(StringView(""));
+    panel::poll(4905, false);
+    panel::poll(4906, true);
+    CHECK(panel::count.current(count) && count == 4);
+    CHECK(panel::statusText.current(text) && text.size == 0);
+    CHECK(panel::power.current(power) && power);
+    Blinker.end();
+}
+
 constexpr char ssid[] = "fixture-lab";
 constexpr char password[] = "fixture-network";
 
@@ -286,6 +334,10 @@ void resume(const std::string& scenario) {
 int main(int argc, char** argv) {
     try {
         CHECK(argc == 3);
+        if (std::string(argv[1]) == "panel" && std::string(argv[2]) == "readings") {
+            testPanel();
+            return 0;
+        }
         if (std::string(argv[1]) == "migrate") {
             migrate(argv[2]);
             CHECK(!hw::overlaps && !hw::clears);

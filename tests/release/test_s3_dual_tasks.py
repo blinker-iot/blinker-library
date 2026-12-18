@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -87,7 +88,7 @@ class PilotInputs(unittest.TestCase):
     def test_no_old_image_or_mismatched_embedded_inputs(self):
         p = pilot.profile_for_pilot(fixture())
         parts = [p.p256_keys[0].public_key] + [v.encode() + b"\x00" for v in
-                 (p.control_host, p.firmware_version, p.cloud_session_ca_pem, p.mqtt_ca_pem, POP)]
+            (p.control_host, p.firmware_version, p.cloud_session_ca_pem, p.mqtt_ca_pem, POP, *pilot.PANEL_KEYS)]
         parts = list(dict.fromkeys(parts))
         image = b"".join(parts)
         pilot.embedded(image, p, POP)
@@ -122,7 +123,21 @@ class PilotBuild(unittest.TestCase):
         for bad in ("BlinkerWiFiOTA.h", ".arm(", "digitalWrite(", "pinMode(", "analogWrite(",
                     "WiFi.begin(", "requestInitialProvisioningWindow(", "ESP.restart("):
             self.assertNotIn(bad, source)
-        self.assertIn("Blinker.enableTasks(power) && Blinker.begin(power, uptimeSeconds)", source)
+        # An update of the original card must not silently remove fields that
+        # are already used by saved layouts, rules and the history picker.
+        panel = sketch.get("PilotPanel.h", b"").decode()
+        wiring = source + panel
+        fields = re.findall(r"BLINKER_(?:PROPERTY|ACTION)\((\w+)", wiring)
+        expected = ["power", "level", "count", "temperature", "preciseValue", "statusText", "refresh", "uptimeSeconds"]
+        self.assertEqual(list(pilot.PANEL_KEYS), expected)
+        self.assertEqual(fields, expected)
+        self.assertEqual(re.findall(r"Blinker\.enableTasks\(([^)]+)\)", wiring), ["power"])
+        self.assertEqual([field.strip() for field in re.search(r"Blinker\.begin\(([^)]+)\)", wiring)[1].split(",")], expected)
+        self.assertIn("temperature.onSample(", wiring)
+        self.assertIn("uptimeSeconds.onSample(", wiring)
+        for bad in ("BlinkerWiFiOTA.h", ".arm(", "digitalWrite(", "pinMode(", "analogWrite(",
+                    "WiFi.begin(", "requestInitialProvisioningWindow(", "ESP.restart("):
+            self.assertNotIn(bad, panel)
         self.assertIn(b"BlinkerEsp32OtaNvsPreservation.h", sketch["NvsPreservation.cpp"])
 
     def test_layout_and_sector_rounding(self):
