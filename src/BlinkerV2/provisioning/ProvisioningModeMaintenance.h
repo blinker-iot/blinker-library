@@ -23,10 +23,20 @@ public:
   :access_(a),instance_(i),clock_(c),random_(r),owner_(owner),switch_(s){}
  ~ProvisioningModeMaintenance(){std::memset(boot_,0,sizeof boot_);}
  // Main-owner only. New bearer epoch retires nonce/mailbox, NOT product ledger.
- bool open(ProvisioningTransport bearer) {
+ bool open(ProvisioningTransport bearer, bool continuingSwitch=false) {
   Lock lock(gate_);if(!lock)return false;
   if(!booted_){if(!random_.fill(MutableByteSpan(boot_,16))||!nonzero(boot_,16))return false;booted_=true;}
   if(generation_==0xffffffffU)return false;
+  // Only the original handoff may carry a Pending operation into its target.
+  // An independent restart must never make a cancelled request look Ready.
+  for(auto& e:entries_){
+   if(!e.used)continue;
+   if(e.state==State::Accepted)rejectUndelivered(e);
+   if(e.state!=State::Pending)continue;
+   if(continuingSwitch&&e.target==uint8_t(bearer))continue;
+   if(e.target==uint8_t(bearer_))e.state=State::Unknown; // Target opened, readiness unconfirmed.
+   else rejectUndelivered(e);
+  }
   ++generation_;bearer_=bearer;open_=true;admit_.store(true,std::memory_order_release);nativeReady_=false;clearMailbox();challenge_=false;return true;
  }
  bool beginConfigCallback(){return !gate_.test_and_set(std::memory_order_acquire);}
@@ -75,7 +85,13 @@ public:
  void poll(Switch ownerDispatch=nullptr, bool directTxPending=false){
   Lock lock(gate_);if(!lock)return;
   if(!admit_.load(std::memory_order_acquire)){open_=false;challenge_=false;clearMailbox();}
+  auto& sessions=ProvisioningNativeSessions::instance();
+  if(challenge_&&sessions.retired(challengeSession_,challengeNative_))challenge_=false;
+  if(mail_&&responseReady_&&(expired(mailAt_,5000)||sessions.retired(session_,native_)))clearMailbox();
   for(size_t k=0;k<capacity;++k){auto& e=entries_[k];
+   // Collect is the sole dispatch trigger. If the uncollected reply was
+   // retired, settle this ID without ever replaying its mutation.
+   if(e.used&&e.state==State::Accepted&&!e.dispatch&&dispatchIndex_!=k)rejectUndelivered(e);
    if(e.used&&(e.state==State::Accepted||e.state==State::Pending)&&expired(e.started,600000)){e.state=State::Unknown;e.dispatch=false;}
    if(e.used&&e.dispatch&&e.state==State::Accepted){ControllerCredential c;
     // Direct Collect only queues its fragmented acceptance. Do not tear down
@@ -103,6 +119,9 @@ public:
 private:
  struct Lock{std::atomic_flag& f;bool held;explicit Lock(std::atomic_flag& x):f(x),held(!x.test_and_set(std::memory_order_acquire)){}~Lock(){if(held)f.clear(std::memory_order_release);}explicit operator bool()const{return held;}};
  struct Entry{bool used=false,dispatch=false;uint8_t target=0;State state=State::Unknown;ErrorCode error=ErrorCode::Ok;uint32_t started=0,session=0,nativeGeneration=0;uint8_t request[60]={},originDigest[32]={},root[16]={};};
+ static void rejectUndelivered(Entry& e){
+  e.dispatch=false;e.state=State::Rejected;e.error=ErrorCode::NotConnected;
+ }
  static bool equal(const uint8_t*a,const uint8_t*b,size_t n){uint8_t d=0;for(size_t i=0;i<n;++i)d|=a[i]^b[i];return d==0;}
  static bool nonzero(const uint8_t*p,size_t n){uint8_t d=0;for(size_t i=0;i<n;++i)d|=p[i];return d!=0;}
  static uint32_t read32(const uint8_t*p){return(uint32_t(p[0])<<24)|(uint32_t(p[1])<<16)|(uint32_t(p[2])<<8)|p[3];}

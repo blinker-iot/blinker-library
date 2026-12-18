@@ -38,11 +38,13 @@ public:
   }
   return false;
  }
- bool matches(uint32_t session,uint32_t generation){Guard g(state_);if(!g||fault_||!generation)return false;
-  for(const auto&s:slots_){
-   if(s.live&&s.session==session&&s.generation==generation)return true;
-  }
-  return false;
+ bool matches(uint32_t session,uint32_t generation){Guard g(state_);
+  return g&&!fault_&&generation&&liveLocked(session,generation);
+ }
+ // For retiring outstanding replies only. A contended or fenced observer
+ // cannot prove either a live session or a definitive disconnection.
+ bool retired(uint32_t session,uint32_t generation){Guard g(state_);
+  return g&&!fault_&&generation&&!liveLocked(session,generation);
  }
  template<class F> bool withCurrent(uint32_t session,F fn){Guard g(state_);if(!g||fault_)return false;const auto&w=witness();
   if(!w.live||w.session!=session)return false;
@@ -54,6 +56,10 @@ public:
  template<class F> bool request(F fn){Guard g(request_);if(!g)return false;witness()={};fn();witness()={};return true;}
 private:
  struct Slot{uintptr_t handle=0;uint32_t session=0,generation=0;bool live=false;};
+ bool liveLocked(uint32_t session,uint32_t generation) const {
+  for(const auto&s:slots_)if(s.live&&s.session==session&&s.generation==generation)return true;
+  return false;
+ }
  static Slot& witness(){static thread_local Slot s;return s;}
  struct Guard{std::atomic_flag&f;bool own;explicit Guard(std::atomic_flag&x):f(x),own(!x.test_and_set(std::memory_order_acquire)){}~Guard(){if(own)f.clear(std::memory_order_release);}explicit operator bool()const{return own;}};
  std::atomic_flag state_=ATOMIC_FLAG_INIT,request_=ATOMIC_FLAG_INIT;std::atomic<bool> fault_{false},installed_{false};Slot slots_[4];uint32_t counter_=0;

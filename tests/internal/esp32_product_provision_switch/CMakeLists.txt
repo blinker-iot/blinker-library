@@ -45,7 +45,8 @@ add_executable(network_maintenance network_maintenance.cpp)
 target_link_libraries(network_maintenance PRIVATE maintenance_portable)
 target_include_directories(network_maintenance PRIVATE stubs "${REPO}/tests/host/stubs" "${REPO}/tests/host/support")
 target_compile_definitions(network_maintenance PRIVATE ARDUINO_ARCH_ESP32 BLINKER_PRODUCT_WIFI_BLE=1 BLINKER_ESP32_PROVISIONING_DUAL=1 BLINKER_INTERNAL_ESP32_PROVISIONED_TASKS=1 BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS=1 BLINKER_OFFICIAL_CLOUD_SESSION_TLS=1 BLINKER_OFFICIAL_MQTT_TLS=1 BLINKER_ESP32_NIMBLE_MAX_PACKET_SIZE=256 BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE=1)
-foreach(case roundtrip zero-session zero-reused-session reused-session handshake-retired cleanup-retired queued-retired nonce-expired bad-proof-once control-only query-unknown result-settlement close-during-root-read held-retirement ledger-capacity conflicting-id)
+foreach(case roundtrip zero-session zero-reused-session reused-session handshake-retired cleanup-retired queued-retired nonce-expired bad-proof-once control-only query-unknown result-settlement close-during-root-read held-retirement ledger-capacity conflicting-id
+             interrupted-switch interrupted-same-target end-after-start abandoned-result retired-result retired-challenge held-collect)
  add_test(NAME actual_network_maintenance_${case} COMMAND network_maintenance ${case})
 endforeach()
 

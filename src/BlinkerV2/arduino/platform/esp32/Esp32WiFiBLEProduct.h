@@ -580,7 +580,7 @@ private:
         shutdown_.reset();
 #endif
 #if defined(BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE) && BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE
-        if(!maintenance_.open(provisioningTransport_))return failStart(ErrorCode::WouldBlock);
+        if(!maintenance_.open(provisioningTransport_, !newWindow))return failStart(ErrorCode::WouldBlock);
         provisioner_.setModeMaintenance(&maintenance_);
 #endif
         makeServiceName(stack_.deviceInstance(), serviceName_);

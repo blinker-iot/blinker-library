@@ -65,6 +65,61 @@ int main(int argc,char**argv){try{
   f.poll(3);CHECK(hw::starts==1); // No mutation replay after known refusal.
  }else if(name=="held-retirement"){
   CHECK(authenticate(f,q)[2]==1);hw::autoDeinit=false;f.poll(3);CHECK(hw::starts==1);hw::emit(NETWORK_PROV_DEINIT);hw::autoDeinit=true;f.poll(6);f.scheme(1);freshSession();q[2]=2;CHECK(authenticate(f,q)[2]==3);
+ }else if(name=="end-after-start"){
+  CHECK(authenticate(f,q)[2]==1);f.poll();f.scheme(1);
+  // The target opened, but no subsequent owner poll observed readiness.
+  // It is too late to reject the switch as undelivered.
+  f.product.end();f.poll(4);CHECK(f.product.begin());f.poll(2);
+  CHECK(hw::direct&&!hw::manager);
+  f.select(ProvisioningTransport::SoftAp);f.poll(4);f.scheme(1);freshSession();
+  const auto old=authenticate(f,request(2,1,2));
+  CHECK(old.size()==117&&old[2]==4&&old[4]==0);
+  CHECK(authenticate(f,q)[2]==4);f.poll(3);CHECK(hw::starts==3);
+ }else if(name=="held-collect"||name=="retired-challenge"){
+  auto p=proofFor(f,q);
+  if(name=="retired-challenge"){
+   freshSession();f.poll(2);denied(p);
+   CHECK(authenticate(f,request(1,1,3))[2]==1);
+  }else{
+   CHECK(exchange(p)==Bytes({1,0x80}));f.poll();
+   // A busy native session observer cannot establish that the caller left.
+   auto& sessions=ProvisioningNativeSessions::instance();
+   hooks.decrypt((void*)0x1234,activeSession,nullptr,0,nullptr,nullptr);
+   CHECK(sessions.withCurrent(activeSession,[&](uint32_t){f.poll();}));
+   hw::now+=4999;f.poll();CHECK(collect(q)[2]==1);
+  }
+  f.poll(6);f.scheme(1);CHECK(hw::starts==2);
+ }else if(name=="interrupted-switch"||name=="interrupted-same-target"||
+          name=="abandoned-result"||name=="retired-result"){
+  const bool interrupted=name=="interrupted-switch"||name=="interrupted-same-target";
+  const bool same=name=="interrupted-same-target";
+  if(interrupted){
+   CHECK(authenticate(f,q)[2]==1);
+   hw::autoDeinit=false;f.poll(3);f.pending();
+   CHECK(hw::starts==1&&hw::stops==1&&hw::deinits==0);
+   // end cancels the intent while the old owner is still draining.
+   f.product.end();hw::emit(NETWORK_PROV_DEINIT);hw::autoDeinit=true;f.poll(4);
+   CHECK(!hw::manager&&!f.native.hasPendingStop()&&hw::starts==1);
+   CHECK(f.product.begin());f.poll(2);CHECK(hw::direct&&!hw::manager);
+   // This new, independent window must not complete the cancelled operation.
+   f.select(same?ProvisioningTransport::SoftAp:ProvisioningTransport::Ble);
+   f.poll(4);f.scheme(same?1:0);freshSession();
+  }else{
+   auto p=proofFor(f,q);CHECK(exchange(p)==Bytes({1,0x80}));f.poll();
+   // The only Collect that could release the switch never arrived.
+   if(name=="retired-result")freshSession();
+   else hw::now+=5000;
+   f.poll(2);f.scheme(0);CHECK(hw::starts==1);
+  }
+  const int starts=hw::starts;
+  auto old=authenticate(f,request(2,1,2));
+  CHECK(old.size()==117);
+  std::cout<<"interrupted result state="<<unsigned(old[2])<<" starts="<<hw::starts<<"\n";
+  CHECK(old[2]==5&&old[4]==uint8_t(ErrorCode::NotConnected));
+  CHECK(authenticate(f,q)[2]==5);f.poll(3);CHECK(hw::starts==starts);
+  auto next=request(1,same?0:1,3);CHECK(authenticate(f,next)[2]==1);
+  f.poll(6);f.scheme(same?0:1);CHECK(hw::starts==starts+1);
+  freshSession();next[2]=2;CHECK(authenticate(f,next)[2]==3);
  }else if(name=="ledger-capacity"){
   for(uint8_t id=2;id<6;++id){auto next=request(1,uint8_t(id%2?0:1),id);CHECK(authenticate(f,next)[2]==1);f.poll(6);freshSession();next[2]=2;CHECK(authenticate(f,next)[2]==3);}
   auto exhausted=authenticate(f,request(1,1,6));CHECK(exhausted[1]==0xff&&exhausted[2]==uint8_t(ErrorCode::CapacityExceeded));CHECK(hw::starts==5);
