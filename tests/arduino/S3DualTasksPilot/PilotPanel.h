@@ -20,7 +20,6 @@ BLINKER_PROPERTY(uptimeSeconds, uint32_t, blinker::realtime(1000U));
 bool currentPower = false;
 int32_t currentLevel = 100;
 uint32_t currentCount = 0;
-float currentTemperature = 24.5F;
 double currentPreciseValue = 3.141592653589793;
 char statusBytes[48] = "ready";
 size_t statusLength = 5;
@@ -31,9 +30,15 @@ inline blinker::StringView statusValue() {
     return blinker::StringView(statusBytes, statusLength);
 }
 
+inline float sampleTemperature() {
+    // A local telemetry lease can sample inside Blinker.run(), before poll()
+    // and without a cloud session. Keep this demo independent of report count.
+    return 22.0F + float((millis() / 5000U + 25U) % 30U) / 10.0F;
+}
+
 inline bool snapshot() {
     return Blinker.report(power, currentPower, level, currentLevel, count, currentCount,
-                          temperature, currentTemperature, preciseValue, currentPreciseValue,
+                          temperature, sampleTemperature(), preciseValue, currentPreciseValue,
                           statusText, statusValue());
 }
 
@@ -57,23 +62,31 @@ inline void onRefresh() {
     ++currentCount;
     snapshot();
 }
-inline float sampleTemperature() { return currentTemperature; }
 inline uint32_t sampleUptime() { return millis() / 1000U; }
 
 inline bool begin() {
-    return power.onWrite(onPower) && level.onWrite(onLevel) && statusText.onWrite(onStatus)
+    const bool started = power.onWrite(onPower) && level.onWrite(onLevel) && statusText.onWrite(onStatus)
         && refresh.onInvoke(onRefresh) && temperature.onSample(sampleTemperature)
         && uptimeSeconds.onSample(sampleUptime) && Blinker.enableTasks(power)
         && Blinker.begin(power, level, count, temperature, preciseValue, statusText, refresh, uptimeSeconds);
+    if (started) {
+        // Make the first local read useful even if the cloud never connects.
+        wasReady = false;
+        lastReport = millis();
+        snapshot();
+    }
+    return started;
 }
 
 inline void poll(uint32_t now, bool cloudReady) {
     if (cloudReady && (!wasReady || uint32_t(now - lastReport) >= 5000U)) {
         lastReport = now;
         ++currentCount;
-        currentTemperature = 22.0F + float(currentCount % 30U) / 10.0F;
         currentPreciseValue = 3.141592653589793 + double(currentCount) / 1000000.0;
         snapshot();
+    } else if (!cloudReady && uint32_t(now - lastReport) >= 5000U) {
+        lastReport = now;
+        temperature.report(sampleTemperature());
     }
     wasReady = cloudReady;
 }

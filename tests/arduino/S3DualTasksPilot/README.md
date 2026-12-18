@@ -4,7 +4,7 @@
 
 ## 准备输入
 
-原卡面板沿用软件测试程序的 `power`、`level`、`count`、`temperature`、`preciseValue`、`statusText` 和 `refresh`，在末尾追加 `uptimeSeconds`。亮度为百分比，状态文字最多 48 字节。每次云端连接就绪即上报一组状态，此后每 5 秒更新。温度是演示值，另支持最短 5 秒的按需采样。添加采样能力后设备能力指纹会改变，应核对原有采样设置。只有 `power` 可以绑定定时任务。
+原卡面板沿用软件测试程序的 `power`、`level`、`count`、`temperature`、`preciseValue`、`statusText` 和 `refresh`，在末尾追加 `uptimeSeconds`。亮度为百分比，状态文字最多 48 字节。启动时先填充本地属性，云端尚未连接时每 5 秒只更新演示温度，不增加上报计数。每次云端连接就绪即上报一组状态，此后每 5 秒更新。演示温度按设备运行时间变化，支持最短 5 秒的按需采样。添加采样能力后设备能力指纹会改变，应核对原有采样设置。只有 `power` 可以绑定定时任务。
 
 在设备库根目录运行。需要 Python 3.12 和 `cryptography`（已用 44.0.0 做主机验证）、Git、Arduino CLI 1.3.1、Arduino-ESP32 3.3.11、PubSubClient 2.8、Windows Xtensa 2601 工具。CLI 的 YAML 旁应已有 `.arduino-data/packages/esp32/tools/esp-x32/2601/bin`。脚本不安装工具链。
 
