@@ -15,6 +15,8 @@ target_compile_features(switch_portable PUBLIC cxx_std_17)
 add_executable(provision_switch runner.cpp)
 target_link_libraries(provision_switch PRIVATE switch_portable)
 target_include_directories(provision_switch PRIVATE stubs "${REPO}/tests/host/stubs" "${REPO}/tests/host/support")
+target_include_directories(provision_switch BEFORE PRIVATE "${REPO}/tests/host/stubs/esp32_wifi")
+target_compile_definitions(provision_switch PRIVATE BLINKER_TEST_NATIVE_ESP32_STATION=1)
 target_compile_definitions(provision_switch PRIVATE ARDUINO_ARCH_ESP32 BLINKER_PRODUCT_WIFI_BLE=1
  BLINKER_ESP32_PROVISIONING_DUAL=1 BLINKER_INTERNAL_ESP32_PROVISIONED_TASKS=1 BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS=1
  BLINKER_OFFICIAL_CLOUD_SESSION_TLS=1 BLINKER_OFFICIAL_MQTT_TLS=1 BLINKER_ESP32_NIMBLE_MAX_PACKET_SIZE=256)
@@ -28,6 +30,7 @@ foreach(case fix_pending_commit_failure fix_business_wouldblock fix_first_busine
  failed-ble-ap failed-ap-ble failed-first switch-before-result retry-connected failed-write-late-success
  ended-before-result overlapping-candidates
  restart-after-fault-ble restart-after-fault-ap
+ association-ble-ap association-ap-ble association-timeout
  deadline-exact deadline-after deadline-before deadline-switched deadline-queued deadline-wrap deadline-config deadline-inflight
  replace-pending replace-cold replace-password replace-same replace-confirmed replace-no-prior
  replace-bad-prior replace-rollback-fails replace-profile-fails replace-selector-fails)

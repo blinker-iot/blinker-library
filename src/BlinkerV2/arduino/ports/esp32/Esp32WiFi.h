@@ -6,6 +6,7 @@
 #endif
 
 #include <BlinkerV2/interface/IWifiStation.h>
+#include <BlinkerV2/provisioning/WifiCredential.h>
 
 namespace blinker {
 
@@ -20,10 +21,13 @@ public:
     void stop() override;
 
 private:
+    void clearPendingSsid();
+    bool matchesPendingSsid() const;
     void fail(ErrorCode error);
 
     WifiStationState state_;
     ErrorCode lastError_;
+    char pendingSsid_[kWifiSsidMaxSize + 1U] = {};
 };
 
 } // namespace blinker

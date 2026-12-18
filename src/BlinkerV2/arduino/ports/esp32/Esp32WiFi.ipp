@@ -1,5 +1,4 @@
 #include <BlinkerV2/core/SecureMemory.h>
-#include <BlinkerV2/provisioning/WifiCredential.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
 
@@ -11,7 +10,23 @@ inline Esp32WifiStation::Esp32WifiStation()
     : state_(WifiStationState::Stopped),
       lastError_(ErrorCode::Ok) {}
 
+inline void Esp32WifiStation::clearPendingSsid() {
+    secureZero(MutableByteSpan(
+        reinterpret_cast<uint8_t*>(pendingSsid_), sizeof(pendingSsid_)));
+}
+
+inline bool Esp32WifiStation::matchesPendingSsid() const {
+    // Arduino's cached WL_CONNECTED can still describe the previous AP
+    // during handover. Query the association, not the requested STA config.
+    wifi_ap_record_t ap = {};
+    static_assert(sizeof(ap.ssid) >= sizeof(pendingSsid_), "AP SSID must include a terminator");
+    return esp_wifi_sta_get_ap_info(&ap) == 0 &&
+           strncmp(reinterpret_cast<const char*>(ap.ssid), pendingSsid_,
+                   sizeof(pendingSsid_)) == 0;
+}
+
 inline void Esp32WifiStation::fail(ErrorCode error) {
+    clearPendingSsid();
     state_ = WifiStationState::Failed;
     lastError_ = error;
 }
@@ -37,9 +52,9 @@ inline Result Esp32WifiStation::start(const WifiNetworkConfig& config) {
     WiFi.setAutoReconnect(false);
     WiFi.setMinSecurity(minimumSecurity);
 
-    char ssid[kWifiSsidMaxSize + 1U] = {};
     char credential[kWifiCredentialMaxSize + 1U] = {};
-    memcpy(ssid, config.ssid.data, config.ssid.size);
+    memcpy(pendingSsid_, config.ssid.data, config.ssid.size);
+    pendingSsid_[config.ssid.size] = '\0';
     if (!config.credential.empty()) {
         memcpy(credential, config.credential.data, config.credential.size);
     }
@@ -48,13 +63,11 @@ inline Result Esp32WifiStation::start(const WifiNetworkConfig& config) {
     lastError_ = ErrorCode::Ok;
     const wl_status_t nativeState =
         config.authentication == WifiAuthentication::Open
-            ? WiFi.begin(ssid)
-            : WiFi.begin(ssid, credential);
+            ? WiFi.begin(pendingSsid_)
+            : WiFi.begin(pendingSsid_, credential);
 
     secureZero(MutableByteSpan(
         reinterpret_cast<uint8_t*>(credential), sizeof(credential)));
-    secureZero(MutableByteSpan(
-        reinterpret_cast<uint8_t*>(ssid), sizeof(ssid)));
 
     if (nativeState == WL_CONNECT_FAILED) {
         fail(ErrorCode::NotConnected);
@@ -71,6 +84,12 @@ inline void Esp32WifiStation::poll() {
     const bool wasConnected = state_ == WifiStationState::Connected;
     const wl_status_t nativeState = WiFi.status();
     if (nativeState == WL_CONNECTED) {
+        if (!wasConnected) {
+            // Unknown or stale associations stay pending under the original
+            // deadline. Avoid an SDK transaction on every online poll.
+            if (!matchesPendingSsid() || WiFi.status() != WL_CONNECTED) return;
+            clearPendingSsid();
+        }
         state_ = WifiStationState::Connected;
         lastError_ = ErrorCode::Ok;
     } else if (nativeState == WL_NO_SHIELD) {
@@ -85,6 +104,7 @@ inline void Esp32WifiStation::poll() {
 }
 
 inline void Esp32WifiStation::stop() {
+    clearPendingSsid();
     if (state_ != WifiStationState::Stopped) {
         // Arduino's disconnect() is a no-op until its connected bit is set,
         // but an association attempt may still be active. Cancel it at the

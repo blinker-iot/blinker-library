@@ -59,10 +59,30 @@ int main() {
         "duplicate start rejected");
 
     WiFi.statusResult = WL_CONNECTED;
+    WiFi.associatedSsid = "station-test-old";
+    station.poll();
+    expect(
+        station.state() == blinker::WifiStationState::Connecting,
+        "previous AP cannot confirm a new SSID that is its prefix");
+    WiFi.associatedSsid = "station";
+    station.poll();
+    expect(
+        station.state() == blinker::WifiStationState::Connecting,
+        "truncated SSID cannot confirm a candidate");
+    WiFi.associatedSsid = "station-test";
+    WiFi.apInfoAvailable = false;
+    station.poll();
+    expect(
+        station.state() == blinker::WifiStationState::Connecting,
+        "missing AP information is not proof of association");
+    WiFi.apInfoAvailable = true;
     station.poll();
     expect(
         station.state() == blinker::WifiStationState::Connected,
         "connected state");
+    const unsigned int checked = WiFi.apInfoCalls;
+    station.poll();
+    expect(checked != 0 && WiFi.apInfoCalls == checked, "no AP query in steady state");
     WiFi.statusResult = WL_CONNECTION_LOST;
     station.poll();
     expect(
@@ -74,6 +94,24 @@ int main() {
     expect(
         station.state() == blinker::WifiStationState::Stopped,
         "stop resets state");
+
+    WiFi.reset();
+    char full[] = "0123456789abcdefghijklmnopqrstuv";
+    const auto maximum = network(full, blinker::WifiAuthentication::Open, nullptr);
+    expect(station.start(maximum).ok(), "32-byte SSID start");
+    full[31] = 'w'; // start() cannot borrow the caller's buffer.
+    WiFi.statusResult = WL_CONNECTED;
+    WiFi.associatedSsid = full;
+    station.poll();
+    expect(
+        station.state() == blinker::WifiStationState::Connecting,
+        "32nd byte matters");
+    WiFi.associatedSsid = "0123456789abcdefghijklmnopqrstuv";
+    station.poll();
+    expect(
+        station.state() == blinker::WifiStationState::Connected,
+        "exact full length SSID matches the copied request");
+    station.stop();
 
     WiFi.reset();
     blinker::WifiNetworkConfig open = network(

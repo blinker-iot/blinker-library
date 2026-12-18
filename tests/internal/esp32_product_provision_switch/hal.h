@@ -3,6 +3,10 @@
 #include <network_provisioning/manager.h>
 #include <BlinkerV2/interface/IBleModeLink.h>
 #include <BlinkerV2/interface/IWifiStation.h>
+#if defined(BLINKER_TEST_NATIVE_ESP32_STATION)
+#include <BlinkerV2/arduino/ports/esp32/Esp32WiFi.h>
+inline WiFiClass WiFi;
+#endif
 #include <BlinkerV2/interface/IP256DigestVerifier.h>
 #include <BlinkerV2/identity/DeviceAccessStore.h>
 #include <BlinkerV2/provisioning/WifiCredentialStore.h>
@@ -73,12 +77,16 @@ class FixtureNetworkClient{
 public:void setCACert(const char*){}template<class T>int connect(T,uint16_t,int32_t=0){return 0;}
  size_t write(const uint8_t*,size_t n){return n;}int available(){return 0;}int read(){return -1;}bool connected(){return false;}void stop(){}
 };
+#if defined(BLINKER_TEST_NATIVE_ESP32_STATION)
+using FixtureStation = Esp32WifiStation;
+#else
 class FixtureStation:public IWifiStation{
  WifiStationState s_=WifiStationState::Stopped;
 public:Result start(const WifiNetworkConfig&)override{s_=WifiStationState::Connected;return Result::success();}
  void poll()override{}void stop()override{s_=WifiStationState::Stopped;}
  WifiStationState state()const override{return s_;}ErrorCode lastError()const override{return ErrorCode::Ok;}
 };
+#endif
 class Esp32WifiNetworkPlatform{
  Esp32NvsAtomicBlobStore instance_{{"instance"}},selector_{{"selector"}},slot0_{{"wifi0"}},slot1_{{"wifi1"}};
  WifiCredentialStore wifi_{selector_,slot0_,slot1_};FixtureStation station_;FixtureNetworkClient net_,mqtt_;

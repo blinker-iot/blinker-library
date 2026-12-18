@@ -282,7 +282,57 @@ static void restartAfterFault(bool nextBle) {
  f.poll(2);f.scheme(nextBle?0:1);getInfo();
  CHECK(hw::blobs==before&&hw::writes==writes&&hw::clears==clears&&!hw::overlaps);
 }
+#if defined(BLINKER_TEST_NATIVE_ESP32_STATION)
+static void checkAssociation(const std::string& name) {
+ seedTask();seedRoots();
+ Fixture f;
+ f.poll(2);
+ const auto original=hw::blobs;
+ const bool firstBle=name!="association-ap-ble";
+ f.select(firstBle?ProvisioningTransport::Ble:ProvisioningTransport::SoftAp);
+ f.poll(4);f.scheme(firstBle?0:1);getInfo();
+ const auto old=hw::cfg.app_event_handler;
+ receiveNetwork("cancelled");
+ f.select(firstBle?ProvisioningTransport::SoftAp:ProvisioningTransport::Ble);
+ f.poll(4);f.scheme(firstBle?1:0);getInfo();
+ receiveNetwork("working");
+ old.event_cb(old.user_data,NETWORK_PROV_WIFI_CRED_SUCCESS,nullptr);
+ CHECK(hw::blobs==original);
+ hw::emit(NETWORK_PROV_WIFI_CRED_SUCCESS);
+ hw::emit(NETWORK_PROV_END);hw::emit(NETWORK_PROV_DEINIT);
+ // The manager finished, but the STA restart still reports the old AP.
+ WiFi.associatedSsid="test";
+ f.poll();
+ CHECK(!hw::manager&&hw::direct&&!hw::overlaps);
+ CHECK(!strcmp(WiFi.lastSsid,"working"));
+ const auto pending=hw::blobs;
+ const int writes=hw::writes;
+ f.poll(2);
+ std::cout<<"old association writes="<<(hw::writes-writes)<<"\n";
+ CHECK(hw::blobs==pending&&hw::writes==writes);
+ if(name=="association-timeout"){
+  hw::now+=30000U;f.poll(2);
+  CHECK(!strcmp(WiFi.lastSsid,"test"));
+ }else{
+  WiFi.associatedSsid="working";
+  f.poll(2);
+ }
+ Esp32NvsAtomicBlobStore sel{{"selector"}},a{{"wifi0"}},z{{"wifi1"}};
+ WifiCredentialStore store(sel,a,z);CHECK(store.begin());WifiCredentialProfile loaded;
+ CHECK(store.load(loaded)&&loaded.confirmed());
+ const char* expected=name=="association-timeout"?"test":"working";
+ CHECK(loaded.ssidLength==strlen(expected)&&!memcmp(loaded.ssid,expected,loaded.ssidLength));
+ clearWifiCredentialProfile(loaded);
+ CHECK(hw::blobs.at("bl_v2_access")==original.at("bl_v2_access"));
+ CHECK(hw::blobs.at("bl_v2_tasks")==original.at("bl_v2_tasks"));
+ CHECK(hw::blobs.at("wifi0")==original.at("wifi0"));
+}
+#endif
 static void scenario(const std::string&name){
+#if defined(BLINKER_TEST_NATIVE_ESP32_STATION)
+ WiFi.statusResult=WL_CONNECTED;
+ if(name.rfind("association-",0)==0)return checkAssociation(name);
+#endif
  if(name=="restart-after-fault-ble"||name=="restart-after-fault-ap")
   return restartAfterFault(name=="restart-after-fault-ble");
  if(name.rfind("deadline-",0)==0)return deadline(name);

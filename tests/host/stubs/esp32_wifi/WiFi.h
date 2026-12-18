@@ -18,7 +18,8 @@ typedef enum {
 typedef enum {
     WIFI_AUTH_OPEN = 0,
     WIFI_AUTH_WPA2_PSK,
-    WIFI_AUTH_WPA3_PSK
+    WIFI_AUTH_WPA3_PSK,
+    WIFI_AUTH_WPA2_WPA3_PSK
 } wifi_auth_mode_t;
 
 class WiFiClass {
@@ -48,6 +49,12 @@ public:
     }
 
     wl_status_t status() { return statusResult; }
+
+    // The cached connection flag can outlive the old association.
+    const char* associatedSsid = nullptr;
+    bool apInfoAvailable = true;
+    unsigned int apInfoCalls = 0;
+    struct { bool begin(bool) { return true; } } STA;
 
     void persistent(bool value) {
         ++persistentCalls;
