@@ -5,7 +5,9 @@
 #include <Ed25519.h>
 
 CWifi WiFi;
+#if !defined(BLINKER_UNO_TEST_BUTTON_SKETCH)
 BLINKER_PROPERTY(power, bool, blinker::readWrite());
+#endif
 Result blinker::PlatformHardwareRandom::fill(MutableByteSpan out) {
     static Random deterministic;
     return deterministic.fill(out);

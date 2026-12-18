@@ -52,6 +52,8 @@ arm-none-eabi-nm -S -C "$out/arm/UnoR4WifiTaskHandover.ino.elf" |
 
 ## 内部按键首配
 
+[UnoR4ButtonTasksQuickStart](../arduino/UnoR4ButtonTasksQuickStart/README.md) 在同一个 Sketch 中使用按键配网和持久定时。启用上面的 `BLINKER_UNO_PRODUCT_TESTS` 后，主机测试直接运行它的 `setup()` 与 `loop()`。空密钥与 RPC 故障应在进入配网前停止。正常路径在独立构建目录使用固定测试身份，先放入四条定时，再执行按键、管理员证明与入网确认，最后比较原有的持久记录。测试身份只供主机使用。
+
 手工 WiFi 发布配置仍要求 Sketch 提供网络。内部受保护的 UNO R4 WiFi 产品若需要首次从手机接收网络，须在构建中显式启用 `BLINKER_INTERNAL_R4_UNO_BUTTON_FIRST=1`，指定确实已接线的空闲按键 `BLINKER_UNO_WIFI_SETUP_BUTTON_PIN`，并且仅使用一种匹配的内部扩展。可用的扩展为带受保护 HCI 的 `BLINKER_INTERNAL_R4_UNO_WIFI_ADMIN=1` 或带配套桥程序和 Core API v1 的 `BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER=1`。这些宏不能替代所需的 Core、签名配置、传输组件或产品准入。
 
 在此构建里用 `Blinker.begin(deviceKey, "", "", power)` 明确省略预置网络，沿用原设备密钥与业务属性。有效的已选网络仍优先加载。提供非空 SSID 时沿用原有的 Sketch 回退逻辑。只有确认三个网络记录都为空时才会在无网络状态下等待按键。网络记录孤立、损坏或读取失败时不得覆盖。上电时已按住的按钮不会触发窗口，需先松开再长按三秒。

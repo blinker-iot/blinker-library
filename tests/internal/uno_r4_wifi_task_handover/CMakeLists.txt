@@ -49,15 +49,32 @@ endforeach()
 
 # Combine the protected button transport and the existing four-slot test
 # contract in one host graph. No Arduino release profile is selected here.
-add_executable(uno_wifi_button_tasks button_tasks.cpp ../r4_task_build_contract/providers.cpp
-    ../../../src/BlinkerV2/implementation/BlinkerUnoR4.cpp)
-target_compile_features(uno_wifi_button_tasks PRIVATE cxx_std_17)
-target_compile_definitions(uno_wifi_button_tasks PRIVATE ARDUINO_ARCH_RENESAS_UNO=1 ARDUINO_UNOWIFIR4=1
-    BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER=1 BLINKER_UNO_WIFI_SETUP_BUTTON_PIN=7
-    BLINKER_INTERNAL_R4_UNO_BUTTON_FIRST=1)
-target_include_directories(uno_wifi_button_tasks PRIVATE ${product_headers} ../../host/support)
-target_link_libraries(uno_wifi_button_tasks PRIVATE "${BLINKER_PORTABLE_CORE}")
-add_test(NAME uno_wifi_button_tasks COMMAND uno_wifi_button_tasks)
+function(button_tasks target source)
+  add_executable(${target} ${source} ../r4_task_build_contract/providers.cpp
+      ../../../src/BlinkerV2/implementation/BlinkerUnoR4.cpp)
+  target_compile_features(${target} PRIVATE cxx_std_17)
+  target_compile_definitions(${target} PRIVATE ARDUINO_ARCH_RENESAS_UNO=1 ARDUINO_UNOWIFIR4=1
+      ARDUINO_UNOR4_WIFI=1 BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER=1 BLINKER_UNO_WIFI_SETUP_BUTTON_PIN=7
+      BLINKER_INTERNAL_R4_UNO_BUTTON_FIRST=1)
+  target_include_directories(${target} PRIVATE ${product_headers} ../../host/support)
+  target_link_libraries(${target} PRIVATE "${BLINKER_PORTABLE_CORE}")
+  add_test(NAME ${target} COMMAND ${target})
+endfunction()
+button_tasks(uno_wifi_button_tasks button_tasks.cpp)
+
+# Test the shipped sketch with its empty key and an isolated copy with the
+# deterministic host fixture. Do not put a test key in the Arduino example.
+set(sketch UnoR4ButtonTasksQuickStart)
+set(example "${CMAKE_CURRENT_SOURCE_DIR}/../arduino/${sketch}")
+button_tasks(uno_wifi_button_empty button_sketch.cpp)
+target_include_directories(uno_wifi_button_empty PRIVATE "${example}")
+target_compile_definitions(uno_wifi_button_empty PRIVATE BLINKER_UNO_TEST_EMPTY_KEY=1)
+configure_file("${example}/${sketch}.ino" "sketch/${sketch}.ino" COPYONLY)
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/sketch/UserCredentials.h"
+    CONTENT "#pragma once\nconstexpr auto& R4_DEVICE_KEY = key;\n")
+button_tasks(uno_wifi_button_sketch button_sketch.cpp)
+target_include_directories(uno_wifi_button_sketch PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/sketch")
+add_test(NAME uno_wifi_button_sketch_rpc_fault COMMAND uno_wifi_button_sketch rpc-fault)
 
 function(reject name)
   set(t uno_reject_${name})
