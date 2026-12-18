@@ -12,6 +12,9 @@ inline RenesasUnoWifiStation::RenesasUnoWifiStation()
       lastError_(ErrorCode::Ok) {}
 
 inline void RenesasUnoWifiStation::fail(ErrorCode error) {
+#if defined(BLINKER_UNO_R4_CHECK_ASSOCIATION)
+    clearAssociation();
+#endif
     state_ = WifiStationState::Failed;
     lastError_ = error;
 }
@@ -25,6 +28,28 @@ inline Result RenesasUnoWifiStation::start(const WifiNetworkConfig& config) {
     }
     const Result valid = validateUnoWifiStationProfile(config);
     if (!valid) return valid;
+
+#if defined(BLINKER_UNO_R4_CHECK_ASSOCIATION)
+    // A reset of the RA4 need not reset its radio. A connection under the
+    // old password would pass even a matching SSID check after begin().
+    // Wait for the previous association to end before submitting credentials.
+    const uint8_t prior = WiFi.status();
+    if (!renesasUnoModemOwner().networkAllowed()) return Result::failure(ErrorCode::StateConflict);
+    if (prior == WL_CONNECTED) {
+        // The return value alone proves neither disconnection nor bad
+        // credentials. Do not roll back on a refused disconnect command.
+        (void)WiFi.disconnect();
+        if (!renesasUnoModemOwner().networkAllowed()) return Result::failure(ErrorCode::StateConflict);
+        memcpy(pendingSsid_, config.ssid.data, config.ssid.size);
+        if (!config.credential.empty()) {
+            memcpy(pendingCredential_, config.credential.data, config.credential.size);
+        }
+        state_ = WifiStationState::Connecting;
+        lastError_ = ErrorCode::Ok;
+        check_ = Check::Disconnecting;
+        return Result::success();
+    }
+#endif
 
     char ssid[kWifiSsidMaxSize + 1U] = {};
     char credential[kWifiCredentialMaxSize + 1U] = {};
@@ -56,6 +81,7 @@ inline Result RenesasUnoWifiStation::start(const WifiNetworkConfig& config) {
 inline void RenesasUnoWifiStation::clearAssociation() {
     check_ = Check::Status;
     secureZero(MutableByteSpan(reinterpret_cast<uint8_t*>(pendingSsid_), sizeof(pendingSsid_)));
+    secureZero(MutableByteSpan(reinterpret_cast<uint8_t*>(pendingCredential_), sizeof(pendingCredential_)));
 }
 #endif
 
@@ -69,6 +95,15 @@ inline void RenesasUnoWifiStation::poll() {
         return;
     }
 #if defined(BLINKER_UNO_R4_CHECK_ASSOCIATION)
+    if (check_ == Check::StartPending) {
+        WiFi.setTimeout(0U);
+        if (pendingCredential_[0]) (void)WiFi.begin(pendingSsid_, pendingCredential_);
+        else (void)WiFi.begin(pendingSsid_);
+        secureZero(MutableByteSpan(reinterpret_cast<uint8_t*>(pendingCredential_), sizeof(pendingCredential_)));
+        check_ = Check::Status;
+        if (renesasUnoModemOwner().quarantined()) fail(ErrorCode::StateConflict);
+        return;
+    }
     // Zero-wait begin can leave an old association visible. Sample the
     // SSID between connected observations, one SDK query per poll, without
     // extending the lifecycle's join deadline or confirming a stale link.
@@ -85,6 +120,17 @@ inline void RenesasUnoWifiStation::poll() {
 #if defined(BLINKER_UNO_R4_CHECK_ASSOCIATION)
     if (renesasUnoModemOwner().quarantined()) {
         fail(ErrorCode::StateConflict);
+        return;
+    }
+    if (check_ == Check::Disconnecting) {
+        // WiFiS3 status() also returns WL_IDLE_STATUS on a failed RPC.
+        // An ambiguous status cannot prove disconnection. The original
+        // lifecycle deadline covers both this phase and the new join.
+        if (nativeState == WL_NO_MODULE) fail(ErrorCode::NotConfigured);
+        else if (nativeState == WL_DISCONNECTED || nativeState == WL_CONNECTION_LOST ||
+                 nativeState == WL_CONNECT_FAILED || nativeState == WL_NO_SSID_AVAIL) {
+            check_ = Check::StartPending;
+        }
         return;
     }
     if (nativeState != WL_CONNECTED) check_ = Check::Status;

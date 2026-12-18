@@ -96,6 +96,107 @@ struct Boot {
 };
 
 #if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
+int cancelledRejoin() {
+    WiFi.reset();
+    RenesasUnoWifiStation station;
+    Fixture phone;
+    WiFi.statusResult = WL_CONNECTED;
+    CHECK(station.start(phone.network()));
+    WiFi.statusResult = WL_DISCONNECTED;
+    station.poll();
+    CHECK(WiFi.beginCalls == 0);
+    station.stop(); // New generation supersedes a pending join.
+    station.poll();
+    CHECK(WiFi.beginCalls == 0);
+
+    WiFi.statusResult = WL_CONNECTED;
+    uint8_t name[] = {'A', 'P'};
+    WifiNetworkConfig open;
+    open.ssid = ByteView(name, sizeof name);
+    CHECK(station.start(open));
+    name[0] = 'X'; // The borrowed start() input is no longer available.
+    WiFi.statusResult = WL_DISCONNECTED;
+    station.poll();
+    station.poll();
+    CHECK(WiFi.beginCalls == 1 && WiFi.openBegin && !strcmp(WiFi.lastSsid, "AP"));
+    station.stop();
+    return 0;
+}
+
+// The RA4 can restart with a staged password while WiFiS3 still reports
+// the older, same-name link. Simulate the two power domains separately.
+enum class Rejoin { Accepted, Rejected, Stuck };
+
+int sameNameReboot(Rejoin test) {
+    prefs::reset();
+    WiFi.reset();
+    {
+        Boot b;
+        CHECK(b.start("TEST", "password") && b.finishJoin() == 0);
+    }
+    prefs::reboot();
+    {
+        RenesasUnoPreferencesBlobBank bank(RenesasUnoStorageConfig::product());
+        CHECK(bank.begin());
+        WifiCredentialStoreConfig config;
+        config.allowPlainFlash = true;
+        WifiCredentialStore store(bank.wifiSelectorBlob(), bank.wifiSlot0Blob(),
+                                  bank.wifiSlot1Blob(), config);
+        Fixture phone;
+        CHECK(store.begin() && store.commit(phone.network()));
+        WifiCredentialProfile profile;
+        CHECK(store.load(profile) && !profile.confirmed());
+        clearWifiCredentialProfile(profile);
+    }
+    prefs::reboot();
+    WiFi.reset();
+    WiFi.associatedSsid = "TEST";
+    WiFi.statusResult = WL_CONNECTED;
+    if (test == Rejoin::Stuck) WiFi.disconnectResult = 0;
+    const unsigned writes = prefs::state().putCalls;
+    {
+        Boot b;
+        CHECK(b.start("OTHER", "password"));
+        for (unsigned i = 0; i != 5; ++i) b.tick(50);
+        if (b.lifecycle.status().networkReady || prefs::state().putCalls != writes) {
+            fprintf(stderr, "Old same-name association changed staged credentials: ready=%d writes=%u\n",
+                    int(b.lifecycle.status().networkReady), prefs::state().putCalls - writes);
+        }
+        CHECK(!b.lifecycle.status().networkReady && prefs::state().putCalls == writes);
+        CHECK(WiFi.disconnectCalls == 1 && WiFi.beginCalls == 0);
+        WiFi.statusResult = WL_IDLE_STATUS; // WiFiS3 also returns zero for an RPC error.
+        b.tick();
+        CHECK(WiFi.beginCalls == 0 && prefs::state().putCalls == writes);
+        if (test == Rejoin::Stuck) {
+            WiFi.statusResult = WL_CONNECTED;
+            b.tick(29749);
+            CHECK(WiFi.beginCalls == 0 && prefs::state().putCalls == writes);
+            b.tick(1); // Still attached at the deadline. Roll back without trying the candidate.
+            CHECK(!b.lifecycle.status().networkReady && WiFi.beginCalls == 0);
+            CHECK(prefs::state().putCalls == writes + 1);
+        }
+        WiFi.statusResult = WL_DISCONNECTED;
+        b.tick();
+        b.tick();
+        CHECK(WiFi.beginCalls == 1 && !strcmp(WiFi.lastSsid, "TEST"));
+        CHECK(!strcmp(WiFi.lastPassword, test == Rejoin::Stuck ? "password" : "fixture8"));
+        if (test == Rejoin::Rejected) {
+            WiFi.statusResult = WL_CONNECT_FAILED;
+            b.tick();
+            CHECK(WiFi.beginCalls == 2 && !strcmp(WiFi.lastPassword, "password"));
+        }
+        CHECK(b.finishJoin() == 0 && prefs::state().putCalls == writes + 1);
+    }
+    prefs::reboot();
+    WiFi.reset();
+    Boot rebooted;
+    CHECK(rebooted.start("OTHER", "password"));
+    CHECK(!strcmp(WiFi.lastSsid, "TEST"));
+    CHECK(!strcmp(WiFi.lastPassword, test == Rejoin::Accepted ? "fixture8" : "password"));
+    CHECK(rebooted.finishJoin() == 0 && prefs::state().putCalls == writes + 1);
+    return 0;
+}
+
 enum class Replacement { Failed, ColdTimeout, ColdRecheck, Confirmed, NoConfirmedPrior, DamagedPrior, WriteFailed };
 
 int replaceNetwork(Replacement test, uint32_t lastCheckMs = 0U) {
@@ -201,6 +302,9 @@ int replaceNetwork(Replacement test, uint32_t lastCheckMs = 0U) {
         prefs::reboot();
     }
     const unsigned writes = prefs::state().putCalls;
+    // These deadline tests expect an immediate rollback join. Model an
+    // immediate disconnect here; sameNameReboot covers the delayed case.
+    WiFi.disconnectClearsConnected = true;
     if (test == Replacement::ColdRecheck) prefs::state().nowMillis = UINT32_MAX - 15000U;
     Boot b;
     CHECK(b.start("OTHER", "password"));
@@ -384,6 +488,10 @@ int main() {
       CHECK(WiFi.beginCalls == 1 && !strcmp(WiFi.lastSsid, "OLD"));
       CHECK(b.finishJoin() == 0); }
 #if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
+    CHECK(cancelledRejoin() == 0);
+    for (Rejoin test : {Rejoin::Accepted, Rejoin::Rejected, Rejoin::Stuck}) {
+        CHECK(sameNameReboot(test) == 0);
+    }
     for (Replacement test : {Replacement::Failed, Replacement::ColdTimeout, Replacement::Confirmed,
                              Replacement::NoConfirmedPrior, Replacement::DamagedPrior, Replacement::WriteFailed}) {
         CHECK(replaceNetwork(test) == 0);

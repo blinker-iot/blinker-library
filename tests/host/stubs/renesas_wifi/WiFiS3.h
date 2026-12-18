@@ -50,6 +50,9 @@ public:
 
     int disconnect() {
         ++disconnectCalls;
+        if (disconnectResult && disconnectClearsConnected && statusResult == WL_CONNECTED) {
+            statusResult = WL_DISCONNECTED;
+        }
         return disconnectResult;
     }
 
@@ -58,6 +61,7 @@ public:
     int beginResult;
     wl_status_t statusResult;
     int disconnectResult;
+    bool disconnectClearsConnected = false;
     unsigned long timeoutValue;
     unsigned int beginCalls;
     unsigned int statusCalls;

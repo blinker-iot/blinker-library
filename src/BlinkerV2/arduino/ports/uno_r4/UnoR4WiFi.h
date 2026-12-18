@@ -17,6 +17,9 @@ namespace blinker {
 class RenesasUnoWifiStation final : public IWifiStation {
 public:
     RenesasUnoWifiStation();
+#if defined(BLINKER_UNO_R4_CHECK_ASSOCIATION)
+    ~RenesasUnoWifiStation() override { clearAssociation(); }
+#endif
 
     Result start(const WifiNetworkConfig& config) override;
     void poll() override;
@@ -30,9 +33,10 @@ private:
     WifiStationState state_;
     ErrorCode lastError_;
 #if defined(BLINKER_UNO_R4_CHECK_ASSOCIATION)
-    enum class Check : uint8_t { Status, Ssid, Recheck };
+    enum class Check : uint8_t { Disconnecting, StartPending, Status, Ssid, Recheck };
     Check check_ = Check::Status;
     char pendingSsid_[kWifiSsidMaxSize + 1U] = {};
+    char pendingCredential_[kWifiCredentialMaxSize + 1U] = {};
     void clearAssociation();
 #endif
 };
