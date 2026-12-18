@@ -22,6 +22,7 @@ PROFILE = "esp32s3-dual-tasks4-v1"
 SPKI = "02879e20a6ad6e021ed7e6c857f0a351db14b1568c467db519aac09920b6d061"
 NAME = "S3DualTasksPilot"
 FLAGS = [*recipe.DUAL_FLAGS, "INTERNAL_S3_DUAL_TASKS_PILOT=1"]
+DISPLAY_FLAG = "INTERNAL_S3_PILOT_DISPLAY_MODE=1"
 PREFIX = "src/BlinkerV2/arduino/config/"
 REQUIRED = audit.DUAL_REQUIRED + (
     "TaskCloudTransport<", "buildTaskListPage(", "verifyTypedTaskManagementGrant(",
@@ -85,23 +86,31 @@ def render_headers(p):
     }.items()}
 
 
-def sketch_files():
+def sketch_files(display=False):
     files = {item: (recipe.HERE / item).read_bytes() for item in
              ("BootPolicy.cpp", "NvsPreservation.cpp", "partitions.csv")}
     files["PowerTrialHealth.h"] = (ARDUINO / "C3DualTasksOtaBoot/PowerTrialHealth.h").read_bytes()
     files["PilotPanel.h"] = (ARDUINO / NAME / "PilotPanel.h").read_bytes()
+    if display:
+        files["PilotDisplay.h"] = (ARDUINO / NAME / "PilotDisplay.h").read_bytes()
     files[NAME + ".ino"] = (ARDUINO / NAME / (NAME + ".ino")).read_bytes()
     return files
 
 
 PANEL_KEYS = ("power", "level", "count", "temperature", "preciseValue", "statusText", "refresh", "uptimeSeconds")
+DISPLAY_KEYS = ("displayMode", "displayLine")
 
 
-def embedded(image, p, pop):
+def embedded(image, p, pop, display=False):
     for value in (p.control_host, p.firmware_version, p.cloud_session_ca_pem, p.mqtt_ca_pem, pop):
         require(value.encode() + b"\x00" in image, "expected pilot configuration absent from image")
     for key in PANEL_KEYS:
         require(key.encode("ascii") + b"\x00" in image, "missing pilot panel key: " + key)
+    for key in DISPLAY_KEYS:
+        require((key.encode("ascii") + b"\x00" in image) == display, "wrong display option: " + key)
+    if display:
+        for label in ("概览", "亮度", "计数"):
+            require(label.encode() + b"\x00" in image, "missing display choice")
     require(p.p256_keys[0].public_key in image, "company public key absent from image")
     require(b"LAB3S327" not in image and b"LABTEST000000001" not in image, "probe data in image")
 
@@ -110,7 +119,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for key in ("cli", "config", "profile", "provisioning", "output"):
         parser.add_argument("--" + key, required=True, type=Path)
+    parser.add_argument("--display-mode", action="store_true", help="Append a software display selector and readout")
     opts = parser.parse_args()
+    flags = [*FLAGS, DISPLAY_FLAG] if opts.display_mode else FLAGS
     out = opts.output.resolve()
     require(not out.exists() and not out.is_relative_to(ROOT) and not re.search(r"\s", str(out)),
             "use a new, private output outside the repository, without spaces")
@@ -131,7 +142,7 @@ def main():
     headers = render_headers(p)
     files = recipe.tracked_library()
     files.update({PREFIX + k: v for k, v in headers.items()})
-    fixtures = sketch_files()
+    fixtures = sketch_files(opts.display_mode)
     sketch = out / NAME
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     sketch.mkdir()
@@ -145,26 +156,26 @@ def main():
     inputs = dict(source=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                   profileId=PROFILE, publicProfileSha256=profile_hash,
                   libraryIdentitySha=sources[release.LIBRARY_IDENTITY_HEADER],
-                  sources=sources, flags=FLAGS, fqbn=recipe.FQBN, profile=profile,
+                  sources=sources, flags=flags, fqbn=recipe.FQBN, profile=profile,
                   fixture={k: digest(v) for k, v in fixtures.items()}, writeAuthorized=False)
     (out / "inputs.json").write_text(json.dumps(inputs, indent=2), encoding="utf-8")
-    command = recipe.compile_command(cli, config, out, FLAGS)
+    command = recipe.compile_command(cli, config, out, flags)
     with (out / "compile.log").open("xb") as log:
         result = subprocess.run(command + [sketch], stdout=log, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL)
     if result.returncode:
         raise SystemExit("Compilation failed. Check the private compile.log.")
     require(json.loads((out / "inputs.json").read_bytes()) == inputs, "build inputs changed")
-    report = audit.inspect_graph(out, tools, name=NAME + ".ino", flags=FLAGS, headers=profile,
+    report = audit.inspect_graph(out, tools, name=NAME + ".ino", flags=flags, headers=profile,
                                  functions=audit.DUAL_FUNCTIONS, required=REQUIRED, forbidden=FORBIDDEN)
     target = out / "target"
     image = (target / (NAME + ".ino.bin")).read_bytes()
     require(digest(image) == report["imageSha256"], "image changed after verification")
-    embedded(image, p, pop)
+    embedded(image, p, pop, opts.display_mode)
     report.update(schema=1, profileId=PROFILE, signatureAlgorithm=2, keyId=1, p256SpkiSha256=SPKI,
                   p256RawSha256=digest(p.p256_keys[0].public_key), publicProfileSha256=profile_hash,
                   taskCapacity=4, taskTargets=["power:bool"], taskList=True, typedBle=True,
-                  embeddedPanelKeys=list(PANEL_KEYS),
+                  embeddedPanelKeys=list(PANEL_KEYS + (DISPLAY_KEYS if opts.display_mode else ())),
                   deviceProof=True, cloudTasks=True, cloudTls=True, mqttTls=True, controlHost=p.control_host,
                   controlPort=p.control_port, firmwareVersion=p.firmware_version, allowPlainStorage=True,
                   otaWindow=False, hardwareVerified=False, writeAuthorized=False, runtimeSigningMatched=False,

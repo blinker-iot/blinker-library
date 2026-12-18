@@ -99,6 +99,20 @@ class PilotInputs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pilot.embedded(image + marker, p, POP)
 
+    @patch.object(pilot, "SPKI", FIXTURE_PIN)
+    def test_display_is_opt_in_and_both_keys_and_choices_must_link(self):
+        p = pilot.profile_for_pilot(fixture())
+        prefix = p.p256_keys[0].public_key + b"".join(v.encode() + b"\x00" for v in
+            (p.control_host, p.firmware_version, p.cloud_session_ca_pem, p.mqtt_ca_pem, POP, *pilot.PANEL_KEYS))
+        suffix = [s.encode() + b"\x00" for s in ("displayMode", "displayLine", "概览", "亮度", "计数")]
+        image = prefix + b"".join(suffix)
+        pilot.embedded(image, p, POP, display=True)
+        with self.assertRaisesRegex(ValueError, "wrong display option"):
+            pilot.embedded(image, p, POP)
+        for entry in suffix:
+            with self.assertRaises(ValueError):
+                pilot.embedded(image.replace(entry, b""), p, POP, display=True)
+
 
 class PilotBuild(unittest.TestCase):
     def test_compile_only_and_isolated_from_ota_fixture(self):
@@ -140,6 +154,18 @@ class PilotBuild(unittest.TestCase):
             self.assertNotIn(bad, panel)
         self.assertIn(b"BlinkerEsp32OtaNvsPreservation.h", sketch["NvsPreservation.cpp"])
 
+    def test_display_flag_only_adds_the_software_readout_and_selector(self):
+        default, display = pilot.sketch_files(), pilot.sketch_files(display=True)
+        self.assertNotIn(pilot.DISPLAY_FLAG, pilot.FLAGS)
+        header = display.pop("PilotDisplay.h").decode()
+        self.assertEqual(default, display)
+        self.assertEqual(re.findall(r"BLINKER_PROPERTY\((\w+)", header), ["displayMode", "displayLine"])
+        self.assertIn("enumTextProperty(", header)
+        self.assertNotRegex(header, r"pinMode|digitalWrite|analogWrite|enableTasks|ESP\.restart|WiFi\.|\.arm\(")
+        begins = re.findall(r"Blinker\.begin\(([^)]+)\)", default["PilotPanel.h"].decode())
+        self.assertEqual([[k.strip() for k in entry.split(",")] for entry in begins],
+                         [list(pilot.PANEL_KEYS), [*pilot.PANEL_KEYS, "displayMode", "displayLine"]])
+
     def test_layout_and_sector_rounding(self):
         entries = [(1, 2, 0x9000, 0x5000, b"nvs"), (1, 0, 0xe000, 0x2000, b"otadata"),
                    (0, 0x10, 0x10000, 0x300000, b"app0"), (1, 0x82, 0x310000, 0xe0000, b"spiffs"),
@@ -171,18 +197,25 @@ class PilotBuild(unittest.TestCase):
             (root / "provision.json").write_text(json.dumps({"pop": POP}))
             args = ["builder", "--cli", sys.executable, "--config", config, "--profile", root / "public.json",
                     "--provisioning", root / "provision.json", "--output", out]
-            with patch.object(sys, "argv", list(map(str, args))), \
-                    patch.object(pilot.recipe, "tracked_library", return_value={}), \
-                    patch.object(subprocess, "check_output", return_value="host-test"), \
-                    patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
-                with self.assertRaisesRegex(SystemExit, "Compilation failed"):
-                    pilot.main()
-                self.assertNotIn(POP, repr(run.call_args))
-                self.assertNotIn(POP, (out / "inputs.json").read_text())
-                self.assertFalse((out / "verification.json").exists())
-                with self.assertRaisesRegex(ValueError, "new"):
-                    pilot.main()
-                run.assert_called_once()
+            for enabled in (False, True):
+                dest = root / "display" if enabled else out
+                argv = [*args[:-1], dest] + (["--display-mode"] if enabled else [])
+                with self.subTest(enabled=enabled), patch.object(sys, "argv", list(map(str, argv))), \
+                        patch.object(pilot.recipe, "tracked_library", return_value={}), \
+                        patch.object(subprocess, "check_output", return_value="host-test"), \
+                        patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
+                    with self.assertRaisesRegex(SystemExit, "Compilation failed"):
+                        pilot.main()
+                    self.assertNotIn(POP, repr(run.call_args))
+                    inputs = (dest / "inputs.json").read_text()
+                    self.assertNotIn(POP, inputs)
+                    self.assertEqual(json.loads(inputs)["flags"], pilot.FLAGS + ([pilot.DISPLAY_FLAG] if enabled else []))
+                    self.assertEqual((dest / pilot.NAME / "PilotDisplay.h").exists(), enabled)
+                    self.assertEqual(pilot.DISPLAY_FLAG in repr(run.call_args), enabled)
+                    self.assertFalse((dest / "verification.json").exists())
+                    with self.assertRaisesRegex(ValueError, "new"):
+                        pilot.main()
+                    run.assert_called_once()
 
     @patch.object(pilot, "SPKI", FIXTURE_PIN)
     def test_actual_task_config_preprocessor(self):

@@ -6,12 +6,81 @@
 #include "network_maintenance_secure.cpp"
 #include "../esp32_normal_ble_tasks_list/runner.cpp"
 #include <BlinkerWiFiBLE.h>
+#include <BlinkerV2/model/Manifest.h>
 #include "../../arduino/S3DualTasksPilot/PilotPanel.h"
 
 namespace {
+std::string panelHex(ByteView bytes) {
+    const char* hex = "0123456789abcdef";
+    std::string value;
+    for (size_t i = 0; i < bytes.size; ++i) {
+        value += hex[bytes.data[i] >> 4];
+        value += hex[bytes.data[i] & 15];
+    }
+    return value;
+}
+
+void checkPanelManifest(bool exportPages = false) {
+    using namespace pilot_panel;
+    auto schema = makeDeviceSchema(power, level, count, temperature, preciseValue,
+                                    statusText, refresh, uptimeSeconds
+#if defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
+                                    , displayMode, displayLine
+#endif
+                                    );
+    EndpointRegistry registry(schema.endpointTable());
+    CHECK(registry.seal());
+    uint8_t hash[kSha256Size] = {};
+    CHECK(computeManifestFingerprint(1U, registry, MutableByteSpan(hash, sizeof(hash))));
+    const auto digest = panelHex(ByteView(hash, sizeof(hash)));
+    std::cout << "pilot manifest " << registry.size() << " " << digest << '\n';
+    // Measured on the eight-field pilot before adding the optional selector.
+    const std::string original = "8c0ebbb94e7fca268bb5216588a149c7eaeca57ef3da1277888b56746a0b233d";
+#if defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
+    CHECK(digest != original && registry.size() == 10);
+    CHECK(digest == "3e0eacfca7adb56e91af489b136de646b46a3fbad3aae6472aba3633a880408c");
+    CHECK(registry.at(8) == &displayModeSpec.field() && registry.at(9) == &displayLineSpec.field());
+    for (size_t i = 0; i <= displayChoiceCount; ++i) {
+        const auto choice = i < displayChoiceCount ? displayChoices[i] : StringView("bogus!");
+        uint8_t buffer[16];
+        cbor::Writer writer(MutableByteSpan(buffer, sizeof(buffer)));
+        CHECK(writer.writeText(choice));
+        CHECK(validateEndpointValue(displayModeSpec.field(), writer.view(), cbor::Type::Text,
+                                    AccessWrite).ok() == (i < displayChoiceCount));
+        CHECK(!validateEndpointValue(displayLineSpec.field(), writer.view(), cbor::Type::Text, AccessWrite));
+    }
+#else
+    CHECK(registry.size() == 8 && digest == original);
+#endif
+    uint16_t cursor = 0;
+    while (cursor < registry.size()) {
+        uint8_t bytes[192];
+        ByteView encoded;
+        uint16_t next = 0;
+        CHECK(encodeManifestPage(1U, registry, ByteView(hash, sizeof(hash)), cursor,
+                                 MutableByteSpan(bytes, sizeof(bytes)), encoded, next));
+        ManifestPageView page;
+        CHECK(decodeManifestPage(encoded, page));
+        CHECK(next > cursor && next == page.nextCursor && page.totalFields == registry.size());
+        if (exportPages) std::cout << "page " << panelHex(encoded) << '\n';
+        cursor = next;
+    }
+}
+
+#if defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
+void checkDisplay(size_t choice, const char* line) {
+    using namespace pilot_panel;
+    StringView text;
+    CHECK(displayMode.current(text) && text.size == displayChoices[choice].size &&
+          !memcmp(text.data, displayChoices[choice].data, text.size));
+    CHECK(displayLine.current(text) && std::string(text.data, text.size) == line);
+}
+#endif
+
 void testPanel() {
     // Run the actual sketch's field registration and reports in a fresh process.
     namespace panel = pilot_panel;
+    checkPanelManifest();
     seed();
     CHECK(panel::begin());
     for (int i = 0; i < 6; ++i) Blinker.run();
@@ -26,6 +95,14 @@ void testPanel() {
     CHECK(panel::power.current(power) && !power);
     CHECK(panel::level.current(level) && level == 100);
     CHECK(panel::statusText.current(text) && std::string(text.data, text.size) == "ready");
+#if defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
+    checkDisplay(0, "100% / #0");
+    std::string input(panel::displayChoices[1].data, panel::displayChoices[1].size);
+    CHECK(panel::onDisplayMode(StringView(input.data(), input.size())));
+    input.assign(input.size(), 'X');
+    CHECK(!panel::onDisplayMode(StringView(input.data(), input.size())));
+    checkDisplay(1, "100%");
+#endif
     // No manual snapshot here. The first local read can precede cloud login.
     CHECK(panel::temperature.current(temperature) && temperature == panel::sampleTemperature());
     CHECK(panel::count.current(count) && count == 0);
@@ -41,6 +118,11 @@ void testPanel() {
     CHECK(panel::count.current(count) && count == 0);
     panel::onPower(true);
     panel::onLevel(73);
+#if defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
+    checkDisplay(1, "73%");
+    CHECK(panel::onDisplayMode(panel::displayChoices[2]));
+    checkDisplay(2, "#0");
+#endif
     std::string message(48, 'X');
     panel::onStatus(StringView(message.data(), message.size()));
     message.clear();
@@ -64,6 +146,11 @@ void testPanel() {
     CHECK(panel::count.current(count) && count == 2);
     panel::onRefresh();
     CHECK(panel::count.current(count) && count == 3);
+#if defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
+    checkDisplay(2, "#3");
+    CHECK(panel::onDisplayMode(panel::displayChoices[0]));
+    checkDisplay(0, "73% / #3");
+#endif
     panel::onStatus(StringView(""));
     hw::now = 4905;
     panel::poll(hw::now, false);
@@ -77,6 +164,18 @@ void testPanel() {
     CHECK(panel::count.current(count) && count == 4);
     CHECK(panel::statusText.current(text) && text.size == 0);
     CHECK(panel::power.current(power) && power);
+#if defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
+    checkDisplay(0, "73% / #4");
+    panel::onLevel(100);
+    panel::currentCount = UINT32_MAX;
+    const std::string full(48, 'Y');
+    panel::onStatus(StringView(full.data(), full.size()));
+    CHECK(panel::snapshot());
+    checkDisplay(0, "100% / #4294967295");
+    CHECK(panel::statusText.current(text) && std::string(text.data, text.size) == full);
+    CHECK(panel::power.current(power) && power);
+    CHECK(esp32WifiBleProduct().extension().taskServiceReady());
+#endif
     Blinker.end();
 }
 
@@ -359,6 +458,10 @@ void resume(const std::string& scenario) {
 int main(int argc, char** argv) {
     try {
         CHECK(argc == 3);
+        if (std::string(argv[1]) == "panel" && std::string(argv[2]) == "manifest") {
+            checkPanelManifest(true);
+            return 0;
+        }
         if (std::string(argv[1]) == "panel" && std::string(argv[2]) == "readings") {
             testPanel();
             return 0;

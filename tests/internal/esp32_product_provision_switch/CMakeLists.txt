@@ -85,6 +85,11 @@ add_executable(pilot_migration pilot_migration.cpp)
 target_link_libraries(pilot_migration PRIVATE maintenance_s3)
 target_compile_definitions(pilot_migration PRIVATE $<TARGET_PROPERTY:network_maintenance_direct,COMPILE_DEFINITIONS>)
 add_test(NAME actual_pilot_panel COMMAND pilot_migration panel readings)
+add_executable(pilot_display pilot_migration.cpp)
+target_link_libraries(pilot_display PRIVATE maintenance_s3)
+target_compile_definitions(pilot_display PRIVATE $<TARGET_PROPERTY:network_maintenance_direct,COMPILE_DEFINITIONS>
+ BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE=1)
+add_test(NAME actual_pilot_display COMMAND pilot_display panel readings)
 foreach(case ble softap softap-no-info wifi-only bootstrap-only)
  add_test(NAME actual_pilot_migration_${case} COMMAND "${CMAKE_COMMAND}"
           "-DPROGRAM=$<TARGET_FILE:pilot_migration>" "-DSCENARIO=${case}"

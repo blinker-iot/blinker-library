@@ -1,5 +1,12 @@
 #pragma once
 
+#if defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
+#if BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE != 1
+#error "Omit the display option for the original panel or enable it with 1"
+#endif
+#include "PilotDisplay.h"
+#endif
+
 // Keep the original S3 cloud panel's keys, types, permissions and order.
 // This is the software-only lab device. There are no GPIO side effects.
 namespace pilot_panel {
@@ -37,10 +44,32 @@ inline float sampleTemperature() {
 }
 
 inline bool snapshot() {
+#if defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
+    DisplayLine line(selectedDisplay, currentLevel, currentCount);
+#endif
     return Blinker.report(power, currentPower, level, currentLevel, count, currentCount,
                           temperature, sampleTemperature(), preciseValue, currentPreciseValue,
-                          statusText, statusValue());
+                          statusText, statusValue()
+#if defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
+                          , displayMode, displayChoices[selectedDisplay], displayLine, line.value()
+#endif
+                          );
 }
+
+#if defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
+inline blinker::Result onDisplayMode(blinker::StringView value) {
+    for (size_t i = 0; i < displayChoiceCount; ++i) {
+        const auto choice = displayChoices[i];
+        if (!value.data || value.size != choice.size || memcmp(value.data, choice.data, value.size)) continue;
+        DisplayLine line(i, currentLevel, currentCount);
+        if (!Blinker.report(displayMode, choice, displayLine, line.value()))
+            return blinker::Result::failure(Blinker.lastError());
+        selectedDisplay = i;
+        return blinker::Result::success();
+    }
+    return blinker::Result::failure(blinker::ErrorCode::InvalidArgument);
+}
+#endif
 
 inline void onPower(bool value) {
     // A timer and a user command go through the same callback. The next
@@ -50,7 +79,12 @@ inline void onPower(bool value) {
 }
 inline void onLevel(int32_t value) {
     currentLevel = value;
+#if defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
+    DisplayLine line(selectedDisplay, currentLevel, currentCount);
+    Blinker.report(level, currentLevel, displayLine, line.value());
+#else
     level.report(value);
+#endif
 }
 inline void onStatus(blinker::StringView value) {
     if (value.size > sizeof(statusBytes)) return;
@@ -68,7 +102,13 @@ inline bool begin() {
     const bool started = power.onWrite(onPower) && level.onWrite(onLevel) && statusText.onWrite(onStatus)
         && refresh.onInvoke(onRefresh) && temperature.onSample(sampleTemperature)
         && uptimeSeconds.onSample(sampleUptime) && Blinker.enableTasks(power)
+#if !defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
         && Blinker.begin(power, level, count, temperature, preciseValue, statusText, refresh, uptimeSeconds);
+#else
+        && displayMode.onWriteChecked(onDisplayMode)
+        && Blinker.begin(power, level, count, temperature, preciseValue, statusText, refresh, uptimeSeconds,
+                         displayMode, displayLine);
+#endif
     if (started) {
         // Make the first local read useful even if the cloud never connects.
         wasReady = false;
