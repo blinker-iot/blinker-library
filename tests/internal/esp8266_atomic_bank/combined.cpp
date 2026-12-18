@@ -144,7 +144,7 @@ WifiNetworkConfig network(bool changed) {
 struct Network {
     Esp8266AtomicBank bank;
     Esp8266AtomicBlobBank blobs;
-    WifiCredentialStore wifi;
+    Esp8266ManualWifiCredentialStore wifi;
     explicit Network(Flash& flash)
         : bank(flash, identity), blobs(bank),
           wifi(blobs.wifiSelectorBlob(), blobs.wifiSlot0Blob(), blobs.wifiSlot1Blob(), plain()) {}
@@ -296,6 +296,139 @@ void createTasks(Tasks& tasks) {
     CHECK(tasks.module.engine().count() == 4);
 }
 
+void expectProfile(const WifiCredentialProfile& profile, const WifiNetworkConfig& expected,
+                   uint32_t generation, bool confirmed) {
+    CHECK(profile.generation == generation && profile.confirmed() == confirmed);
+    CHECK(profile.authentication == expected.authentication && profile.hidden() == expected.hidden);
+    CHECK(constantTimeEqual(ByteView(profile.ssid, profile.ssidLength), expected.ssid));
+    CHECK(constantTimeEqual(ByteView(profile.credential, profile.credentialLength), expected.credential));
+}
+
+void pendingReplacement(Flash flash) {
+    // A confirmed, B pending, C corrects B's password without changing SSID.
+    const auto a = network(false), b = network(true);
+    auto c = b;
+    c.credential = a.credential;
+    WifiCredentialProfile profile;
+    {
+        // A was never confirmed. Its lower generation alone is insufficient.
+        Flash unconfirmed = flash;
+        Network writer(unconfirmed);
+        writer.open();
+        CHECK(writer.wifi.commit(b) && writer.wifi.commit(c));
+        CHECK(writer.wifi.load(profile));
+        expectProfile(profile, c, 3, false);
+        CHECK(!writer.wifi.rollbackToPrevious());
+    }
+    {
+        Network writer(flash);
+        writer.open();
+        CHECK(writer.wifi.confirmActive());
+        CHECK(writer.wifi.commit(b));
+    }
+    flash.erases = flash.writes = 0;
+    {
+        Flash back = flash;
+        Network writer(back);
+        writer.open();
+        CHECK(writer.wifi.commit(a));
+        CHECK(back.erases == 1 && back.writes == 1);
+        Network reboot(back);
+        reboot.open();
+        CHECK(reboot.wifi.load(profile));
+        expectProfile(profile, a, 1, true);
+    }
+    {
+        Network writer(flash);
+        writer.verify(true);
+        WifiCredentialStore& startup = writer.wifi;
+        CHECK(startup.commit(b));
+        auto invalid = c;
+        invalid.credential = ByteView();
+        CHECK(!startup.commit(invalid));
+        CHECK(!flash.erases && !flash.writes);
+    }
+    unsigned cuts = 0;
+    // Interrupt each erase/program pair: select A, stage C, select C.
+    for (unsigned op = 1; op <= 6; ++op) {
+        const size_t limit = op % 2 ? sector : size_t(Esp8266AtomicBank::recordSize);
+        for (size_t n = 0; n <= limit; ++n) {
+            Flash interrupted = flash;
+            interrupted.cutOperation = op;
+            interrupted.cutBytes = n;
+            Network writer(interrupted);
+            writer.open();
+            WifiCredentialStore& startup = writer.wifi;
+            CHECK(!startup.commit(c));
+            CHECK(interrupted.erases + interrupted.writes == op);
+            Network reboot(interrupted);
+            reboot.open();
+            CHECK(reboot.wifi.load(profile));
+            if (profile.confirmed()) {
+                CHECK(op >= 2 && !(op == 6 && n == limit));
+                expectProfile(profile, a, 1, true);
+            } else {
+                CHECK(op == 1 || (op == 2 && n < limit) || op == 6);
+                expectProfile(profile, op == 6 ? c : b, 2, false);
+                CHECK(reboot.wifi.loadPrevious(profile));
+                expectProfile(profile, a, 1, true);
+            }
+            CHECK(std::equal(flash.bytes.begin() + timers.slot0, flash.bytes.begin() + identity.slot0,
+                             interrupted.bytes.begin() + timers.slot0));
+            Tasks tasks(interrupted);
+            CHECK(tasks.module.begin() && tasks.module.engine().count() == 4);
+            CHECK(interrupted.erases + interrupted.writes == op);
+            ++cuts;
+        }
+    }
+    for (bool confirmB : {false, true}) {
+        Flash complete = flash;
+        Network writer(complete);
+        writer.open();
+        if (confirmB) CHECK(writer.wifi.confirmActive());
+        CHECK(writer.wifi.commit(c));
+        Network reboot(complete);
+        reboot.open();
+        CHECK(reboot.wifi.load(profile));
+        expectProfile(profile, c, confirmB ? 3 : 2, false);
+        CHECK(reboot.wifi.rollbackToPrevious());
+        Network restored(complete);
+        restored.verify(confirmB);
+    }
+    {
+        // A committed clear keeps both predecessors inaccessible, even if
+        // power failed before the first physical profile could be erased.
+        Flash cleared = flash;
+        Network writer(cleared);
+        writer.open();
+        cleared.cutOperation = 3;
+        CHECK(!writer.wifi.clear());
+        Network reboot(cleared);
+        reboot.open();
+        CHECK(!reboot.wifi.hasActiveProfile());
+        CHECK(reboot.wifi.commit(c) && reboot.wifi.load(profile));
+        expectProfile(profile, c, 1, false);
+        CHECK(!reboot.wifi.rollbackToPrevious());
+    }
+    {
+        // Older firmware may already have overwritten A with an unselected
+        // future profile. Do not promote it or lock out manual provisioning.
+        Flash legacy = flash;
+        Network writer(legacy);
+        writer.open();
+        legacy.cutOperation = 3;
+        CHECK(!writer.wifi.WifiCredentialStore::commit(c));
+        Network reboot(legacy);
+        reboot.verify(true);
+        CHECK(reboot.wifi.loadPrevious(profile).code() == ErrorCode::SequenceConflict);
+        CHECK(reboot.wifi.commit(c) && reboot.wifi.load(profile));
+        expectProfile(profile, c, 3, false);
+        CHECK(!reboot.wifi.rollbackToPrevious());
+    }
+    clearWifiCredentialProfile(profile);
+    std::cout << "ESP8266 pending Wi-Fi replacement + Tasks4: " << cuts << " interruptions PASS\n";
+}
+
 void normalCompletion(Flash flash) {
     {
         Tasks tasks(flash);
@@ -360,7 +493,15 @@ void interrupt(const Flash& original, bool wifiChange, unsigned operation, size_
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "pending")) {
+        Flash original;
+        prepare(original);
+        const auto legacyCommits = EEPROM.commits;
+        pendingReplacement(original);
+        CHECK(EEPROM.commits == legacyCommits);
+        return 0;
+    }
     freshOnly<Esp8266AtomicBank>(identity);
     freshOnly<TaskBank>(timers);
     firstNetwork();

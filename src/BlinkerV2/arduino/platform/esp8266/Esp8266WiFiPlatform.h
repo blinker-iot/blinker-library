@@ -191,7 +191,11 @@ private:
     }
 
     Esp8266EepromBlobBank storage_;
+#if defined(BLINKER_ESP8266_ATOMIC_STORAGE_LAYOUT_HEADER)
+    Esp8266ManualWifiCredentialStore wifiStorage_;
+#else
     WifiCredentialStore wifiStorage_;
+#endif
     Esp8266WifiStation station_;
     CloudSessionClient controlNetwork_;
     MqttClient mqttNetwork_;

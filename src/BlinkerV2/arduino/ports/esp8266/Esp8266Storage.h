@@ -9,11 +9,52 @@
 #include BLINKER_ESP8266_ATOMIC_STORAGE_LAYOUT_HEADER
 #endif
 
+#include <BlinkerV2/core/SecureMemory.h>
 #include <BlinkerV2/identity/DeviceInstanceIdStore.h>
 #include <BlinkerV2/interface/IAtomicBlobStore.h>
 #include <BlinkerV2/provisioning/WifiCredentialStore.h>
 
 namespace blinker {
+
+// Manual startup only, before the connection lifecycle loads a generation.
+// When A was confirmed and B is still pending, writing C to the inactive
+// slot first would destroy the last rollback target. Explicitly abandon B
+// before staging C. A power cut between the commits leaves A selected.
+// Never infer a valid predecessor from a generation alone.
+class Esp8266ManualWifiCredentialStore final : public WifiCredentialStore {
+public:
+    using WifiCredentialStore::WifiCredentialStore;
+
+    Result commit(const WifiNetworkConfig& config) override {
+        if (activeGeneration() <= 1U || activeGeneration() == UINT32_MAX)
+            return WifiCredentialStore::commit(config);
+        Result result = validateWifiNetworkConfig(config);
+        if (!result) return result;
+
+        WifiCredentialProfile profile;
+        result = load(profile);
+        const bool replacing = result && !profile.confirmed() &&
+            !(profile.authentication == config.authentication && profile.hidden() == config.hidden &&
+              constantTimeEqual(ByteView(profile.ssid, profile.ssidLength), config.ssid) &&
+              constantTimeEqual(ByteView(profile.credential, profile.credentialLength), config.credential));
+        clearWifiCredentialProfile(profile);
+        if (!result) return result;
+        if (replacing) {
+            result = loadPrevious(profile);
+            const bool rollback = result && profile.confirmed();
+            clearWifiCredentialProfile(profile);
+            // A missing sibling or an unselected future candidate left by
+            // older firmware is not a fallback. Do not promote either one.
+            if (!result && result.code() != ErrorCode::NotFound &&
+                result.code() != ErrorCode::SequenceConflict) return result;
+            if (rollback) {
+                result = rollbackToPrevious();
+                if (!result) return result;
+            }
+        }
+        return WifiCredentialStore::commit(config);
+    }
+};
 
 // Four logical blobs share one EEPROM emulation sector. Each blob has two
 // CRC-protected generations so an interrupted commit preserves the old value.
