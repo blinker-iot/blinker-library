@@ -83,7 +83,8 @@ int checkSnapshot() {
     return 0;
 }
 
-int run(std::optional<TaskBoot>& board, bool cutBeforeJoin, prefs::PutMode fault) {
+int run(std::optional<TaskBoot>& board, bool cutBeforeJoin, prefs::PutMode fault,
+        bool retainedRadio = false) {
     prefs::reset();
     writes = 0;
     powerValue = false;
@@ -132,9 +133,24 @@ int run(std::optional<TaskBoot>& board, bool cutBeforeJoin, prefs::PutMode fault
     for (unsigned i = 0; i < 2; ++i) {
         prefs::reboot();
         WiFi.reset();
+        if (retainedRadio && i == 0) {
+            WiFi.statusResult = WL_IDLE_STATUS;
+            WiFi.associatedSsid = "TEST";
+        }
         const unsigned bootWrites = prefs::state().putCalls;
         CHECK(board.emplace().start() == 0);
         auto& b = board->boot;
+        if (retainedRadio && i == 0) {
+            CHECK(WiFi.disconnectCalls == 1 && !WiFi.beginCalls);
+            WiFi.statusResult = WL_CONNECTED;
+            for (unsigned j = 0; j < 4; ++j) b.tick(100);
+            CHECK(!b.lifecycle.status().networkReady && !WiFi.beginCalls);
+            CHECK(!writes && prefs::state().putCalls == bootWrites);
+            WiFi.statusResult = WL_DISCONNECTED;
+            b.tick();
+            CHECK(!WiFi.beginCalls);
+            b.tick();
+        }
         CHECK(WiFi.beginCalls == 1 && !strcmp(WiFi.lastSsid, "TEST"));
         CHECK(b.finishJoin() == 0);
         const unsigned before = prefs::state().putCalls;
@@ -161,6 +177,7 @@ int main() {
     // Reconstruct every product object at the same static task-binding address.
     std::optional<TaskBoot> board;
     CHECK(run(board, true, prefs::PutNormally) == 0);
+    CHECK(run(board, true, prefs::PutNormally, true) == 0);
     for (auto fault : {prefs::PutNormally, prefs::RejectNextPut, prefs::CorruptNextPut,
                        prefs::ApplyButReportFailure, prefs::ApplyButFailReadback, prefs::ApplyButFailMetadata}) {
         CHECK(run(board, false, fault) == 0);

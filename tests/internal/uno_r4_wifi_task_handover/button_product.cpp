@@ -127,7 +127,7 @@ int cancelledRejoin() {
 
 // The RA4 can restart with a staged password while WiFiS3 still reports
 // the older, same-name link. Simulate the two power domains separately.
-enum class Rejoin { Accepted, Rejected, Stuck };
+enum class Rejoin { Accepted, Rejected, Stuck, InitialIdle };
 
 int sameNameReboot(Rejoin test) {
     prefs::reset();
@@ -153,12 +153,15 @@ int sameNameReboot(Rejoin test) {
     prefs::reboot();
     WiFi.reset();
     WiFi.associatedSsid = "TEST";
-    WiFi.statusResult = WL_CONNECTED;
+    // WiFiS3 can return idle for a failed initial status query even though the
+    // radio still reports the previous association under the old password.
+    WiFi.statusResult = test == Rejoin::InitialIdle ? WL_IDLE_STATUS : WL_CONNECTED;
     if (test == Rejoin::Stuck) WiFi.disconnectResult = 0;
     const unsigned writes = prefs::state().putCalls;
     {
         Boot b;
         CHECK(b.start("OTHER", "password"));
+        if (test == Rejoin::InitialIdle) WiFi.statusResult = WL_CONNECTED;
         for (unsigned i = 0; i != 5; ++i) b.tick(50);
         if (b.lifecycle.status().networkReady || prefs::state().putCalls != writes) {
             fprintf(stderr, "Old same-name association changed staged credentials: ready=%d writes=%u\n",
@@ -194,7 +197,8 @@ int sameNameReboot(Rejoin test) {
     Boot rebooted;
     CHECK(rebooted.start("OTHER", "password"));
     CHECK(!strcmp(WiFi.lastSsid, "TEST"));
-    CHECK(!strcmp(WiFi.lastPassword, test == Rejoin::Accepted ? "fixture8" : "password"));
+    CHECK(!strcmp(WiFi.lastPassword, test == Rejoin::Accepted || test == Rejoin::InitialIdle
+                                     ? "fixture8" : "password"));
     CHECK(rebooted.finishJoin() == 0 && prefs::state().putCalls == writes + 1);
     return 0;
 }
@@ -314,10 +318,11 @@ int replaceNetwork(Replacement test, uint32_t lastCheckMs = 0U) {
     if (test == Replacement::ColdRecheck) {
         // Start and match the requested SSID inside the join window. Only
         // the final connected result can reach the deadline, across wrap.
+        const unsigned beforeMatch = WiFi.ssidCalls;
         WiFi.statusResult = WL_CONNECTED;
         b.tick(29997U);
         b.tick(1U);
-        CHECK(WiFi.ssidCalls == 1 && !b.lifecycle.status().networkReady);
+        CHECK(WiFi.ssidCalls == beforeMatch + 1 && !b.lifecycle.status().networkReady);
         CHECK(prefs::state().putCalls == writes);
         b.tick(lastCheckMs - 29998U);
         const bool onTime = lastCheckMs < 30000U;
@@ -346,6 +351,15 @@ int replaceNetwork(Replacement test, uint32_t lastCheckMs = 0U) {
         WiFi.statusResult = WL_IDLE_STATUS;
         b.tick(5000);
         const bool restore = test == Replacement::ColdTimeout;
+        if (!restore) {
+            // Damaged fallback leaves TEST selected. With an ambiguous status
+            // the retained name must not qualify as a fresh association.
+            CHECK(!b.lifecycle.status().networkReady && WiFi.beginCalls == 1);
+            CHECK(prefs::state().putCalls == writes);
+            WiFi.statusResult = WL_DISCONNECTED;
+            b.tick();
+            b.tick();
+        }
         CHECK(WiFi.beginCalls == 2 && !strcmp(WiFi.lastSsid, restore ? "OLD" : "TEST"));
         CHECK(prefs::state().putCalls == writes + (restore ? 1U : 0U));
     }
@@ -492,7 +506,7 @@ int main() {
       CHECK(b.finishJoin() == 0); }
 #if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
     CHECK(cancelledRejoin() == 0);
-    for (Rejoin test : {Rejoin::Accepted, Rejoin::Rejected, Rejoin::Stuck}) {
+    for (Rejoin test : {Rejoin::Accepted, Rejoin::Rejected, Rejoin::Stuck, Rejoin::InitialIdle}) {
         CHECK(sameNameReboot(test) == 0);
     }
     for (Replacement test : {Replacement::Failed, Replacement::ColdTimeout, Replacement::Confirmed,
