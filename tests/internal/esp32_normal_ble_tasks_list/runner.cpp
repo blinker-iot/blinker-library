@@ -16,7 +16,7 @@ struct SeededSnapshot {
 
 // Explicit synthetic storage seed before the one real Product exists. Use the
 // actual access/instance stores, root digest and snapshot codec, not a List model.
-static SeededSnapshot seedSnapshot(bool full) {
+static SeededSnapshot seedSnapshot(bool full, bool compact = false) {
  seed();
  Esp32NvsAtomicBlobStore instanceBlob{{"instance"}},accessBlob{{"bl_v2_access"}};
  DeviceInstanceIdStore instanceStore(instanceBlob);PlatformHardwareRandom random;DeviceInstanceId instance;
@@ -29,6 +29,7 @@ static SeededSnapshot seedSnapshot(bool full) {
  CHECK(taskAuthorityRootDigest(instance,roots,MutableByteSpan(seeded.header.authority.rootDigest,32)));
  if(full){
   seeded.header.tableRevision=UINT32_MAX;seeded.header.nextTaskId=UINT32_MAX;
+  if (compact) { seeded.header.tableRevision = 4U; seeded.header.nextTaskId = 5U; }
   seeded.header.requestId[0]=0x41;seeded.header.requestDigest[0]=0x42;
   for(uint32_t i=0;i<4;++i){
    TaskSnapshotRecord r;r.taskId=UINT32_MAX-4U+i;r.definitionRevision=UINT32_MAX;
@@ -36,6 +37,10 @@ static SeededSnapshot seedSnapshot(bool full) {
    r.enabled=false;r.timing.durationMillis=0x7fffffffU;
    r.keyLength=5;memcpy(r.key,"power",5);r.valueType=ValueType::Boolean;
    r.valueLength=1;r.value[0]=i%2?0xf5:0xf4;
+   if (compact) {
+    r.taskId = i + 1U; r.definitionRevision = 1U; r.startSequence = 0U;
+    r.progress = TaskProgress::None; r.enabled = true; r.timing.durationMillis = 1000U;
+   }
    CHECK(TaskSnapshotCodec::validateRecord(r,seeded.header,i?seeded.records.back().taskId:0U));
    seeded.records.push_back(r);
   }
@@ -160,8 +165,98 @@ static size_t collect(ListFixture& f,const SeededSnapshot& seeded,bool stale){
  return pages;
 }
 
+// Cloud v1 and typed BLE share the product's only adapter, session and store.
+// The host HAL supplies a synthetic signature verifier. Check the actual device
+// HMAC and the encoded page without exposing any grant or key in test output.
+static void cloudList(bool compact) {
+    const auto seeded = seedSnapshot(true, compact);
+    const auto before = hw::blobs;
+    const auto writes = hw::writes;
+    const auto clears = hw::clears;
+    Fixture f;
+    auto& adapter = f.native.extension().adminBleTaskAdapter();
+    TaskCommandSource source;
+    source.transport = 201;
+    source.session = 77;
+    source.generation = 1;
+    source.role = TaskResultKey::DeviceKey;
+    uint8_t key[32];
+    for (size_t i = 0; i < sizeof(key); ++i) key[i] = static_cast<uint8_t>(i + 1U);
+    uint8_t requestId = 0x60;
+    size_t largest = 0;
+    auto read = [&](TaskReadPrepare request, uint8_t* firstNonce) {
+        hw::now += 300U;
+        request.requestId[0] = requestId++;
+        uint8_t raw[kTaskReadPrepareMaxSize], output[kTaskManagementResultMaxSize];
+        ByteView body, response;
+        CHECK(encodeTaskReadPrepare(request, MutableByteSpan(raw, sizeof(raw)), body));
+        CHECK(adapter.receive(source, TaskCommand::Read, body, MutableByteSpan(output, sizeof(output)), response));
+        TaskManagementChallenge challenge;
+        CHECK(decodeTaskManagementChallenge(response, challenge));
+        CHECK(challenge.authority == seeded.header.authority);
+        CHECK(constantTimeEqual(ByteView(challenge.requestId, 16), ByteView(request.requestId, 16)));
+        uint8_t digest[32];
+        CHECK(taskReadPrepareDigest(request, ByteView(challenge.authority.rootDigest, 32), MutableByteSpan(digest, 32)));
+        CHECK(constantTimeEqual(ByteView(challenge.operationDigest, 32), ByteView(digest, 32)));
+        if (firstNonce) memcpy(firstNonce, challenge.nonce, 16);
+        const auto grant = f.grant(challenge);
+        CHECK(adapter.receive(source, TaskCommand::Commit, ByteView(grant.data(), grant.size()),
+                              MutableByteSpan(output, sizeof(output)), response));
+        CHECK(response.size <= 197U);
+        if (response.size > largest) largest = response.size;
+        TaskManagementResult result;
+        CHECK(verifyTaskManagementResult(response, challenge, TaskResultKey::DeviceKey, ByteView(key, 32), result));
+        CHECK(result.tableRevision == seeded.header.tableRevision && result.count == seeded.records.size());
+        return result;
+    };
+    TaskReadPrepare header;
+    header.catalog = true;
+    const auto catalog = read(header, nullptr);
+    CHECK(catalog.kind == TaskManagementResultKind::Catalog && catalog.catalog.capacity == 4 && catalog.catalog.total == 1);
+    header.index = 0;
+    memcpy(header.catalogFingerprint, catalog.catalog.fingerprint, 32);
+    const auto target = read(header, nullptr);
+    CHECK(target.kind == TaskManagementResultKind::Target && target.index == 0);
+    CHECK(constantTimeEqual(ByteView(target.catalog.fingerprint, 32), ByteView(catalog.catalog.fingerprint, 32)));
+    CHECK(target.catalog.keyLength == 5 && memcmp(target.catalog.key, "power", 5) == 0);
+    CHECK(target.catalog.valueType == ValueType::Boolean);
+    size_t offset = 0, pages = 0;
+    uint8_t nonce[16] = {};
+    while (offset < seeded.records.size()) {
+        TaskReadPrepare page;
+        page.list = true;
+        page.index = static_cast<uint32_t>(offset);
+        if (offset) {
+            page.expectedRevision = catalog.tableRevision;
+            memcpy(page.snapshotId, nonce, 16);
+        }
+        const auto result = read(page, offset ? nullptr : nonce);
+        CHECK(result.kind == TaskManagementResultKind::List && result.list.offset == offset);
+        CHECK(constantTimeEqual(ByteView(result.list.snapshotId, 16), ByteView(nonce, 16)));
+        cbor::Reader reader(ByteView(result.list.records, result.list.recordsLength));
+        size_t rows = 0;
+        CHECK(reader.readArraySize(rows) && rows && rows <= seeded.records.size() - offset);
+        for (size_t i = 0; i < rows; ++i) {
+            TaskSnapshotRecord item;
+            CHECK(taskListRecordAt(result.list, i, item));
+            CHECK(exactRecord(item, seeded.records[offset + i]));
+        }
+        offset += rows;
+        ++pages;
+    }
+    CHECK(compact ? pages == 1 : pages > 1);
+    CHECK(hw::blobs == before && hw::writes == writes && hw::clears == clears);
+    std::cout << "Cloud DeviceKey v1 records=" << offset << " pages=" << pages
+              << " largestResultBytes=" << largest << " storeUnchanged=true\n";
+}
+
 int main(int argc,char** argv){try{
- CHECK(argc==2);const std::string selected=argv[1];CHECK(selected=="empty"||selected=="multipage"||selected=="stale-revision");
+ CHECK(argc==2);const std::string selected=argv[1];
+ if (selected=="cloud-compact" || selected=="cloud-multipage") {
+  cloudList(selected=="cloud-compact");
+  return 0;
+ }
+ CHECK(selected=="empty"||selected=="multipage"||selected=="stale-revision");
  const auto seeded=seedSnapshot(selected!="empty");const auto before=hw::blobs;const auto writes=hw::writes;const auto clears=hw::clears;
  ListFixture f;f.negotiate();const auto signatures=hw::signatureCalls;
  CHECK(hw::blobs==before&&hw::writes==writes&&hw::clears==clears);
