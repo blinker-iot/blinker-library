@@ -6,12 +6,14 @@
 #endif
 
 #include <BlinkerV2/interface/IWifiStation.h>
+#include <BlinkerV2/core/Sha256.h>
 
 namespace blinker {
 
 class Esp8266WifiStation final : public IWifiStation {
 public:
     Esp8266WifiStation();
+    ~Esp8266WifiStation() override { clearPending(); }
 
     Result start(const WifiNetworkConfig& config) override;
     void poll() override;
@@ -20,10 +22,13 @@ public:
     void stop() override;
 
 private:
+    void clearPending();
+    bool matchesPending() const;
     void fail(ErrorCode error);
 
     WifiStationState state_;
     ErrorCode lastError_;
+    uint8_t pending_[kSha256Size];
 };
 
 } // namespace blinker

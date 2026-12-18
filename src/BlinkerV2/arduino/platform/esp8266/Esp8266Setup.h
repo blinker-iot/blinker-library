@@ -107,10 +107,15 @@ public:
     static bool connectStation(Esp8266WifiStation& station, const WifiCredentialProfile& candidate) {
         constexpr uint32_t timeout = 25000U;
         const uint32_t start = millis();
-        if (!station.start(candidate.networkConfig())) return false;
+        if (candidate.credentialLength < 8 || candidate.credentialLength > 63 ||
+            !station.start(candidate.networkConfig())) return false;
         while (uint32_t(millis() - start) < timeout) {
             if (WiFi.status() == WL_CONNECTED) {
-                return stationMatches(candidate) && uint32_t(millis() - start) < timeout;
+                // Consume the same bounded verification as the product join.
+                // A failed readback still closes this one-shot trial.
+                station.poll();
+                return station.state() == WifiStationState::Connected &&
+                       uint32_t(millis() - start) < timeout;
             }
             delay(50);
         }
@@ -118,9 +123,8 @@ public:
     }
 
     static bool stationMatches(const WifiCredentialProfile& candidate) {
-        const IPAddress ip = WiFi.localIP();
-        return WiFi.status() == WL_CONNECTED && WiFi.getMode() == WIFI_STA &&
-               ip[0] != 0 && ip[0] != 127 && ip[0] < 224 && matchesStation(candidate);
+        return WiFi.status() == WL_CONNECTED && matchesStation(candidate) &&
+               esp8266_wifi_detail::stationReady();
     }
 
 private:

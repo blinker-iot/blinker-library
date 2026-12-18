@@ -20,6 +20,8 @@
 5. 板端先关闭热点，最长用 25 秒试连。只有处于纯 STA 模式、获得单播地址并从 SDK 读回完全一致的网络名和口令时，才会保存首次联网信息。连接到旧网络、配置读取失败或口令不符时均放弃候选。成功后调用原库 `Blinker.enableTasks` 和 `Blinker.begin`，允许定时操作 `power`、`duty` 两个演示属性。指示灯常亮只表示本地启动且已连 Wi-Fi，快闪可能处于连接中或本次未完成。已有网络记录的板子在重启时直接复用原库记录，不进入开窗。
 6. 另行核验设备上线、定时下发和执行、断网重启后的任务恢复。实物认证、手机路由、任务签名、持久化及业务验收均需单独测试。
 
+首次试连结束会断开连接，正式程序还要重新入网。刚保存的网络在正式连接成功前保持待确认。设备重新入网和断电重启时，ESP8266 端口会在连接状态首次变为已连接时读回 SDK 当前配置，核对完整网络名、口令、纯 STA 模式及 IP，并再次检查连接状态。读回失败或不匹配时不写确认记录，正式连接仍受原有超时与重试策略约束。这个检查不能证明路由器身份或云端可用。
+
 ## 兼容性及消息约定
 
 旧库 `11d54f91` 的 `src/Adapters/BlinkerMQTT.h` 使用 SmartConfig 或开放热点。当前 ESP32 WiFiProv 依赖原生 Security1 和专用授权流程。实验入口不调用这两套流程。Wi-Fi 数据复用 Android `prov-config` 的 `CmdSetConfig` 子集和原库 `validateInitialCloudWifiConfigWire`，外部传输仅限本实验。
@@ -79,4 +81,8 @@ python tests/arduino/Esp8266SetupTasks/check_interop.py --core <Arduino-ESP8266-
 
 在 APP 工作树另运行 `node node_modules/vitest/vitest.mjs run src/app/tools/esp8266-provision/esp8266-setup.spec.ts`。
 
-单独验证首次联网、试连与持久化时，给上面的 Python 命令追加 `--window-core <Release/blinker_device_v2_core.lib>`。使用与本工作树匹配的 x64 MSVC Release 便携核心库。测试直接编入示例的 `prepare()`、原生窗口、站点适配和原子存储。Node 通过标准输入输出提供 APP 实际生成的两条密文。无线驱动、引脚、时间、分区位置和 NOR 介质由主机模拟，合成板卡资料只在临时测试环境使用。可验证试连失败不写入、正确配置只提交一次、重建存储对象后复用原网络，以及原有任务区未被修改。该测试不连接实际路由器，也不启动云业务或 OTA。
+验证首次联网、正式连接与四任务恢复时，给上面的 Python 命令追加 `--window-core <Release/blinker_device_v2_core.lib>`。使用与本工作树匹配的 x64 MSVC Release 便携核心库。测试直接编入示例的 `prepare()`、原生窗口、站点适配和原子存储。Node 通过标准输入输出提供 APP 实际生成的两条密文。
+
+成功首配后，`tests/internal/esp8266_atomic_bank/setup_tasks.h` 用首配生成的实例和合成授权写入四个 UTC 定时。在同一份模拟 Flash 上重建 `WifiConnectionLifecycle` 与 `Esp8266TaskModule<4>`，核验异常连接不误写确认记录、确认写入中断和回执丢失时保留任务。重启后先等授权和校时，首个到期任务执行一次。在下一次重启中重复同一时间段不再执行。另加 `--starter` 可单独验证无任务的首次联网镜像。
+
+无线驱动、引脚、时间、分区位置和 NOR 介质由主机模拟，合成板卡资料只在临时测试环境使用。测试直接调用库内任务引擎，不走完整云端授权或消息投递，不连接实际路由器，也不启动 OTA。真实上电、Flash 断电、任务签名和设备上线需另行核验。

@@ -28,10 +28,10 @@
 TestEEPROM EEPROM;
 namespace hw {
 std::string mode;
-unsigned starts, trials, stops, posts, writes, arms;
+unsigned starts, trials, stops, posts, writes, arms, configReads;
 uint32_t trialStart;
 uint32_t now = 0xfffff800U; // includes millis rollover during physical hold
-bool serving, legacy;
+bool serving, legacy, product, dropDuringRead;
 std::vector<uint8_t> flash(0x400000, 0xff);
 }
 
@@ -59,9 +59,11 @@ struct IPAddress {
 struct station_config { uint8_t ssid[32], password[64]; };
 station_config current{};
 extern "C" bool wifi_station_get_config(station_config* out) {
+    ++hw::configReads;
     if (hw::mode == "config-unreadable") return false;
     if (hw::mode == "sta-final-read") ++hw::now;
     *out = current;
+    if (hw::mode == "drop-at-read") hw::dropDuringRead = true;
     return true;
 }
 struct Radio {
@@ -69,6 +71,7 @@ struct Radio {
     void persistent(bool p) { assert(!p); }
     bool mode(int m) {
         if (m == WIFI_OFF && hw::mode == "ap-stop" && hw::starts) return false;
+        if (m == WIFI_STA && hw::mode == "sta-mode-error") return false;
         state = m;
         return true;
     }
@@ -85,7 +88,20 @@ struct Radio {
     IPAddress softAPIP() { return IPAddress(192,168,4,1); }
     void softAPdisconnect(bool off) { assert(off && !hw::serving); }
     wl_status_t begin(const char* ssid, const char* pass = nullptr) {
-        assert(state == WIFI_STA && !hw::serving && hw::posts == 2 && ++hw::trials == 1);
+        assert(!hw::serving && hw::posts == 2);
+        if (hw::product) {
+            // The SDK can report a connection even when setting the current
+            // config failed. Leave room for a full-width PSK with no NUL.
+            ++hw::trials;
+            current = {};
+            memcpy(current.ssid, ssid, strlen(ssid));
+            if (pass) memcpy(current.password, pass, strlen(pass));
+            if (hw::mode == "old-ssid") current.ssid[0] ^= 1;
+            if (hw::mode == "old-credential") current.password[0] ^= 1;
+            if (hw::mode == "ap-active") state = WIFI_AP_STA;
+            return WL_IDLE_STATUS;
+        }
+        assert(state == WIFI_STA && ++hw::trials == 1);
         hw::trialStart = hw::now;
         // Cover a delayed SDK call, including millis rollover on the starter.
         if (hw::mode == "sta-before" || hw::mode == "sta-final-read") hw::now += 24999U;
@@ -108,6 +124,7 @@ struct Radio {
         return WL_IDLE_STATUS;
     }
     wl_status_t status() {
+        if (hw::dropDuringRead) return WL_IDLE_STATUS;
         if (hw::mode == "sta-exact" && uint32_t(hw::now - hw::trialStart) < 25000U)
             return WL_IDLE_STATUS;
         return hw::mode == "wrong-password" ? WL_CONNECT_FAILED : WL_CONNECTED;
@@ -118,6 +135,7 @@ struct Radio {
         return IPAddress(192,0,2,6);
     }
     void disconnect(bool powerOff) {
+        if (hw::product) { assert(!powerOff); return; }
         assert(!powerOff && ++hw::stops == 1);
         if (hw::mode == "legacy") hw::legacy = true;
         if (hw::mode == "changed-bank") hw::flash[0x3f7fff] = 0;
@@ -208,7 +226,12 @@ public:
         bounds(at,b.size);
         if (hw::starts) assert(hw::posts == 2 && hw::stops == 1 && !hw::serving);
         ++hw::writes;
-        for (size_t i=0; i<b.size; ++i) hw::flash[at+i] &= b.data[i];
+        const bool confirm = hw::product && at < 0x3f8000;
+        const bool torn = confirm && hw::mode == "torn";
+        const size_t count = torn ? b.size / 2 : b.size;
+        for (size_t i=0; i<count; ++i) hw::flash[at+i] &= b.data[i];
+        if (torn || (confirm && hw::mode == "lost-ack"))
+            return Result::failure(ErrorCode::InternalError);
         return Result::success();
     }
 } medium;
@@ -238,7 +261,8 @@ const char cloudSessionCaPem[] = "host only", mqttCaPem[] = "host only";
 }
 #include <BlinkerV2/arduino/ports/esp8266/Esp8266Storage.inc>
 
-// Unused application bindings. The test invokes prepare() only.
+// The tests use prepare(), the WiFi lifecycle and the Tasks4 module directly.
+// No cloud, physical pins or OTA product bindings are exercised.
 struct Field { template<class T> void onWrite(T){} template<class T> void onSample(T){} template<class T> void report(T){} };
 #define BLINKER_PROPERTY(name,...) Field name
 struct App {
@@ -268,6 +292,7 @@ bool legacyMigrationVerified(const blinker::DeviceInstanceId&){return false;}
 #include "starter_window.h"
 #else
 #include "../../arduino/Esp8266SetupTasks/Esp8266SetupTasks.ino"
+#include "setup_tasks.h"
 
 int main(int argc, char** argv) {
     using namespace blinker;
@@ -307,6 +332,7 @@ int main(int argc, char** argv) {
         assert(!memcmp(restored.ssid,candidate.ssid,restored.ssidLength));
         assert(!memcmp(restored.credential,candidate.credential,restored.credentialLength));
         assert(committed == hw::flash && tasks.requireFreshAdmission() && !EEPROM.commits);
+        if (hw::mode == "success") return setup_tasks::run(slots, restored);
     } else {
         if (good || hw::flash != before || hw::writes != writes) {
             std::cerr << hw::mode << " unexpectedly saved the network" << std::endl;

@@ -66,7 +66,7 @@ if __name__ == "__main__":
             cases = ("success", "short", "longer-ssid", "longer-credential",
                      "wrong-password", "no-ip", "ap-active", "ap-stop",
                      "changed-bank" if args.starter else "legacy",
-                     "old-ssid", "old-credential", "config-unreadable", "bad-ip",
+                     "old-ssid", "old-credential", "config-unreadable", "bad-ip", "drop-at-read",
                      "sta-before", "sta-exact", "sta-after", "sta-final-read")
             if args.starter:
                 cases += ("reconnect-before", "reconnect-exact")
