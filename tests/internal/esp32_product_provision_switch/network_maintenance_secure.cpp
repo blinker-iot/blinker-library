@@ -265,6 +265,7 @@ void check(const std::string& scenario) {
 }
 }
 
+#ifndef BLINKER_TEST_PILOT_MIGRATION
 int main(int argc, char** argv) {
     try {
         CHECK(argc == 2);
@@ -276,3 +277,4 @@ int main(int argc, char** argv) {
         return 42;
     }
 }
+#endif

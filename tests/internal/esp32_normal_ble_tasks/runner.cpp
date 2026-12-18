@@ -26,7 +26,12 @@ struct Fixture{
  PropertySpec<bool> spec{"power",readWrite()};Property<bool> power{spec};DeviceSchema<Property<bool>> schema{power};Device device{schema};TimeSyncService time;ActualProduct native;Product product{device,native.lifecycle()};
  PlatformHardwareRandom random;DeterministicTestCrypto crypto;security::ControllerHmacSha256Initiator initiator{random};
  uint8_t record=1;bool expectProof=false;std::vector<uint8_t> replyBytes;std::vector<std::vector<uint8_t>> decodedFrames;
- Fixture(){CHECK(power.onWrite(+[](bool){}));CHECK(native.extension().configure(power));CHECK(product.begin(&time));poll(4);CHECK(hw::direct);CHECK(Esp32NimBleLink::instance);Esp32NimBleLink::instance->connect(91);poll(2);hw::packets.clear();}
+ Fixture():Fixture(false){}
+ explicit Fixture(bool provisioning){
+  CHECK(power.onWrite(+[](bool){}));CHECK(native.extension().configure(power));CHECK(product.begin(&time));
+  if(!provisioning)connectDirect();
+ }
+ void connectDirect(){poll(4);CHECK(hw::direct);CHECK(Esp32NimBleLink::instance);Esp32NimBleLink::instance->connect(91);poll(2);hw::packets.clear();}
  ~Fixture(){hw::onLoad=nullptr;hw::onReplace=nullptr;hw::onDirectStop=nullptr;hw::onVerify=nullptr;hw::onLinkPoll=nullptr;hw::onSendPacket=nullptr;hw::blockSend=false;hw::holdDisconnect=false;hw::holdDirectStop=false;hw::failDirectStop=false;hw::autoDeinit=true;std::cerr<<"fixture cleanup end\n";product.end();std::cerr<<"fixture cleanup poll\n";poll(8);std::cerr<<"fixture cleanup done pending="<<native.hasPendingStop()<<" manager="<<hw::manager<<"\n";}
  void poll(int n=1){for(int i=0;i<n;++i)product.run();}
  void inject(bbp2::MessageKind kind,ByteView body,bool secure=false){

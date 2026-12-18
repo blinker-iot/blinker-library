@@ -81,6 +81,15 @@ target_include_directories(network_maintenance_without_ble_tasks PRIVATE "../esp
 target_compile_definitions(network_maintenance_without_ble_tasks PRIVATE $<TARGET_PROPERTY:network_maintenance_direct,COMPILE_DEFINITIONS>)
 add_test(NAME actual_network_secure_task_damaged COMMAND network_maintenance_secure task-damaged)
 add_test(NAME actual_network_secure_task_health COMMAND network_maintenance_secure task-health)
+add_executable(pilot_migration pilot_migration.cpp)
+target_link_libraries(pilot_migration PRIVATE maintenance_s3)
+target_compile_definitions(pilot_migration PRIVATE $<TARGET_PROPERTY:network_maintenance_direct,COMPILE_DEFINITIONS>)
+foreach(case ble softap softap-no-info wifi-only bootstrap-only)
+ add_test(NAME actual_pilot_migration_${case} COMMAND "${CMAKE_COMMAND}"
+          "-DPROGRAM=$<TARGET_FILE:pilot_migration>" "-DSCENARIO=${case}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/pilot_migration.cmake")
+ set_tests_properties(actual_pilot_migration_${case} PROPERTIES TIMEOUT 20)
+endforeach()
 foreach(profile secure without_ble_tasks)
  foreach(case limited replay reconnect blocked expired rotated revoked handoff preserve foreign)
   add_test(NAME actual_network_${profile}_${case} COMMAND network_maintenance_${profile} ${case})

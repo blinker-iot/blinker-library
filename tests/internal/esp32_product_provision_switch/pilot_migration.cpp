@@ -1,0 +1,304 @@
+// One real product lifecycle from the manual WiFi store to native provisioning,
+// DirectSecure and typed Tasks4. HAL, radio, time and signature primitive are
+// synthetic. No preloaded access root, task snapshot or server connection.
+#define BLINKER_TEST_PILOT_MIGRATION 1
+#define BLINKER_V2_WIFI_PROV_POP "synthetic-pilot-only"
+#include "network_maintenance_secure.cpp"
+#include "../esp32_normal_ble_tasks_list/runner.cpp"
+
+namespace {
+constexpr char ssid[] = "fixture-lab";
+constexpr char password[] = "fixture-network";
+
+std::string testKey() {
+    // Same synthetic bytes expected by the existing result/proof verifier.
+    DeviceKey deviceKey;
+    for (size_t i = 0; i < sizeof(deviceKey.bytes); ++i) deviceKey.bytes[i] = uint8_t(i + 1);
+    char buf[kDeviceKeyTextSize + 1];
+    StringView text;
+    CHECK(encodeDeviceKey(deviceKey, MutableCharSpan(buf, sizeof(buf)), text));
+    return std::string(text.data, text.size);
+}
+
+void manualBoot() {
+    CHECK(hw::blobs.empty());
+    PropertySpec<bool> spec{"power", readWrite()};
+    Property<bool> power{spec};
+    DeviceSchema<Property<bool>> schema{power};
+    Device device{schema};
+    DeviceKeyWifiProduct<Esp32WifiNetworkPlatform> manual;
+    const auto key = testKey();
+    CHECK(manual.configure(StringView(ssid), StringView(password), StringView(key.data(), key.size())));
+    CHECK(power.onWrite(+[](bool){}));
+    Product product{device, manual.lifecycle()};
+    CHECK(product.begin());
+    for (int i = 0; i < 6; ++i) product.run();
+    CHECK(product.status().networkReady);
+    product.end();
+    CHECK(!hw::manager && !hw::direct);
+    CHECK(hw::blobs.size() == 3 && hw::blobs.count("instance") &&
+          hw::blobs.count("selector") && hw::blobs.count("wifi0"));
+    Esp32NvsAtomicBlobStore selector{{"selector"}}, first{{"wifi0"}}, second{{"wifi1"}};
+    WifiCredentialStore store(selector, first, second);
+    WifiCredentialProfile confirmed;
+    CHECK(store.begin() && store.load(confirmed) && confirmed.confirmed());
+    CHECK(confirmed.ssidLength == sizeof(ssid)-1 && !memcmp(confirmed.ssid, ssid, sizeof(ssid)-1));
+    CHECK(confirmed.credentialLength == sizeof(password)-1 &&
+          !memcmp(confirmed.credential, password, sizeof(password)-1));
+}
+
+Bytes configExchange(const Bytes& request) {
+    auto endpoint = hw::endpoints.at("blinker-config");
+    uint8_t* result = nullptr;
+    ssize_t size = 0;
+    CHECK(ProvisioningNativeSessions::instance().request([&] {
+        CHECK(hooks.decrypt((void*)0x1234, activeSession, nullptr, 0, nullptr, nullptr) == ESP_OK);
+        CHECK(endpoint.first(activeSession, request.data(), request.size(),
+                             &result, &size, endpoint.second) == ESP_OK);
+    }));
+    CHECK(result && size >= 3 && size <= 24);
+    Bytes response(result, result + size);
+    free(result);
+    return response;
+}
+
+void getInfo(bool installed) {
+    Esp32NvsAtomicBlobStore store{{"instance"}};
+    DeviceInstanceId id;
+    CHECK(DeviceInstanceIdStore(store).load(id));
+    const auto reply = configExchange({2, 1});
+    CHECK(reply.size() == 24 && reply[0] == 2 && reply[1] == 1 && reply[2] == 0);
+    CHECK(reply[3] == (installed ? 7 : 2));
+    CHECK(!memcmp(reply.data() + 4, id.bytes, sizeof(id.bytes)));
+    CHECK(!reply[20] && !reply[21] && !reply[22] && reply[23] == (installed ? 1 : 0));
+}
+
+void bootstrap() {
+    const auto key = testKey();
+    Bytes request{2, 3};
+    request.insert(request.end(), key.begin(), key.end());
+    const auto admin = credential();
+    request.insert(request.end(), {0, 0, 0, 1});
+    request.insert(request.end(), admin.controllerId, admin.controllerId + sizeof(admin.controllerId));
+    request.insert(request.end(), {0, 0, 0, 1});
+    request.insert(request.end(), admin.secret, admin.secret + sizeof(admin.secret));
+    CHECK(request.size() == kDeviceKeyProvisioningBootstrapRequestSize);
+    const auto before = hw::writes;
+    CHECK(configExchange(request) == Bytes({2, 3, 0}));
+    CHECK(hw::writes == before + 1 && hw::blobs.count("bl_v2_access"));
+    CHECK(!hw::blobs.count("bl_v2_tasks"));
+}
+
+void finishProvisioning(ListFixture& f, bool withWifi) {
+    if (withWifi) {
+        wifi_sta_config_t config{};
+        memcpy(config.ssid, ssid, sizeof(ssid));
+        memcpy(config.password, password, sizeof(password));
+        hw::emit(NETWORK_PROV_WIFI_CRED_RECV, &config);
+        hw::emit(NETWORK_PROV_WIFI_CRED_SUCCESS);
+    }
+    CHECK(hooks.close_transport_session((void*)0x1234, activeSession) == ESP_OK);
+    hw::emit(NETWORK_PROV_END);
+    hw::emit(NETWORK_PROV_DEINIT);
+    f.poll(6);
+    CHECK(!hw::manager && !hw::overlaps);
+}
+
+void fillTasks(ListFixture& f) {
+    CHECK(f.native.extension().taskServiceReady() && !hw::blobs.count("bl_v2_tasks"));
+    f.negotiate();
+    hw::now += 60000;
+    const auto init = f.commitTyped(f.initializePrepare(), TaskGrantOperationTag::Init);
+    CHECK(init.kind == TaskManagementResultKind::Authority && !init.count && !init.tableRevision);
+    CHECK(hw::blobs.count("bl_v2_tasks"));
+    for (uint32_t revision = 0; revision < 4; ++revision) {
+        hw::now += 6000;
+        TaskMutation m;
+        m.requestId[0] = uint8_t(2 + revision);
+        m.expectedRevision = revision;
+        m.definition.enabled = false;
+        m.definition.timing.durationMillis = 1800000 + revision;
+        m.definition.keyLength = 5;
+        memcpy(m.definition.key, "power", 5);
+        m.definition.valueLength = 1;
+        m.definition.value[0] = revision % 2 ? 0xf5 : 0xf4;
+        uint8_t buf[kTaskMutationPrepareMaxSize];
+        ByteView body;
+        CHECK(encodeTaskMutationPrepare(m, MutableByteSpan(buf, sizeof(buf)), body));
+        auto c = f.prepare(TaskWireOperation::Mutation, body);
+        auto r = f.commitTyped(c, TaskGrantOperationTag::Create, revision);
+        CHECK(r.kind == TaskManagementResultKind::Mutation && !r.mutation.replayed);
+        CHECK(r.count == revision + 1 && r.tableRevision == revision + 1 && r.mutation.taskId == revision + 1);
+    }
+    CHECK(f.verifiedMacPairs == 5);
+}
+
+void checkRestored() {
+    const auto before = hw::blobs;
+    const auto writes = hw::writes, starts = hw::starts;
+    ListFixture fresh;
+    CHECK(hw::starts == starts && !hw::manager && hw::direct && fresh.native.extension().taskServiceReady());
+    fresh.negotiate();
+    TaskReadPrepare query;
+    query.list = true;
+    hw::now += 6000;
+    size_t offset = 0;
+    while (offset < 4) {
+        query.index = uint32_t(offset);
+        hw::now += 300;
+        auto challenge = fresh.readPrepare(query);
+        auto result = fresh.commitTyped(challenge, TaskGrantOperationTag::List);
+        CHECK(result.kind == TaskManagementResultKind::List && result.count == 4 && result.tableRevision == 4);
+        if (!offset) memcpy(query.snapshotId, challenge.nonce, sizeof(query.snapshotId));
+        CHECK(!memcmp(result.list.snapshotId, query.snapshotId, sizeof(query.snapshotId)));
+        CHECK(result.list.offset == offset);
+        query.expectedRevision = result.tableRevision;
+        cbor::Reader reader(ByteView(result.list.records, result.list.recordsLength));
+        size_t count = 0;
+        CHECK(reader.readArraySize(count) && count && offset + count <= 4);
+        for (size_t i = 0; i < count; ++i, ++offset) {
+            TaskSnapshotRecord record;
+            CHECK(taskListRecordAt(result.list, i, record));
+            CHECK(record.taskId == offset + 1 && !record.enabled && record.definitionRevision == 1);
+            CHECK(record.timing.durationMillis == 1800000 + offset);
+            CHECK(record.keyLength == 5 && !memcmp(record.key, "power", 5));
+            CHECK(record.valueLength == 1 && record.value[0] == (offset % 2 ? 0xf5 : 0xf4));
+        }
+    }
+    CHECK(hw::blobs == before && hw::writes == writes && !hw::clears);
+}
+
+void migrate(const std::string& scenario) {
+    manualBoot();
+    const auto original = hw::blobs;
+    const auto writes = hw::writes;
+    Esp32NvsAtomicBlobStore store{{"instance"}};
+    DeviceInstanceId id;
+    CHECK(DeviceInstanceIdStore(store).load(id));
+    std::string service = "BLINKER_";
+    const char* hexDigits = "0123456789ABCDEF";
+    for (size_t i = 0; i < 6; ++i) {
+        service += hexDigits[id.bytes[i] >> 4];
+        service += hexDigits[id.bytes[i] & 15];
+    }
+    hw::onProvisioningStart = [service](int security, const char* pop, const char* name, const char* key) {
+        CHECK(security == NETWORK_PROV_SECURITY_1 && pop && !strcmp(pop, BLINKER_V2_WIFI_PROV_POP));
+        CHECK(name && name == service && !key);
+    };
+    {
+        ListFixture f(true);
+        f.poll(4);
+        CHECK(hw::manager && !hw::direct && hw::schemes == std::vector<int>({0}));
+        CHECK(!f.native.extension().taskServiceReady());
+        openSession();
+        getInfo(false);
+        if (scenario == "softap") {
+            const auto denied = requestBody(1, 1, 9);
+            CHECK(nativeExchange(denied) == Bytes({1, 0x80}));
+            f.poll();
+            CHECK(nativeExchange(collectFor(denied)) ==
+                  Bytes({1, 0xff, uint8_t(ErrorCode::AuthenticationRequired)}));
+        }
+        CHECK(hw::starts == 1 && hw::blobs == original && hw::writes == writes);
+        if (scenario == "wifi-only") {
+            const auto key = testKey();
+            Bytes install{2, 2};
+            install.insert(install.end(), key.begin(), key.end());
+            CHECK(configExchange(install) == Bytes({2, 2, 8}));
+            finishProvisioning(f, true);
+            CHECK(!hw::direct && f.product.status().state == ProductLifecycleState::Fault);
+            CHECK(hw::blobs == original && hw::writes == writes);
+            return;
+        }
+        bootstrap();
+        if (scenario == "softap" || scenario == "softap-no-info") {
+            getInfo(true);
+            CHECK(nativeStep(f, requestBody(1, 1, 10))[2] == 1);
+            f.poll(6);
+            CHECK(hw::schemes == std::vector<int>({0, 1}) && !hw::direct && hw::manager);
+            reconnect();
+            if (scenario == "softap") getInfo(true);
+        }
+        finishProvisioning(f, scenario != "bootstrap-only");
+        CHECK(hw::writes == writes + 1 && !hw::clears);
+        for (const auto& item : original) CHECK(hw::blobs.at(item.first) == item.second);
+        if (scenario == "bootstrap-only" || scenario == "softap-no-info") {
+            CHECK(!hw::direct && f.product.status().state == ProductLifecycleState::Fault);
+        } else {
+            CHECK(hw::direct && f.product.status().networkReady);
+            f.connectDirect();
+            fillTasks(f);
+        }
+    }
+    CHECK(!hw::manager && !hw::direct && !hw::overlaps);
+}
+
+// The task target is deliberately process-global. Cross a process boundary
+// for a new cold boot. Only pass synthetic HAL storage through CMake's pipe.
+void saveStore() {
+    CHECK(!hw::blobs.empty());
+    for (const auto& item : hw::blobs) {
+        std::cout << item.first << ' ' << item.second.size();
+        for (const auto byte : item.second) std::cout << ' ' << unsigned(byte);
+        std::cout << '\n';
+    }
+    std::cout << "END\n";
+}
+
+void resume(const std::string& scenario) {
+    std::string key;
+    while (std::cin >> key && key != "END") {
+        CHECK(key == "instance" || key == "selector" || key == "wifi0" ||
+              key == "bl_v2_access" || key == "bl_v2_tasks");
+        size_t size = 0;
+        CHECK((std::cin >> size) && size > 0 && size <= 4096 && !hw::blobs.count(key));
+        auto& data = hw::blobs[key];
+        for (size_t i = 0; i < size; ++i) {
+            unsigned byte = 0;
+            CHECK((std::cin >> byte) && byte < 256);
+            data.push_back(uint8_t(byte));
+        }
+    }
+    CHECK(key == "END" && hw::blobs.count("instance") && hw::blobs.count("wifi0") &&
+          hw::blobs.count("selector") && !hw::writes && !hw::clears);
+    if (scenario == "wifi-only") {
+        CHECK(hw::blobs.size() == 3);
+        ListFixture fresh(true);
+        fresh.poll(4);
+        CHECK(!hw::direct && hw::manager && hw::schemes == std::vector<int>({0}));
+        CHECK(!hw::writes && !hw::blobs.count("bl_v2_access"));
+    } else if (scenario == "bootstrap-only" || scenario == "softap-no-info") {
+        // A new boot can use an already durable root and retained network,
+        // even though the incomplete provisioning window itself failed.
+        const int starts = hw::starts;
+        ListFixture fresh;
+        fresh.negotiate();
+        CHECK(hw::direct && !hw::manager && hw::starts == starts);
+        CHECK(fresh.native.extension().taskServiceReady() && !hw::blobs.count("bl_v2_tasks"));
+    } else {
+        CHECK(scenario == "ble" || scenario == "softap");
+        checkRestored();
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        CHECK(argc == 3);
+        if (std::string(argv[1]) == "migrate") {
+            migrate(argv[2]);
+            CHECK(!hw::overlaps && !hw::clears);
+            saveStore();
+            return 0;
+        }
+        CHECK(std::string(argv[1]) == "resume");
+        resume(argv[2]);
+        CHECK(!hw::overlaps && !hw::clears);
+        std::cout << "S3 pilot host " << argv[2] << " PASS\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << "\n";
+        return 1;
+    }
+}

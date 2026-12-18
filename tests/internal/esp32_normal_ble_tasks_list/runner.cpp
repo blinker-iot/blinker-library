@@ -1,7 +1,9 @@
 // Actual archived Product/Method2/HAL fixture, read-only. No old selected main runs.
+#ifndef BLINKER_TEST_PILOT_MIGRATION
 #define main borrowed_legacy_list_entry_never_selected
 #include "../esp32_normal_ble_tasks/runner.cpp"
 #undef main
+#endif
 #include <vector>
 
 static_assert(BLINKER_ENABLE_TASK_LIST==1 && BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS==1,
@@ -68,6 +70,7 @@ static bool exactRecord(const TaskSnapshotRecord& a,const TaskSnapshotRecord& b)
 }
 
 struct ListFixture:Fixture {
+ using Fixture::Fixture;
  uint8_t nextRequest=0x60;
  size_t verifiedMacPairs=0;
  std::vector<std::vector<uint8_t>> consumedNonces;
@@ -89,20 +92,20 @@ struct ListFixture:Fixture {
   consumedNonces.emplace_back(challenge.nonce,challenge.nonce+16);
   return challenge;
  }
- std::vector<uint8_t> typedGrant(const TaskManagementChallenge& c,TaskGrantOperationTag tag){
+ std::vector<uint8_t> typedGrant(const TaskManagementChallenge& c,TaskGrantOperationTag tag,uint32_t floor=0){
   TypedTaskManagementGrant g;g.binding={ByteView(c.authority.deviceInstanceId,16),ByteView(c.authority.taskScope,16),
    ByteView(c.nonce,16),ByteView(c.requestId,16),ByteView(c.operationDigest,32)};
-  g.operationTag=tag;g.replayFloor=0;g.serverKeyId=1;g.signatureAlgorithm=ServerSignatureAlgorithm::EcdsaP256Sha256Raw;
+  g.operationTag=tag;g.replayFloor=floor;g.serverKeyId=1;g.signatureAlgorithm=ServerSignatureAlgorithm::EcdsaP256Sha256Raw;
   uint8_t signature[64]={};signature[31]=signature[63]=1;g.signature=ByteView(signature,64);
   CHECK(typedTaskManagementGrantDigest(g,MutableByteSpan(hw::expectedGrantDigest,32)));
   uint8_t bytes[kTypedTaskManagementGrantMaxSize];ByteView encoded;
   CHECK(encodeTypedTaskManagementGrant(g,MutableByteSpan(bytes,sizeof(bytes)),encoded));
   TypedTaskManagementGrant decoded;CHECK(decodeTypedTaskManagementGrant(encoded,decoded));
-  CHECK(decoded.operationTag==tag&&decoded.replayFloor==0);
+  CHECK(decoded.operationTag==tag&&decoded.replayFloor==floor);
   return {encoded.data,encoded.data+encoded.size};
  }
- TaskManagementResult commitTyped(const TaskManagementChallenge& c,TaskGrantOperationTag tag){
-  auto grant=typedGrant(c,tag);taskRequest(TaskWireOperation::Commit,ByteView(grant.data(),grant.size()));
+ TaskManagementResult commitTyped(const TaskManagementChallenge& c,TaskGrantOperationTag tag,uint32_t floor=0){
+  auto grant=typedGrant(c,tag,floor);taskRequest(TaskWireOperation::Commit,ByteView(grant.data(),grant.size()));
   // Actual inherited result() verifies Admin HMAC and separate 0x3D DeviceKey HMAC.
   auto out=result(c);CHECK(decodedFrames.size()==2);++verifiedMacPairs;return out;
  }
@@ -250,6 +253,7 @@ static void cloudList(bool compact) {
               << " largestResultBytes=" << largest << " storeUnchanged=true\n";
 }
 
+#ifndef BLINKER_TEST_PILOT_MIGRATION
 int main(int argc,char** argv){try{
  CHECK(argc==2);const std::string selected=argv[1];
  if (selected=="cloud-compact" || selected=="cloud-multipage") {
@@ -269,3 +273,4 @@ int main(int argc,char** argv){try{
   <<",\"staleCommitProducedNoTaskFrame\":"<<(selected=="stale-revision"?"true":"false")<<",\"phoneAcceptance\":false}\n";
  return 0;
 }catch(const std::exception&){std::cerr<<"LIST_SELECTED_FAILED\n";return 1;}}
+#endif
