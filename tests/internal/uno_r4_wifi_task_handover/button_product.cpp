@@ -95,7 +95,7 @@ struct Boot {
     }
 };
 
-#if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
+#if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER) && !defined(BLINKER_UNO_TEST_BUTTON_FIXTURE_ONLY)
 int cancelledRejoin() {
     WiFi.reset();
     RenesasUnoWifiStation station;
@@ -354,6 +354,7 @@ int replaceNetwork(Replacement test, uint32_t lastCheckMs = 0U) {
 #endif
 }
 
+#ifndef BLINKER_UNO_TEST_BUTTON_FIXTURE_ONLY
 int main() {
     fake_ed25519::state().accepted = false;
     prefs::reset();
@@ -526,3 +527,4 @@ int main() {
     puts("UNO startup checks passed");
     return 0;
 }
+#endif

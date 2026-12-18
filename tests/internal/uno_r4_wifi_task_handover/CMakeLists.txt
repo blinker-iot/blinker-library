@@ -47,6 +47,18 @@ foreach(mode IN ITEMS button legacy manual)
   add_test(NAME ${t} COMMAND ${t})
 endforeach()
 
+# Combine the protected button transport and the existing four-slot test
+# contract in one host graph. No Arduino release profile is selected here.
+add_executable(uno_wifi_button_tasks button_tasks.cpp ../r4_task_build_contract/providers.cpp
+    ../../../src/BlinkerV2/implementation/BlinkerUnoR4.cpp)
+target_compile_features(uno_wifi_button_tasks PRIVATE cxx_std_17)
+target_compile_definitions(uno_wifi_button_tasks PRIVATE ARDUINO_ARCH_RENESAS_UNO=1 ARDUINO_UNOWIFIR4=1
+    BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER=1 BLINKER_UNO_WIFI_SETUP_BUTTON_PIN=7
+    BLINKER_INTERNAL_R4_UNO_BUTTON_FIRST=1)
+target_include_directories(uno_wifi_button_tasks PRIVATE ${product_headers} ../../host/support)
+target_link_libraries(uno_wifi_button_tasks PRIVATE "${BLINKER_PORTABLE_CORE}")
+add_test(NAME uno_wifi_button_tasks COMMAND uno_wifi_button_tasks)
+
 function(reject name)
   set(t uno_reject_${name})
   add_library(${t} OBJECT EXCLUDE_FROM_ALL reject_setup.cpp)

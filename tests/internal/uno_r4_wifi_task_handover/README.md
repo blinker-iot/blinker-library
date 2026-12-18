@@ -29,6 +29,10 @@ cmake --build "$out/host" --config Release
 ctest --test-dir "$out/host" -C Release -V
 ```
 
+启用 `BLINKER_UNO_PRODUCT_TESTS` 时，`button_tasks.cpp` 还在同一 UNO 产品中组合按键首配和四槽定时。先写入与本地测试实例及设备密钥匹配的四条 UTC 任务，走管理员验证和网络提交，再分别模拟提交后尚未连接即重启、正常确认和确认时拒写、损坏或写入成功却返回失败等情况。每次冷启动都重建产品，验证原网络和任务能恢复。通过 `TimeSyncService` 注入测试应答，授时前不执行，第一条到期只触发一次，第二次重启回到相同时刻也不重复执行。若回调后结果写入失败，保留 `Claimed` 表示结果未知，不能当作执行完成。最后读回四条记录检查其进度和时间。
+
+这条组合用例仅运行在主机，使用现有构建契约的测试实现与模拟的无线、存储及授时输入，不覆盖受保护固件的链接、服务器授权、真实网络或物理掉电。下方 ARM 探针仍只覆盖共用存储组件。
+
 ## ARM 链接检查
 
 [UnoR4WifiTaskHandover](../arduino/UnoR4WifiTaskHandover/UnoR4WifiTaskHandover.ino) 与上述主机测试共用同一个 C++ 对象图。它只保留函数地址，`setup()` 和 `loop()` 不进入测试图。不要上传这个探针。使用本机已安装的 Arduino Renesas UNO 1.5.3、GCC 7-2017q4 和离线 CLI 配置，令 `$cliConfig` 指向独立配置文件，`$pubsub`、`$crypto` 指向本机已安装目录。
