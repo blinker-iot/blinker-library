@@ -188,9 +188,7 @@ def main():
     require(original == {p: digest(p) for p in inputs}, "retained input changed")
     audit = verify(target, compiler, out)
     receipt = {"mode": args.mode, "compiled": len(items), "libraryIdentitySha256": identity,
-               "retainedInputsUnchanged": True, "sourceSha256": digest(source),
-               "partitionSha256": digest(table), "imageSha256": digest(out / "ota.bin"),
-               "imageBytes": (out / "ota.bin").stat().st_size, "installable": False, **audit}
+               "retainedInputsUnchanged": True, "sourceSha256": digest(source), **audit}
     (out / "profile.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps(receipt))
 

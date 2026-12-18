@@ -1,4 +1,5 @@
 """Host-only ELF regression checks for the two Xtensa task profiles."""
+import hashlib
 import importlib.util
 from pathlib import Path
 import struct
@@ -7,7 +8,8 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from check import REQUIRED, verify_elf
+from check import REQUIRED, verify_application, verify_elf
+from test_check import app, table
 from xtensa_elf import functions
 
 spec = importlib.util.spec_from_file_location("setup8266", HERE.parent / "Esp8266SetupTasks/compile.py")
@@ -70,6 +72,27 @@ class TaskSymbols(unittest.TestCase):
             "TaskEngine::runOne", "TaskEngine::persist", "TaskSnapshotStore::load", "TaskSnapshotStore::replace",
             "Esp32NvsAtomicBlobStore::load", "Esp32NvsAtomicBlobStore::replace", "nvs_commit",
             "SignedReceiver::authorize", "mbedtls_pk_verify", "mbedtls_ecdsa_verify"))
+
+    def test_classic_image_and_linked_code_must_match(self):
+        elf = fixture(symbols(REQUIRED).values())
+        image = app(0x150000)
+        image[23] = 1
+        image[0xb0:0xd0] = hashlib.sha256(elf).digest()
+        image[-32:] = hashlib.sha256(image[:-32]).digest()
+        result = verify_application(table(), image, elf)
+        self.assertEqual(result["imageBytes"], len(image))
+        self.assertFalse(result["installable"])
+        # A second valid ELF with the same required functions must not qualify.
+        other = fixture([*symbols(REQUIRED).values(), "other_function"])
+        with self.assertRaisesRegex(ValueError, "ELF digest"):
+            verify_application(table(), image, other)
+        image[512] ^= 1
+        with self.assertRaisesRegex(ValueError, "image digest"):
+            verify_application(table(), image, elf)
+        image[23] = 0
+        image[-32:] = hashlib.sha256(image[:-32]).digest()
+        with self.assertRaisesRegex(ValueError, "image digest"):
+            verify_application(table(), image, elf)
 
     def test_esp8266(self):
         for atomic, commissioned in [(False, False), (True, False), (True, True)]:

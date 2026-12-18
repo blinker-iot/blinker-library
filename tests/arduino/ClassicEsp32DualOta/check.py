@@ -65,9 +65,27 @@ def capacity(table, image):
             "sectorFreeBytes": min(slots) - required, "legacyFreeBytes": 0x140000 - len(image)}
 
 
+def verify_application(table, image, elf):
+    result = capacity(table, image)
+    # This profile always emits an appended image digest and passes
+    # --elf-sha256-offset 0xb0. Never attribute a smaller BIN to another ELF.
+    if image[23] != 1 or image[-32:] != hashlib.sha256(image[:-32]).digest():
+        raise ValueError("Missing or incorrect image digest")
+    audit = verify_elf(elf)
+    if image[0xb0:0xd0].hex() != audit["elfSha256"]:
+        raise ValueError("Application/ELF digest mismatch")
+    return {**result, **audit, "imageBytes": len(image), "installable": False,
+            "partitionSha256": hashlib.sha256(table).hexdigest(),
+            "imageSha256": hashlib.sha256(image).hexdigest()}
+
+
+def verify_build(out):
+    return verify_application((out / "partitions.bin").read_bytes(),
+                              (out / "ota.bin").read_bytes(), (out / "ota.elf").read_bytes())
+
+
 def verify(target, compiler, out):
-    result = capacity((out / "partitions.bin").read_bytes(), (out / "ota.bin").read_bytes())
-    audit = verify_elf((out / "ota.elf").read_bytes())
+    result = verify_build(out)
     boot = (target / "bootloader/bootloader.bin").stat().st_size
     if not 0 < boot <= 0x7000:
         raise ValueError("Bootloader does not fit below 0x8000")
@@ -82,10 +100,13 @@ def verify(target, compiler, out):
     missing = [s for s in required if s not in linked]
     if missing:
         raise ValueError(f"Missing symbols: {missing}")
-    return {**result, **audit, "bootFreeBytes": 0x7000 - boot, "linkedSymbols": required}
+    return {**result, "bootFreeBytes": 0x7000 - boot, "linkedSymbols": required}
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Read-only Classic ESP32 ELF check (no SDK or build)")
-    parser.add_argument("--verify-elf", type=Path, required=True)
-    print(json.dumps(verify_elf(parser.parse_args().verify_elf.read_bytes())))
+    parser = argparse.ArgumentParser(description="Read-only Classic ESP32 checks (no SDK or rebuild)")
+    files = parser.add_mutually_exclusive_group(required=True)
+    files.add_argument("--verify-elf", type=Path)
+    files.add_argument("--verify-build", type=Path, help="Directory containing partitions.bin, ota.bin and ota.elf")
+    args = parser.parse_args()
+    print(json.dumps(verify_build(args.verify_build) if args.verify_build else verify_elf(args.verify_elf.read_bytes())))

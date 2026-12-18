@@ -25,8 +25,14 @@ python -I -B "$test/test_task_elf.py"
 node "$test/run.cjs" --sdk "$sdk" --reference "$reference" --mode app --output "$newOutput"
 ```
 
-To audit a retained application without rebuilding or writing into its directory,
-run `python -I -B tests/arduino/ClassicEsp32DualOta/check.py --verify-elf <ota.elf>`.
+To audit a retained build without rebuilding or writing into its directory,
+run `python -I -B tests/arduino/ClassicEsp32DualOta/check.py --verify-build <directory>`.
+It checks both slots in `partitions.bin`, the appended digest of `ota.bin` and
+the embedded ELF digest against `ota.elf` before reporting the capacity and
+linked functions together. These digests detect mixed files and corruption.
+They do not authenticate the source or authorize installation.
+
+For the executable alone, use `--verify-elf <ota.elf>` instead.
 This reads the ELF symbol table directly. It requires defined functions in
 executable sections for the four-task lifecycle, scheduling, snapshot load and
 replace, NVS reads, writes and commit, Wi-Fi/BLE provisioning, signed reception
