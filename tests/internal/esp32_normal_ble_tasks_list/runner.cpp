@@ -297,6 +297,87 @@ static void cloudDuringCommit(bool write) {
     }
 }
 
+// A GATT write can complete in a later product poll. While only the first
+// ATT20 fragment has arrived, there is no decoded Task request yet.
+static void cloudDuringFirstFragment(const std::string& name) {
+    const bool write = name == "partial-create";
+    const bool complete = write || name == "partial-read";
+    const bool guest = name == "partial-guest";
+    const bool plain = guest || name == "partial-plain";
+    const bool limit = name == "partial-limit";
+    seedSnapshot(!write);
+    ListFixture f;
+    if (!guest) f.negotiate();
+    if (write) {
+        hw::now += 60000;
+        f.poll(2);
+    }
+    const auto writes = hw::writes;
+    const auto signatures = hw::signatureCalls;
+    unsigned calls = 0;
+    bool partial = false;
+    struct ResetHook { ~ResetHook() { hw::onCloudConnect = nullptr; } } resetHook;
+    hw::onCloudConnect = [&] {
+        ++calls;
+        std::cerr << "cloud dial while incomplete=" << partial << "\n";
+        hw::now += 3100;
+    };
+    hw::now += write ? 2100 : 1100;
+    f.poll(); // Schedule the HTTP dial on the next product poll.
+    CHECK(!calls);
+    auto& link = *Esp32NimBleLink::instance;
+    unsigned interrupted = 0;
+    link.continueAfterFirstFragment = [&] {
+        ++interrupted;
+        partial = true;
+        f.poll();
+        partial = false;
+        CHECK(calls == (plain ? 1U : 0U));
+        return complete;
+    };
+    TaskReadPrepare read;
+    read.catalog = true;
+    if (complete) {
+        auto challenge = write ? f.createPrepare() : f.readPrepare(read);
+        link.continueAfterFirstFragment = nullptr;
+        CHECK(!calls);
+        auto result = f.commitTyped(challenge, write ? TaskGrantOperationTag::Create : TaskGrantOperationTag::Catalog);
+        CHECK(result.kind == (write ? TaskManagementResultKind::Mutation : TaskManagementResultKind::Catalog));
+        CHECK(f.verifiedMacPairs == 1 && hw::signatureCalls == signatures + 1);
+        CHECK(hw::writes == writes + (write ? 1U : 0U));
+    } else {
+        if (plain) f.sendHello(bbp2::FeatureAuthentication, false);
+        else {
+            read.requestId[0] = 0x68;
+            uint8_t bytes[kTaskReadPrepareMaxSize];
+            ByteView body;
+            CHECK(encodeTaskReadPrepare(read, MutableByteSpan(bytes, sizeof(bytes)), body));
+            f.taskRequest(TaskWireOperation::Read, body);
+            if (limit) {
+                // A fresh partial record may replace an unfinished one. It
+                // must not reset the cloud dial's original three-second cap.
+                hw::now += 1500;
+                f.taskRequest(TaskWireOperation::Read, body);
+                hw::now += 1499;
+                f.poll();
+                CHECK(!calls);
+                ++hw::now;
+            }
+        }
+        link.continueAfterFirstFragment = nullptr;
+        if (name == "partial-disconnect") CHECK(link.disconnectSession(91));
+        if (name == "partial-timeout") {
+            hw::now += 1999;
+            f.poll();
+            CHECK(!calls);
+            ++hw::now;
+        }
+        CHECK(hw::writes == writes && hw::signatureCalls == signatures);
+    }
+    f.poll(2);
+    CHECK(interrupted == (limit ? 2U : 1U) && calls == 1);
+}
+
 static void abandonedPrepare(bool disconnected) {
     seedSnapshot(true);
     ListFixture f;
@@ -408,6 +489,7 @@ static void boundedDial() {
 
 int main(int argc,char** argv){try{
  CHECK(argc==2);const std::string selected=argv[1];
+ if (selected.rfind("partial-", 0) == 0) { cloudDuringFirstFragment(selected); return 0; }
  if (selected=="abandoned-prepare" || selected=="disconnected-prepare") {
   abandonedPrepare(selected=="disconnected-prepare");
   return 0;

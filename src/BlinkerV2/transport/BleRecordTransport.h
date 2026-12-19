@@ -104,6 +104,16 @@ public:
     uint16_t negotiatePacketSize(uint32_t sessionId, uint16_t requested);
     Result disconnectSession(uint32_t sessionId, ErrorCode error);
     bool hasSession(uint32_t sessionId) const;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    // Scheduling hint only. Never expose or consume an incomplete record.
+    bool assemblingRecord(uint32_t sessionId, uint8_t firstByte) const {
+        const RxSession* session = findRx(sessionId);
+        return started_ && session && session->assembling && session->receivedLength &&
+               rxBuffer(rxIndex(session)).data[0] == firstByte &&
+               static_cast<uint32_t>(clock_.monotonicMillis() - session->lastFragmentMillis) <
+                   config_.reassemblyTimeoutMillis;
+    }
+#endif
     void failSession(uint32_t sessionId, ErrorCode error);
     void resetSession(uint32_t sessionId);
     // Bound secure producer only: sealing already consumed a nonce, but its

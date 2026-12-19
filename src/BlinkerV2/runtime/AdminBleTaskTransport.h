@@ -19,6 +19,10 @@ public:
  // consumes the session before both TX1 result/proof leases have drained.
  bool exchangePending() const {
      if (leaseFailed_ || !current() || rootGeneration_ != adapter_.rootGeneration()) return false;
+     // A new cloud dial can block between ATT fragments, before receive()
+     // knows the operation. Only defer it for the negotiated admin peer.
+     // This hint never extends reassembly, grant or connect deadlines.
+     if (secureWire_->secureRecordInProgress(source_.session)) return true;
      const uint32_t age = clock_.monotonicMillis() - receivedAt_;
      return (busy() && age < budget_) ||
             (age < ConnectionStartGate::maxDelayMillis && adapter_.pending(source_));
@@ -53,6 +57,10 @@ public:
  if(hasReplyLeases() || !started_ || !rx.authenticated || n<212 || !(f & bbp2::FeatureTaskManagement) || !peer_.observe(p) || p.session!=rx.sessionId || !authority_.matches(p,adapter_.rootGeneration()))return;
  if(leaseFailed_ && p.generation==failedGeneration_)return;
  leaseFailed_=false;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+ // The first fragmented request may precede any completed Task frame.
+ rootGeneration_=adapter_.rootGeneration();
+#endif
  snapshot_=p;source_.transport=rx.transportId;source_.session=rx.sessionId;source_.generation=p.generation;source_.role=TaskResultKey::Admin;negotiated_=true;proofNegotiated_=BLINKER_ENABLE_ADMIN_BLE_TASK_DEVICE_PROOF && rx.encrypted && (f & bbp2::FeatureAdminBleTaskDeviceProof);
  }
     void poll(uint32_t budgetMicros) override {

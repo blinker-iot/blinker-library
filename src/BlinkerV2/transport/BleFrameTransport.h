@@ -73,6 +73,11 @@ public:
     ByteView committedSessionBinding(uint32_t sessionId) const override;
 
     size_t queuedFrameCount() const { return records_.queuedRecordCount(); }
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
+    bool secureRecordInProgress(uint32_t sessionId) const {
+        return records_.assemblingRecord(sessionId, security::kDirectSecureMagic);
+    }
+#endif
     uint32_t droppedFragmentCount() const {
         return records_.droppedFragmentCount();
     }
