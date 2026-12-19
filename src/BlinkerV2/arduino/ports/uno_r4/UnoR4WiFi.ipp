@@ -35,15 +35,16 @@ inline Result RenesasUnoWifiStation::start(const WifiNetworkConfig& config) {
     // Wait for the previous association to end before submitting credentials.
     const uint8_t prior = WiFi.status();
     if (!renesasUnoModemOwner().networkAllowed()) return Result::failure(ErrorCode::StateConflict);
-    // WiFiS3 can also return IDLE for a failed status RPC. If the radio
-    // still names this network, the usual status / SSID / status checks
-    // after begin() could all describe the *old* password's association.
+    // On RPC failure WiFiS3 returns IDLE for status() and an empty name
+    // for SSID(). Only a known different name rules out the old same-name
+    // link. Otherwise require an observed disconnect before trying the key.
     bool retained = prior == WL_CONNECTED;
     if (prior == WL_IDLE_STATUS) {
         const char* ssid = WiFi.SSID();
         if (!renesasUnoModemOwner().networkAllowed()) return Result::failure(ErrorCode::StateConflict);
-        retained = ssid && strncmp(ssid, reinterpret_cast<const char*>(config.ssid.data),
-                                   config.ssid.size) == 0 && ssid[config.ssid.size] == '\0';
+        retained = !ssid || !ssid[0] ||
+                   (strncmp(ssid, reinterpret_cast<const char*>(config.ssid.data),
+                            config.ssid.size) == 0 && ssid[config.ssid.size] == '\0');
     }
     if (retained) {
         // The return value alone proves neither disconnection nor bad

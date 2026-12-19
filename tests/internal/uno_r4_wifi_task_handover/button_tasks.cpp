@@ -83,15 +83,17 @@ int checkSnapshot() {
     return 0;
 }
 
+enum class RadioBoot { Disconnected, Retained, RetainedUnknownName };
+
 int run(std::optional<TaskBoot>& board, bool cutBeforeJoin, prefs::PutMode fault,
-        bool retainedRadio = false) {
+        RadioBoot radio = RadioBoot::Disconnected) {
     prefs::reset();
     writes = 0;
     powerValue = false;
     Fixture phone;
     CHECK(seed(phone) == 0);
     prefs::reboot();
-    WiFi.reset();
+    resetDisconnectedRadio();
     {
         Bridge bridge;
         CHECK(board.emplace().start() == 0);
@@ -132,16 +134,18 @@ int run(std::optional<TaskBoot>& board, bool cutBeforeJoin, prefs::PutMode fault
     const bool pending = cutBeforeJoin || fault == prefs::RejectNextPut || fault == prefs::CorruptNextPut;
     for (unsigned i = 0; i < 2; ++i) {
         prefs::reboot();
-        WiFi.reset();
-        if (retainedRadio && i == 0) {
+        resetDisconnectedRadio();
+        const bool retained = radio != RadioBoot::Disconnected && i == 0;
+        if (retained) {
             WiFi.statusResult = WL_IDLE_STATUS;
-            WiFi.associatedSsid = "TEST";
+            WiFi.associatedSsid = radio == RadioBoot::RetainedUnknownName ? "" : "TEST";
         }
         const unsigned bootWrites = prefs::state().putCalls;
         CHECK(board.emplace().start() == 0);
         auto& b = board->boot;
-        if (retainedRadio && i == 0) {
+        if (retained) {
             CHECK(WiFi.disconnectCalls == 1 && !WiFi.beginCalls);
+            WiFi.associatedSsid = "TEST";
             WiFi.statusResult = WL_CONNECTED;
             for (unsigned j = 0; j < 4; ++j) b.tick(100);
             CHECK(!b.lifecycle.status().networkReady && !WiFi.beginCalls);
@@ -177,7 +181,8 @@ int main() {
     // Reconstruct every product object at the same static task-binding address.
     std::optional<TaskBoot> board;
     CHECK(run(board, true, prefs::PutNormally) == 0);
-    CHECK(run(board, true, prefs::PutNormally, true) == 0);
+    CHECK(run(board, true, prefs::PutNormally, RadioBoot::Retained) == 0);
+    CHECK(run(board, true, prefs::PutNormally, RadioBoot::RetainedUnknownName) == 0);
     for (auto fault : {prefs::PutNormally, prefs::RejectNextPut, prefs::CorruptNextPut,
                        prefs::ApplyButReportFailure, prefs::ApplyButFailReadback, prefs::ApplyButFailMetadata}) {
         CHECK(run(board, false, fault) == 0);

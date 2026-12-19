@@ -39,7 +39,7 @@ bool sendMessage(Bridge& bridge, const std::vector<uint8_t>& msg, Kind kind = Ki
 
 int main(int argc, char** argv) {
     prefs::reset();
-    WiFi.reset();
+    resetDisconnectedRadio();
     Fixture phone;
     CHECK(seed(phone) == 0);
     prefs::reboot();

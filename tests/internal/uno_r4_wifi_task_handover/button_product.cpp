@@ -5,6 +5,11 @@
 #include <Ed25519.h>
 
 CWifi WiFi;
+static void resetDisconnectedRadio() {
+    WiFi.reset();
+    WiFi.statusResult = WL_DISCONNECTED;
+}
+
 #if !defined(BLINKER_UNO_TEST_BUTTON_SKETCH)
 BLINKER_PROPERTY(power, bool, blinker::readWrite());
 #endif
@@ -125,13 +130,42 @@ int cancelledRejoin() {
     return 0;
 }
 
+int firstJoin() {
+    // No existing profile. An empty name alone is not evidence of a fresh radio.
+    for (const char* name : {"", "OTHER"}) {
+        prefs::reset();
+        WiFi.reset();
+        WiFi.associatedSsid = name;
+        WiFi.statusResult = WL_IDLE_STATUS;
+        Boot b;
+        CHECK(b.start("TEST", "password"));
+        const unsigned before = prefs::state().putCalls;
+        if (!name[0]) {
+            CHECK(WiFi.disconnectCalls == 1 && WiFi.beginCalls == 0);
+            b.tick(100);
+            CHECK(!WiFi.beginCalls && !b.lifecycle.status().networkReady);
+            WiFi.statusResult = WL_DISCONNECTED;
+            b.tick();
+            CHECK(!WiFi.beginCalls);
+            b.tick();
+        } else {
+            CHECK(!WiFi.disconnectCalls);
+        }
+        CHECK(WiFi.beginCalls == 1 && !strcmp(WiFi.lastSsid, "TEST"));
+        CHECK(!b.lifecycle.status().networkReady && prefs::state().putCalls == before);
+        WiFi.associatedSsid = nullptr;
+        CHECK(b.finishJoin() == 0 && prefs::state().putCalls == before + 1);
+    }
+    return 0;
+}
+
 // The RA4 can restart with a staged password while WiFiS3 still reports
 // the older, same-name link. Simulate the two power domains separately.
-enum class Rejoin { Accepted, Rejected, Stuck, InitialIdle };
+enum class Rejoin { Accepted, Rejected, Stuck, InitialIdle, InitialQueriesFailed, Unresolved };
 
 int sameNameReboot(Rejoin test) {
     prefs::reset();
-    WiFi.reset();
+    resetDisconnectedRadio();
     {
         Boot b;
         CHECK(b.start("TEST", "password") && b.finishJoin() == 0);
@@ -152,16 +186,23 @@ int sameNameReboot(Rejoin test) {
     }
     prefs::reboot();
     WiFi.reset();
-    WiFi.associatedSsid = "TEST";
+    const bool missingName = test == Rejoin::InitialQueriesFailed || test == Rejoin::Unresolved;
+    const bool stuck = test == Rejoin::Stuck || test == Rejoin::Unresolved;
+    WiFi.associatedSsid = missingName ? "" : "TEST";
     // WiFiS3 can return idle for a failed initial status query even though the
     // radio still reports the previous association under the old password.
-    WiFi.statusResult = test == Rejoin::InitialIdle ? WL_IDLE_STATUS : WL_CONNECTED;
-    if (test == Rejoin::Stuck) WiFi.disconnectResult = 0;
+    const bool idle = test == Rejoin::InitialIdle || missingName;
+    WiFi.statusResult = idle ? WL_IDLE_STATUS : WL_CONNECTED;
+    if (stuck) WiFi.disconnectResult = 0;
     const unsigned writes = prefs::state().putCalls;
     {
         Boot b;
         CHECK(b.start("OTHER", "password"));
-        if (test == Rejoin::InitialIdle) WiFi.statusResult = WL_CONNECTED;
+        // Recover the two queries while the radio still uses the old key.
+        if (test != Rejoin::Unresolved) {
+            WiFi.associatedSsid = "TEST";
+            WiFi.statusResult = WL_CONNECTED;
+        }
         for (unsigned i = 0; i != 5; ++i) b.tick(50);
         if (b.lifecycle.status().networkReady || prefs::state().putCalls != writes) {
             fprintf(stderr, "Old same-name association changed staged credentials: ready=%d writes=%u\n",
@@ -172,8 +213,8 @@ int sameNameReboot(Rejoin test) {
         WiFi.statusResult = WL_IDLE_STATUS; // WiFiS3 also returns zero for an RPC error.
         b.tick();
         CHECK(WiFi.beginCalls == 0 && prefs::state().putCalls == writes);
-        if (test == Rejoin::Stuck) {
-            WiFi.statusResult = WL_CONNECTED;
+        if (stuck) {
+            if (test == Rejoin::Stuck) WiFi.statusResult = WL_CONNECTED;
             b.tick(29749);
             CHECK(WiFi.beginCalls == 0 && prefs::state().putCalls == writes);
             b.tick(1); // Still attached at the deadline. Roll back without trying the candidate.
@@ -181,10 +222,11 @@ int sameNameReboot(Rejoin test) {
             CHECK(prefs::state().putCalls == writes + 1);
         }
         WiFi.statusResult = WL_DISCONNECTED;
+        WiFi.associatedSsid = nullptr;
         b.tick();
         b.tick();
         CHECK(WiFi.beginCalls == 1 && !strcmp(WiFi.lastSsid, "TEST"));
-        CHECK(!strcmp(WiFi.lastPassword, test == Rejoin::Stuck ? "password" : "fixture8"));
+        CHECK(!strcmp(WiFi.lastPassword, stuck ? "password" : "fixture8"));
         if (test == Rejoin::Rejected) {
             WiFi.statusResult = WL_CONNECT_FAILED;
             b.tick();
@@ -193,12 +235,12 @@ int sameNameReboot(Rejoin test) {
         CHECK(b.finishJoin() == 0 && prefs::state().putCalls == writes + 1);
     }
     prefs::reboot();
-    WiFi.reset();
+    resetDisconnectedRadio();
     Boot rebooted;
     CHECK(rebooted.start("OTHER", "password"));
     CHECK(!strcmp(WiFi.lastSsid, "TEST"));
-    CHECK(!strcmp(WiFi.lastPassword, test == Rejoin::Accepted || test == Rejoin::InitialIdle
-                                     ? "fixture8" : "password"));
+    CHECK(!strcmp(WiFi.lastPassword, stuck || test == Rejoin::Rejected
+                                     ? "password" : "fixture8"));
     CHECK(rebooted.finishJoin() == 0 && prefs::state().putCalls == writes + 1);
     return 0;
 }
@@ -207,7 +249,7 @@ enum class Replacement { Failed, ColdTimeout, ColdRecheck, Confirmed, NoConfirme
 
 int replaceNetwork(Replacement test, uint32_t lastCheckMs = 0U) {
     prefs::reset();
-    WiFi.reset();
+    resetDisconnectedRadio();
     {
         Boot b;
         CHECK(b.start("OLD", "password"));
@@ -225,7 +267,7 @@ int replaceNetwork(Replacement test, uint32_t lastCheckMs = 0U) {
         bank.end();
     }
     prefs::reboot();
-    WiFi.reset();
+    resetDisconnectedRadio();
     {
         Bridge bridge;
         Boot b;
@@ -298,7 +340,7 @@ int replaceNetwork(Replacement test, uint32_t lastCheckMs = 0U) {
         }
     }
     prefs::reboot();
-    WiFi.reset();
+    resetDisconnectedRadio();
     if (test == Replacement::DamagedPrior) {
         RenesasUnoPreferencesBlobBank bank(RenesasUnoStorageConfig::product());
         CHECK(bank.begin());
@@ -372,6 +414,7 @@ int replaceNetwork(Replacement test, uint32_t lastCheckMs = 0U) {
 
 #ifndef BLINKER_UNO_TEST_BUTTON_FIXTURE_ONLY
 int main() {
+    resetDisconnectedRadio();
     fake_ed25519::state().accepted = false;
     prefs::reset();
     { Boot b; CHECK(!b.product.configure("", "", "bad")); }
@@ -451,7 +494,7 @@ int main() {
         puts("Admin EmptyNetwork committed after authorization. First station start after carrier close.");
     }
     prefs::reboot();
-    WiFi.reset();
+    resetDisconnectedRadio();
     {
         const unsigned before = prefs::state().putCalls;
         Boot b;
@@ -473,7 +516,7 @@ int main() {
         CHECK(prefs::state().putCalls == before);
         puts("Cold start reused selected profile. Button accepts ReplaceNetwork.");
     }
-    WiFi.reset();
+    resetDisconnectedRadio();
     // No implicit recovery from a dropped selector, a damaged record, or a
     // failed metadata read. Do not submit replacement credentials.
     for (int fault = 0; fault < 3; ++fault) {
@@ -506,9 +549,11 @@ int main() {
       CHECK(b.finishJoin() == 0); }
 #if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
     CHECK(cancelledRejoin() == 0);
-    for (Rejoin test : {Rejoin::Accepted, Rejoin::Rejected, Rejoin::Stuck, Rejoin::InitialIdle}) {
+    for (Rejoin test : {Rejoin::Accepted, Rejoin::Rejected, Rejoin::Stuck,
+                        Rejoin::InitialIdle, Rejoin::InitialQueriesFailed, Rejoin::Unresolved}) {
         CHECK(sameNameReboot(test) == 0);
     }
+    CHECK(firstJoin() == 0);
     for (Replacement test : {Replacement::Failed, Replacement::ColdTimeout, Replacement::Confirmed,
                              Replacement::NoConfirmedPrior, Replacement::DamagedPrior, Replacement::WriteFailed}) {
         CHECK(replaceNetwork(test) == 0);
