@@ -22,10 +22,17 @@ REQUIRED = {
         "_ZN7blinker23ControllerGrantVerifier6verifyENS_8ByteViewES1_RKNS_34ControllerGrantVerificationContextENS_15MutableByteSpanERNS_15ControllerGrantE",
     "NetworkMaintenanceTransport::receiveThunk":
         "_ZN7blinker27NetworkMaintenanceTransport12receiveThunkEPvNS_8ByteViewERKNS_9RxContextE",
+    "ProvisioningModeMaintenance::poll": "_ZN7blinker27ProvisioningModeMaintenance4pollEv",
+    "Esp32WifiBleProduct<4>::switchProvisioning": (
+        "_ZN7blinker11integration15official_detail19Esp32WifiBleProductINS1_20Esp32WifiBlePlatform"
+        "ENS1_29Esp32ProvisionedTaskExtensionINS1_18DeviceKeyWifiStackIS3_NS1_12ArduinoClockELt361EEE"
+        "Lj4EEEE18switchProvisioningENS_21ProvisioningTransportE"),
+    "buildTaskListPage": "_ZN7blinker17buildTaskListPageENS_8ByteViewEPKNS_18TaskSnapshotRecordEjmjRNS_12TaskListPageE",
     "UpdateClass::begin": "_ZN11UpdateClass5beginEjiihPKc",
     "UpdateClass::write": "_ZN11UpdateClass5writeEPhj",
     **{name: name for name in (
         "esp_wifi_init", "ble_gap_adv_start", "network_prov_mgr_start_provisioning",
+        "protocomm_ble_start", "protocomm_ble_stop", "protocomm_httpd_start", "protocomm_httpd_stop",
         "__wrap_protocomm_req_handle", "__wrap_esp_partition_erase_range",
         "nvs_get_blob", "nvs_set_blob", "nvs_commit", "mbedtls_ssl_handshake",
         "mbedtls_pk_verify", "mbedtls_ecdsa_verify", "esp_ota_set_boot_partition",

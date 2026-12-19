@@ -47,7 +47,7 @@ behavior, flash persistence or the signature of a particular update.
 | `app` | Same 18 inputs | `-Oz` on those C++ files |
 | `full` | All 1,724 IDF component compilation units including these 18 | `-Oz` on C and C++, assembly flags retained |
 
-The reference target keeps the 29 Blinker definitions, profile checks, TLS,
+The reference target checks the values of all 29 Blinker definitions, keeps the profile checks, TLS,
 proof and grant checks, NVS preservation and linker wrappers. The library copy
 uses current source, the pinned public server configuration from that target
 and a regenerated library identity. The runner rebuilds component archives in
@@ -67,6 +67,47 @@ in memory. Nothing is sent. Hashes differ across runs due to ephemeral keys.
 both application slots. `verification.json` records the host signature check.
 Neither receipt verifies a board boot, device signature check, live transfer,
 BLE operation, task persistence, rollback or safe migration.
+
+## Classic 2 MiB single-factory compile probe
+
+To check an existing Arduino core against the complete profile, supply the
+same three pinned **public** header files under the usual library tree
+(`$profile/src/BlinkerV2/arduino/config`). Use an unchanged copy of the
+original 149-byte CSV whose SHA-256 is
+`d1d1203c76d02e33ea0fffff310fd2cf53ae32a9f7ef92bd5346f8d5c983f023`.
+After linking, the probe checks the 2 MiB DIO 40 MHz app header and the
+actual 3,072-byte partition binary. Arduino 3.3.11 and IDF 5.5.5 both
+generated SHA-256 `cdc538af47591592c06643319fe1337bc480090cfb3795225b3be4e8cfb049ff`
+from this CSV, matching the archived single-factory build.
+The CSV is read only. The probe never contacts a board or installs an SDK.
+Choose a new output directory without spaces.
+
+```powershell
+$test = 'tests/arduino/ClassicEsp32DualOta'
+node "$test/run.cjs" --factory-probe --cli "$cli" --config "$arduinoYaml" --profile "$profile" --partitions "$csv" --output "$newOutput"
+```
+
+The checked build uses Arduino CLI 1.3.1 on Windows, Arduino-ESP32 3.3.11,
+ESP32 DIO 40 MHz, PubSubClient 2.8, the classic sketch, the three existing
+linker wrappers and a throwaway public OTA policy. The single factory app at
+`0x10000` is `0x1e0000` bytes. This layout has **zero OTA slots**. Even a
+successful build is a size probe only. The runner never creates an update
+package for this layout. See `inputs.json`, `compile.log` and `result.json`.
+
+On the stock classic 3.3.11 SDK the compile failed before linking. Its
+`sdkconfig.h` selects Bluedroid and lacks the IDF NimBLE host requested by
+`Esp32WiFiBLEProduct.h` and `Esp32NimBle.h`. The missing
+`host/ble_gap.h` is consistent with that configuration. There is no measured
+2 MiB image size. A usable dual build would need a matching classic SDK
+with native IDF NimBLE and its provisioning components, then a fresh
+compile against this layout. Defining a preprocessor symbol cannot supply
+the host. The retained 4 MiB builds below have a different target header
+and cannot establish 2 MiB compatibility.
+
+The executable check now requires both provisioning transports' start and
+stop functions, the four-task product switch, the maintenance poll and the
+task list page builder. Advertising and common provisioning symbols alone
+do not establish that both paths were linked.
 
 ## Measurements
 

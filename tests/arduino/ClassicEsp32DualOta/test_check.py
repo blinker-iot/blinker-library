@@ -9,6 +9,8 @@ import unittest
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from check import capacity
+from build import CLASSIC_FLAGS, check_profile
+from factory_probe import compile_command
 
 
 def table(**override):
@@ -33,6 +35,29 @@ def app(length):
 
 
 class Layout(unittest.TestCase):
+    def test_factory_keeps_all_profile_flags_writes_nothing_to_the_board(self):
+        args = compile_command(Path("cli"), Path("config"), Path("out"))
+        self.assertEqual(args[1], "compile")
+        self.assertNotIn("--upload", args)
+        self.assertNotIn("--port", args)
+        self.assertIn("FlashSize=2M,PartitionScheme=custom", args[args.index("--fqbn") + 1])
+        self.assertIn("upload.maximum_size=1966080", args)
+        for lang in ("S", "c", "cpp"):
+            options = next(arg for arg in args if str(arg).startswith(f"compiler.{lang}.extra_flags="))
+            check_profile(options.split("=", 1)[1].replace("-DBLINKER_OTA_OFFLINE_REFERENCE=1", ""))
+
+    def test_matching_flag_count_is_not_a_matching_dual_task_profile(self):
+        raw = " ".join(sorted(CLASSIC_FLAGS))
+        self.assertEqual(len(CLASSIC_FLAGS), 29)
+        check_profile("-Og " + raw)
+        for name in ("ESP32_PROVISIONING_DUAL=1", "TASK_CAPACITY=4", "ENABLE_TASK_LIST=1",
+                     "ENABLE_ADMIN_BLE_TASK_DEVICE_PROOF=1", "OFFICIAL_MQTT_TLS=1"):
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "classic dual Tasks4"):
+                check_profile(raw.replace("-DBLINKER_" + name, "-DBLINKER_" + name[:-1] + "0"))
+        for extra in ("-DBLINKER_TASK_CAPACITY=4", "-UBLINKER_TASK_CAPACITY", "-D BLINKER_ENABLE_TASKS=0"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, "classic dual Tasks4"):
+                check_profile(raw + " " + extra)
+
     def test_sector_rounding_and_legacy_overflow(self):
         size = capacity(table(), app(0x140001))
         self.assertEqual(size["legacyFreeBytes"], -1)

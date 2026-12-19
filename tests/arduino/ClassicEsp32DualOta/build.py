@@ -16,6 +16,20 @@ from check import verify
 
 PREFIX = "blinker_classic_nimble_reference"
 CONFIG = "src/BlinkerV2/arduino/config/"
+# Pin the actual reference. Comparing only the number of macro definitions
+# accepts a different task capacity or a single provisioning bearer.
+CLASSIC_FLAGS = frozenset("-DBLINKER_" + name for name in """
+ENABLE_ADMIN_BLE_TASK_MANAGEMENT=1 ENABLE_ADMIN_BLE_TASKS=1
+ENABLE_ADMIN_BLE_TASK_DEVICE_PROOF=1 ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS=1
+ENABLE_TASKS=1 ENABLE_TASK_LIST=1 PRODUCT_WIFI_BLE=1
+OFFICIAL_CLOUD_SESSION_TLS=1 OFFICIAL_MQTT_TLS=1
+INTERNAL_ESP32_PROVISIONED_TASKS=1 INTERNAL_ESP32_DUAL_PROVISIONED_TASKS=1
+ESP32_PROVISIONING_DUAL=1 INTERNAL_PROVISION_MODE_MAINTENANCE=1
+TASK_CAPACITY=4 TASK_WINDOW_MS=60000 TASK_WRITES=10 TASK_MIN_START_MS=30000
+TASK_MAX_COMMIT_MS=100 RESOURCE_PROFILE=1 DEVICE_FRAME_SIZE=256 DEVICE_MAX_FIELDS=24
+DEVICE_PATCH_SIZE=192 DEVICE_STATE_ARENA_SIZE=192 MAX_TRANSPORTS=2 MAX_PEER_SESSIONS=2
+RELIABLE_RECEIVE_WINDOW=1 BLE_MAX_SESSIONS=1 BLE_MAX_TX_FRAMES=1 TELEMETRY_LEASE_SLOTS=2
+""".split())
 PUBLIC_INPUTS = {
     "Esp32ServerKeys.h": "eb7edbe971e9449cc537fde89a5074e11a710a6bfe787acb32aa7cbd959b91dc",
     "OfficialConfig.h": "1a855e27f85a87dfc6a3654e98114dbfafa91d1dea1dfc8b9db268259b8445ec",
@@ -26,6 +40,13 @@ PUBLIC_INPUTS = {
 def require(ok, label):
     if not ok:
         raise RuntimeError(label)
+
+
+def check_profile(opts):
+    # The retained Ninja stage uses a single joined -D token per definition.
+    definitions = [arg for arg in opts.split() if arg.startswith(("-DBLINKER_", "-UBLINKER_", "BLINKER_"))]
+    require(len(definitions) == len(CLASSIC_FLAGS) and set(definitions) == CLASSIC_FLAGS,
+            "not the classic dual Tasks4 profile")
 
 
 def digest(path):
@@ -100,9 +121,7 @@ def main():
     inputs = [target / p for p in archives] + [link, target / (PREFIX + ".map"),
               target / (PREFIX + ".elf"), target / "bootloader/bootloader.bin", *pins]
     original = {p: digest(p) for p in inputs}
-    expected = {flag for flag in (target / (jobs[1]["output"] + ".rsp")).read_text().split()
-                if flag.startswith("-DBLINKER_")}
-    require(len(expected) == 29, "not a classic dual Tasks4 profile")
+    check_profile((target / (jobs[1]["output"] + ".rsp")).read_text())
 
     def run(cmd, log):
         with log.open("wb") as f:
@@ -114,8 +133,8 @@ def main():
     def build(item):
         key, file, obj, app = item
         opts = (target / (key + ".rsp")).read_text()
-        definitions = [flag for flag in opts.split() if flag.startswith("-DBLINKER_")]
-        require(len(definitions) == 29 and set(definitions) == expected and " -Og " in opts, key)
+        check_profile(opts)
+        require(" -Og " in opts, key)
         require(not any(w in opts for w in (" -o ", "-MF ", "-fplugin", "save-temps")), key)
         old = "-I" + (origin / "src").as_posix()
         if app:

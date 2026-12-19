@@ -13,11 +13,16 @@ const out = path.resolve(args[args.indexOf('--output') + 1]);
 const pair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
 const pub = pair.publicKey.export({ type: 'spki', format: 'der' });
 const options = { marker: 'LAB32B27', chip: 'esp32', mac: '020102030405', sequence: '12' };
-const run = cp.spawnSync('python', ['-I', '-B', path.join(__dirname, 'build.py'), ...args], {
+const factory = args.indexOf('--factory-probe');
+if (factory >= 0) args.splice(factory, 1);
+const builder = factory >= 0 ? 'factory_probe.py' : 'build.py';
+const run = cp.spawnSync('python', ['-I', '-B', path.join(__dirname, builder), ...args], {
   windowsHide: true, stdio: ['pipe', 'inherit', 'inherit'], input: api.policy(options, pub)
 });
 if (run.error) throw run.error;
 if (run.status !== 0) process.exit(1);
+// A factory-only board has no OTA destination. Never package its test binary.
+if (factory >= 0) process.exit(0);
 const image = fs.readFileSync(path.join(out, 'ota.bin'));
 if (!image.includes(pub)) throw Error('Expected ephemeral test key missing');
 const signed = api.sign(options, image, pub, pair.privateKey);

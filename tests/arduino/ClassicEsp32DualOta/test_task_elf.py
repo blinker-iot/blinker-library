@@ -9,6 +9,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from check import REQUIRED, verify_application, verify_elf
+from factory_probe import FACTORY_SIZE, verify_factory
 from test_check import app, table
 from xtensa_elf import functions
 
@@ -73,6 +74,23 @@ class TaskSymbols(unittest.TestCase):
             "Esp32NvsAtomicBlobStore::load", "Esp32NvsAtomicBlobStore::replace", "nvs_commit",
             "SignedReceiver::authorize", "mbedtls_pk_verify", "mbedtls_ecdsa_verify"))
 
+    def test_classic_does_not_substitute_radio_or_common_manager_for_dual_handoff(self):
+        names = symbols(REQUIRED)
+        for path in ("protocomm_ble_start", "protocomm_ble_stop",
+                     "protocomm_httpd_start", "protocomm_httpd_stop",
+                     "ProvisioningModeMaintenance::poll", "Esp32WifiBleProduct<4>::switchProvisioning",
+                     "buildTaskListPage"):
+            with self.subTest(path=path):
+                # Keep classic radio + manager symbols, and even the generic
+                # lifecycle's fallback switch. None is the actual missing path.
+                partial = [value for label, value in names.items() if label != path]
+                partial.append("_ZN7blinker17IProductLifecycle18switchProvisioningENS_21ProvisioningTransportE")
+                self.assertIn("ble_gap_adv_start", partial)
+                self.assertIn("network_prov_mgr_start_provisioning", partial)
+                with self.assertRaises(ValueError) as caught:
+                    verify_elf(fixture(partial))
+                self.assertIn(path, str(caught.exception))
+
     def test_classic_image_and_linked_code_must_match(self):
         elf = fixture(symbols(REQUIRED).values())
         image = app(0x150000)
@@ -93,6 +111,38 @@ class TaskSymbols(unittest.TestCase):
         image[-32:] = hashlib.sha256(image[:-32]).digest()
         with self.assertRaisesRegex(ValueError, "image digest"):
             verify_application(table(), image, elf)
+
+    def test_factory_probe_does_not_use_size_as_a_substitute_for_target_or_ota_support(self):
+        rows = b"".join(struct.pack("<HBBII16sI", 0x50AA, *row, 0) for row in [
+            (1, 2, 0x9000, 0x5000, b"nvs"),
+            (0, 0, 0x10000, 0x1E0000, b"factory"),
+            (1, 3, 0x1F0000, 0x10000, b"coredump"),
+        ])
+        footer = b"\xeb\xeb" + b"\xff" * 14 + hashlib.md5(rows, usedforsecurity=False).digest()
+        factory = (rows + footer).ljust(0xC00, b"\xff")
+        elf = fixture(symbols(REQUIRED).values())
+        image = app(FACTORY_SIZE - 1)
+        image[23] = 1
+        image[0xb0:0xd0] = hashlib.sha256(elf).digest()
+        image[-32:] = hashlib.sha256(image[:-32]).digest()
+        for header in (b"\x02\x20", b"\x00\x10", b"\x02\x1f"):
+            image[2:4] = header
+            image[-32:] = hashlib.sha256(image[:-32]).digest()
+            with self.assertRaisesRegex(RuntimeError, "2 MiB"):
+                verify_factory(factory, image, elf)
+        image[2:4] = b"\x02\x10"
+        image[-32:] = hashlib.sha256(image[:-32]).digest()
+        for bad in (table(), factory[:-1], factory[:-1] + b"\x00"):
+            with self.assertRaisesRegex(RuntimeError, "partition binary"):
+                verify_factory(bad, image, elf)
+        result = verify_factory(factory, image, elf)
+        self.assertEqual(result["sectorFreeBytes"], 0)
+        self.assertEqual(result["otaSlots"], 0)
+        self.assertFalse(result["installable"])
+        with self.assertRaisesRegex(RuntimeError, "ELF digest"):
+            verify_factory(factory, image, elf + b"other")
+        with self.assertRaisesRegex(RuntimeError, "exceeds factory"):
+            verify_factory(factory, image + b"xx", elf)
 
     def test_esp8266(self):
         for atomic, commissioned in [(False, False), (True, False), (True, True)]:
