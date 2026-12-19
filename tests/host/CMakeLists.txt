@@ -508,6 +508,9 @@ foreach(rollback IN ITEMS 0 1)
     endforeach()
 endforeach()
 foreach(boot_case missing missing-metadata single-slot small-metadata factory staged trial-staged-no-record
+        watch-stable watch-staged watch-no-slot watch-layout watch-hang watch-lost-slot watch-replaced
+        watch-read-error watch-new-selection watch-lost-layout watch-same-slot-valid watch-healthy
+        watch-expired watch-failed watch-allocation watch-unknown watch-changed-after-decision
         capacity-boot-size capacity-boot-subtype capacity-duplicate-slot
         capacity-overlap-before capacity-overlap-after capacity-slot-metadata
         capacity-running-metadata capacity-overflow capacity-past-flash capacity-partial-sector

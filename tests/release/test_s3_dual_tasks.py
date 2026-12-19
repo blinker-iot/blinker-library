@@ -266,6 +266,26 @@ class PilotSignedReceiver(unittest.TestCase):
                 pilot.ota_policy(path, seq)
         self.assertEqual(pilot.ota_policy(self.path, "4294967294"), (self.key, 0xfffffffe))
 
+    def test_watchdog_requires_explicit_signed_profile(self):
+        self.assertNotIn(pilot.WATCHDOG_FLAG, pilot.FLAGS)
+        with self.assertRaisesRegex(ValueError, "signed OTA"):
+            pilot.sketch_files(watchdog=True)
+        with patch.object(sys, "argv", ["builder", "--trial-watchdog", "--cli", "unused",
+                "--output", "unused", "--config", "unused", "--profile", "unused",
+                "--provisioning", "unused"]), self.assertRaisesRegex(ValueError, "signed OTA"):
+            pilot.main()
+        for display in (False, True):
+            ordinary = pilot.sketch_files(display, (self.key, 23))
+            guarded = pilot.sketch_files(display, (self.key, 23), watchdog=True)
+            self.assertNotIn("S3TrialWatchdog.h", ordinary)
+            self.assertTrue(guarded.pop("S3TrialWatchdog.h"))
+            self.assertEqual(ordinary, guarded)
+            self.assertIn(pilot.WATCHDOG_TASK.encode(), guarded["PilotOta.h"])
+            self.assertIn(b"120000U", guarded[pilot.NAME + ".ino"])
+        command = pilot.recipe.compile_command("cli", "config", Path("out"),
+                                               pilot.FLAGS + [pilot.OTA_FLAG, pilot.WATCHDOG_FLAG])
+        self.assertIn("-DBLINKER_" + pilot.WATCHDOG_FLAG, " ".join(map(str, command)))
+
     def test_local_maintenance_must_use_native_usb_not_uart(self):
         for signed in (False, True):
             flags = pilot.FLAGS + ([pilot.OTA_FLAG] if signed else [])

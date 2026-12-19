@@ -1,5 +1,6 @@
 #include <BlinkerEsp32OtaBoot.h>
 #include "../arduino/C3DualTasksOtaBoot/PowerTrialHealth.h"
+#include "../arduino/S3DualTasksPilot/S3TrialWatchdog.h"
 #include <BlinkerV2/arduino/ota/EspUpdate.h>
 #include <cstdio>
 #include <cstdlib>
@@ -61,10 +62,95 @@ esp_err_t esp_ota_mark_app_valid_cancel_rollback() {
 }
 esp_err_t esp_ota_mark_app_invalid_rollback() {
     CHECK(++rejects == 1 && !accepts && image == ESP_OTA_IMG_PENDING_VERIFY && possible);
-    if (test("rollback-error")) return ESP_FAIL;
+    if (test("rollback-error") || test("watch-unknown")) return ESP_FAIL;
     image = ESP_OTA_IMG_INVALID;
     if (!test("rollback-mismatch")) boot = &previous;
     return ESP_OK;
+}
+
+namespace {
+constexpr uint32_t startAt = 0xfffffff0U;
+constexpr uint32_t waitMs = 120000U;
+uint32_t nowMs = startAt;
+unsigned starts = 0, restarts = 0;
+bool pairOk = true;
+struct MonitorPlatform {
+    static bool startTask() { ++starts; return !test("watch-allocation"); }
+    static uint32_t now() { return nowMs; }
+    static void wait() { nowMs += 250; }
+    static bool verifiedPair(const BootReview& review) {
+        return pairOk && review.bootAddress == boot->address && review.runningAddress == running.address;
+    }
+    static void restart() {
+        CHECK(++restarts == 1);
+        CHECK((boot == &running && image == ESP_OTA_IMG_PENDING_VERIFY && !accepts && !rejects) ||
+              (boot == &previous && image == ESP_OTA_IMG_INVALID && !accepts && rejects == 1));
+    }
+};
+}
+
+void watchdogCases() {
+    S3TrialWatchdog<MonitorPlatform> guard;
+    BootTrial trial;
+    if (test("watch-stable")) image = ESP_OTA_IMG_VALID;
+    if (test("watch-staged")) boot = &previous;
+    if (test("watch-no-slot")) possible = false;
+    if (test("watch-layout")) pairOk = false;
+    trial.begin(startAt, waitMs);
+    CHECK(guard.begin(trial.review(), startAt, waitMs) == !test("watch-allocation"));
+    CHECK(!guard.begin(trial.review(), startAt, waitMs));
+    if (test("watch-stable") || test("watch-staged") || test("watch-no-slot") || test("watch-layout")) {
+        CHECK(!starts);
+        guard.watch();
+        if (trial.state() == TrialState::Waiting) {
+            CHECK(guard.claim(nowMs, TrialHealth::Failed));
+            guard.finish(trial.poll(nowMs, TrialHealth::Failed));
+        }
+        CHECK(!restarts && !accepts);
+        return;
+    }
+
+    CHECK(starts == 1 && trial.state() == TrialState::Waiting);
+    CHECK(!guard.claim(nowMs, TrialHealth::Waiting));
+    if (test("watch-hang") || test("watch-lost-slot") || test("watch-replaced") ||
+        test("watch-read-error") || test("watch-new-selection") || test("watch-lost-layout") ||
+        test("watch-same-slot-valid")) {
+        if (test("watch-lost-slot")) possible = false;
+        if (test("watch-replaced")) running.address += 0x10000;
+        if (test("watch-read-error")) stateResult = ESP_FAIL;
+        if (test("watch-new-selection")) boot = &previous;
+        if (test("watch-lost-layout")) pairOk = false;
+        if (test("watch-same-slot-valid")) image = ESP_OTA_IMG_VALID;
+        // No application poll at all. A late loop cannot undo the winner.
+        guard.watch();
+        CHECK(uint32_t(nowMs - startAt) == waitMs);
+        CHECK(!guard.claim(nowMs, TrialHealth::Healthy));
+        guard.watch();
+        CHECK(restarts == unsigned(test("watch-hang")) && !accepts && !rejects);
+        return;
+    }
+
+    const bool healthy = test("watch-healthy"), expired = test("watch-expired");
+    CHECK(healthy || expired || test("watch-failed") || test("watch-allocation") ||
+          test("watch-unknown") || test("watch-changed-after-decision"));
+    const TrialHealth health = healthy || expired ? TrialHealth::Healthy : TrialHealth::Failed;
+    nowMs += expired ? waitMs : 1U;
+    CHECK(guard.claim(nowMs, health));
+    // Deadline interrupts a loop that has *already* claimed the flash operation.
+    if (!test("watch-allocation")) guard.watch();
+    CHECK(!restarts);
+    const TrialState result = trial.poll(nowMs, health);
+    if (test("watch-changed-after-decision")) boot = &running;
+    guard.finish(result);
+    guard.finish(result);
+    nowMs += waitMs;
+    guard.watch();
+    CHECK(!guard.claim(nowMs, TrialHealth::Failed));
+    CHECK(accepts == unsigned(healthy) && rejects == unsigned(!healthy));
+    if (healthy) CHECK(result == TrialState::HealthConfirmed && !restarts);
+    else if (test("watch-unknown")) CHECK(result == TrialState::OutcomeUnknown && !restarts);
+    else CHECK(result == TrialState::RollbackSelected &&
+               restarts == unsigned(!test("watch-changed-after-decision")));
 }
 
 void capacityCases() {
@@ -202,6 +288,7 @@ int main(int argc, char** argv) {
     CHECK(confirmHealthyBoot(noHook) == BootDecision::Refused);
     CHECK(selectRollback(noHook) == BootDecision::Refused);
     CHECK(verifyRollbackLater());
+    if (!std::strncmp(mode, "watch-", 6)) { watchdogCases(); return 0; }
     if (!std::strncmp(mode, "capacity-", 9)) { capacityCases(); return 0; }
     if (test("trial-business")) { businessChecks(); return 0; }
     if (!std::strncmp(mode, "trial-", 6)) { trialCases(); return 0; }

@@ -17,6 +17,9 @@
 #endif
 
 #include "PilotPanel.h"
+#if BLINKER_INTERNAL_S3_PILOT_TRIAL_WATCHDOG && !BLINKER_INTERNAL_S3_PILOT_SIGNED_OTA
+#error "The trial watchdog is only available on the signed S3 pilot"
+#endif
 #if BLINKER_INTERNAL_S3_PILOT_SIGNED_OTA
 #if !ARDUINO_USB_MODE || !ARDUINO_USB_CDC_ON_BOOT
 #error "Signed S3 maintenance needs the native USB CDC console"
@@ -44,14 +47,27 @@ static __attribute__((noinline)) void checkTrial() {
         stationOnline() && blinker::integration::official_detail::esp32WifiBleProduct()
             .extension().taskServiceReady() && Blinker.time(utc);
     const uint32_t now = millis();
-    trial.poll(now, health.observe(now, fatal, ready, utc));
+    const auto verdict = health.observe(now, fatal, ready, utc);
+#if BLINKER_INTERNAL_S3_PILOT_TRIAL_WATCHDOG
+    if (!s3_maintenance::watchdog.claim(now, verdict)) return;
+#endif
+    trial.poll(now, verdict);
+#if BLINKER_INTERNAL_S3_PILOT_TRIAL_WATCHDOG
+    s3_maintenance::watchdog.finish(trial.state());
+#endif
 }
 
 void setup() {
-#if BLINKER_INTERNAL_S3_PILOT_SIGNED_OTA
+#if BLINKER_INTERNAL_S3_PILOT_SIGNED_OTA && !BLINKER_INTERNAL_S3_PILOT_TRIAL_WATCHDOG
     Serial.begin(115200);
 #endif
-    trial.begin(millis(), 120000U);
+    const uint32_t started = millis();
+    constexpr uint32_t timeout = 120000U;
+    trial.begin(started, timeout);
+#if BLINKER_INTERNAL_S3_PILOT_TRIAL_WATCHDOG
+    if (!s3_maintenance::watchdog.begin(trial.review(), started, timeout)) return;
+    Serial.begin(115200);
+#endif
     begun = pilot_panel::begin();
 }
 

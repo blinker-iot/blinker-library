@@ -4,8 +4,53 @@
 #include "S3LocalConsole.h"
 #include <BlinkerWiFiOTA.h>
 #include "LocalOtaPolicy.h"
+#if BLINKER_INTERNAL_S3_PILOT_TRIAL_WATCHDOG
+#include "S3TrialWatchdog.h"
+#include <esp_system.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#endif
 
 namespace s3_maintenance {
+
+#if BLINKER_INTERNAL_S3_PILOT_TRIAL_WATCHDOG
+struct TrialPlatform {
+    static bool verifiedPair(const blinker::ota::BootReview& review) {
+        using namespace s3_boot_evidence;
+        const auto* current = esp_ota_get_running_partition();
+        const auto* boot = esp_ota_get_boot_partition();
+        const int run = slot(current);
+        const int selected = slot(boot);
+        if (run < 0 || selected < 0 || current->address != review.runningAddress ||
+            boot->address != review.bootAddress) return false;
+        const auto* fallback = esp_ota_get_next_update_partition(current);
+        const int other = slot(fallback);
+        // IDF may also count a factory image as a rollback target. Only
+        // accept the expected two-slot layout, with no third candidate.
+        if (!layoutMatches(run, selected, other) || esp_partition_find_first(
+                ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr)) return false;
+        esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+        return esp_ota_get_state_partition(fallback, &state) == ESP_OK &&
+            (state == ESP_OTA_IMG_VALID || (other == 0 && state == ESP_OTA_IMG_UNDEFINED));
+    }
+    static uint32_t now() { return millis(); }
+    static void wait() { vTaskDelay(pdMS_TO_TICKS(250)); }
+    static void restart() { esp_restart(); }
+    static bool startTask();
+};
+
+static S3TrialWatchdog<TrialPlatform> watchdog;
+
+// Do not run rollback checks or shutdown handlers on the shared timer task.
+extern "C" void s3PilotTrialDeadline(void*) {
+    watchdog.watch();
+    vTaskDelete(nullptr);
+}
+
+inline bool TrialPlatform::startTask() {
+    return xTaskCreate(s3PilotTrialDeadline, "s3Trial", 8192, nullptr, 3, nullptr) == pdPASS;
+}
+#endif
 
 // Check hardware again at the time of the local request. A boot decision
 // made in setup() may already have been superseded by a staged update.

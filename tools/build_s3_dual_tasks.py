@@ -24,6 +24,8 @@ NAME = "S3DualTasksPilot"
 FLAGS = [*recipe.DUAL_FLAGS, "INTERNAL_S3_DUAL_TASKS_PILOT=1"]
 DISPLAY_FLAG = "INTERNAL_S3_PILOT_DISPLAY_MODE=1"
 OTA_FLAG = recipe.PILOT_USB_FLAG
+WATCHDOG_FLAG = "INTERNAL_S3_PILOT_TRIAL_WATCHDOG=1"
+WATCHDOG_TASK = "s3PilotTrialDeadline"
 OTA_MARKER = "S3DT4P01"
 BOOT_APP0_SHA = "f94c5d786a7a8fab06ac5d10e33bf37711a6697636dc037559ea19cc410a17f0"
 PREFIX = "src/BlinkerV2/arduino/config/"
@@ -122,7 +124,8 @@ def verify_ota(image, policy):
         require(marker + sequence.to_bytes(4, "little") + key in image, "incorrect signed receiver policy")
 
 
-def sketch_files(display=False, policy=None):
+def sketch_files(display=False, policy=None, watchdog=False):
+    require(not watchdog or policy is not None, "the trial watchdog requires the signed OTA profile")
     files = {item: (recipe.HERE / item).read_bytes() for item in
              ("BootPolicy.cpp", "NvsPreservation.cpp", "partitions.csv")}
     files["PowerTrialHealth.h"] = (ARDUINO / "C3DualTasksOtaBoot/PowerTrialHealth.h").read_bytes()
@@ -133,6 +136,8 @@ def sketch_files(display=False, policy=None):
         for name in ("S3LocalConsole.h", "S3BootEvidence.h", "PilotOta.h"):
             files[name] = (ARDUINO / NAME / name).read_bytes()
         files["LocalOtaPolicy.h"] = policy_header(policy)
+        if watchdog:
+            files["S3TrialWatchdog.h"] = (ARDUINO / NAME / "S3TrialWatchdog.h").read_bytes()
     files[NAME + ".ino"] = (ARDUINO / NAME / (NAME + ".ino")).read_bytes()
     return files
 
@@ -162,11 +167,16 @@ def main():
     parser.add_argument("--display-mode", action="store_true", help="Append a software display selector and readout")
     parser.add_argument("--ota-public", type=Path, help="External P-256 update public key, SPKI DER")
     parser.add_argument("--ota-sequence", help="Current firmware release sequence for the optional signed receiver")
+    parser.add_argument("--trial-watchdog", action="store_true",
+                        help="Restart only on a failed protected trial with a verified fallback")
     opts = parser.parse_args()
     policy = ota_policy(opts.ota_public, opts.ota_sequence)
     flags = [*FLAGS, DISPLAY_FLAG] if opts.display_mode else list(FLAGS)
     if policy:
         flags.append(OTA_FLAG)
+    if opts.trial_watchdog:
+        require(policy is not None, "the trial watchdog requires the signed OTA profile")
+        flags.append(WATCHDOG_FLAG)
     out = opts.output.resolve()
     require(not out.exists() and not out.is_relative_to(ROOT) and not re.search(r"\s", str(out)),
             "use a new, private output outside the repository, without spaces")
@@ -187,7 +197,7 @@ def main():
     headers = render_headers(p)
     files = recipe.tracked_library()
     files.update({PREFIX + k: v for k, v in headers.items()})
-    fixtures = sketch_files(opts.display_mode, policy)
+    fixtures = sketch_files(opts.display_mode, policy, opts.trial_watchdog)
     sketch = out / NAME
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     sketch.mkdir()
@@ -213,10 +223,16 @@ def main():
     require(json.loads((out / "inputs.json").read_bytes()) == inputs, "build inputs changed")
     signed_required = audit.REQUIRED + ("esp_ota_get_next_update_partition", "esp_ota_get_partition_description",
                                        "HWCDC::available()", "HWCDC::read()", "HWCDCSerial")
+    functions = dict(audit.FUNCTIONS if policy else audit.DUAL_FUNCTIONS)
+    if opts.trial_watchdog:
+        functions.update({name: name for name in (WATCHDOG_TASK, "esp_restart", "esp_ota_check_rollback_is_possible")})
+    forbidden = () if policy else FORBIDDEN
+    if not opts.trial_watchdog:
+        forbidden += (WATCHDOG_TASK,)
     report = audit.inspect_graph(out, tools, name=NAME + ".ino", flags=flags, headers=profile,
-                                 functions=audit.FUNCTIONS if policy else audit.DUAL_FUNCTIONS,
+                                 functions=functions,
                                  required=tuple(dict.fromkeys(REQUIRED + signed_required)) if policy else REQUIRED,
-                                 forbidden=() if policy else FORBIDDEN)
+                                 forbidden=forbidden)
     target = out / "target"
     image = (target / (NAME + ".ino.bin")).read_bytes()
     require(digest(image) == report["imageSha256"], "image changed after verification")
@@ -234,7 +250,10 @@ def main():
         require(digest((target / "boot_app0.bin").read_bytes()) == BOOT_APP0_SHA, "unknown initial OTA data")
         report.update(otaReceiver="local-serial-signed-wifi", otaConsole="usb-hwcdc", otaMarker=OTA_MARKER,
                       otaSequence=policy[1], otaPublicSha256=digest(policy[0]), otaWindow=True,
-                      autoArm=False, autoRestart=False, installable=False, bootApp0Sha256=BOOT_APP0_SHA)
+                      autoArm=False, autoRestart=False, trialWatchdog=opts.trial_watchdog,
+                      trialWatchdogMs=120000 if opts.trial_watchdog else 0,
+                      restartOnVerifiedRollback=opts.trial_watchdog, installable=False,
+                      bootApp0Sha256=BOOT_APP0_SHA)
     with (out / "verification.json").open("x", encoding="utf-8") as dest:
         json.dump(report, dest, indent=2)
     print("S3 pilot verified locally:", len(image), "bytes, SHA256", report["imageSha256"])
