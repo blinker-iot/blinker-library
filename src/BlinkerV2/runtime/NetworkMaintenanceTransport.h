@@ -84,16 +84,19 @@ private:
   if(!s.negotiated_||s.session_!=r.sessionId||s.transport_!=r.transportId||!s.verifiedAdmin(r))return;
   bbp2::FrameView f;if(!bbp2::parseFrame(b,f)||f.header.flags!=bbp2::FlagAckRequired)return;
   uint8_t response[127]={};size_t n=0;Result result=Result::failure(ErrorCode::AuthenticationRequired);
+  size_t dispatch=ProvisioningModeMaintenance::capacity;
   auto& native=ProvisioningNativeSessions::instance();native.decrypted(uintptr_t(&s),r.sessionId);
   if(!native.withCurrent(r.sessionId,[&](uint32_t generation){
    s.generation_=generation;
-   result=s.maintenance_.receive(r.sessionId,generation,f.body,MutableByteSpan(response+10,117),n);
+   result=s.maintenance_.receive(r.sessionId,generation,f.body,MutableByteSpan(response+10,117),n,&dispatch);
   }))return;
   if(!result){if(result.code()!=ErrorCode::WouldBlock)return;response[10]=1;response[11]=0x80;n=2;}
   bbp2::FrameHeader h;h.kind=uint8_t(bbp2::MessageKind::NetworkMaintenance);h.flags=bbp2::FlagIsResponse;h.sequence=f.header.sequence;h.bodyLength=uint16_t(n);
   if(!bbp2::encodeHeader(h,MutableByteSpan(response,sizeof response)))return;
   SendTarget target;target.kind=SendTargetKind::Session;target.transportId=r.transportId;target.sessionId=r.sessionId;
-  (void)s.wire_.send(ByteView(response,10+n),target); // Unknown enqueue never retries mutation.
+  const uint32_t generation=s.generation_;
+  if(s.wire_.send(ByteView(response,10+n),target) && dispatch<ProvisioningModeMaintenance::capacity)
+   s.maintenance_.directQueued(dispatch,r.sessionId,generation);
  }
  bool verifiedHello_=false;
  uint32_t generation_=0;

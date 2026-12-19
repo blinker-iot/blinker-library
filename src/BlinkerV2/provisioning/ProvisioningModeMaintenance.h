@@ -72,7 +72,9 @@ public:
  // Wire v1: Begin[60], Proof[50], Collect[18]. 1 nonce/mailbox slot, 5s TTL.
  // Begin: 1,1, action(Mutate=1|Query=2),target,epochBE,credentialVersionBE,
  // controllerId16,operationId16,clientNonce16. Collect uses clientNonce.
- Result receive(uint32_t session,uint32_t nativeGeneration,ByteView in,MutableByteSpan out,size_t& n){
+ Result receive(uint32_t session,uint32_t nativeGeneration,ByteView in,MutableByteSpan out,size_t& n,
+                size_t* directIndex=nullptr){
+  if(directIndex)*directIndex=capacity;
   n=0;Lock lock(gate_);if(!lock)return Result::failure(ErrorCode::WouldBlock);
   if(!admit_.load(std::memory_order_acquire)||!open_||!nativeGeneration)return Result::failure(ErrorCode::NotConnected);
   if(!in.data||in.size<2||in.data[0]!=1)return Result::failure(ErrorCode::InvalidEncoding);
@@ -82,7 +84,14 @@ public:
    if(!responseReady_)return Result::failure(ErrorCode::WouldBlock);
    if(out.size<responseSize_)return Result::failure(ErrorCode::BufferTooSmall);
    std::memcpy(out.data,response_,responseSize_);n=responseSize_;
-   if(dispatchIndex_<capacity)entries_[dispatchIndex_].dispatch=true;
+   if(dispatchIndex_<capacity){
+    // Direct still needs to enqueue this specific acceptance. A full TX
+    // queue might drain an unrelated frame without ever sending our reply.
+    if(uint8_t(bearer_)==2){
+     if(!directIndex)return Result::failure(ErrorCode::InvalidArgument);
+     *directIndex=dispatchIndex_;
+    }else entries_[dispatchIndex_].dispatch=true;
+   }
    clearMailbox();return Result::success();
   }
   if(mail_){if(!expired(mailAt_,5000))return Result::failure(ErrorCode::WouldBlock);clearMailbox();}
@@ -133,6 +142,17 @@ public:
  }
 
 private:
+ friend class NetworkMaintenanceTransport;
+ // Ledger slots are never reused. Only a successful Direct enqueue for
+ // the original session can arm its entry. Otherwise poll settles the
+ // cleared mailbox as undelivered, without replaying the mutation.
+ void directQueued(size_t index,uint32_t session,uint32_t nativeGeneration){
+  Lock lock(gate_);
+  if(!lock||!open_||uint8_t(bearer_)!=2||index>=capacity)return;
+  auto& e=entries_[index];
+  if(e.used&&e.state==State::Accepted&&e.session==session&&e.nativeGeneration==nativeGeneration)
+   e.dispatch=true;
+ }
  struct Lock{std::atomic_flag& f;bool held;explicit Lock(std::atomic_flag& x):f(x),held(!x.test_and_set(std::memory_order_acquire)){}~Lock(){if(held)f.clear(std::memory_order_release);}explicit operator bool()const{return held;}};
  struct Entry{bool used=false,dispatch=false;uint8_t target=0;State state=State::Unknown;ErrorCode error=ErrorCode::Ok;uint32_t started=0,session=0,nativeGeneration=0;uint8_t request[60]={},originDigest[32]={},root[16]={};};
  static void rejectUndelivered(Entry& e){

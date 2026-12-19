@@ -1,3 +1,12 @@
+#include <cstdlib>
+// Only this fixture's adapter sees the allocator failure. No linker or
+// global allocator changes are needed to exercise a native Collect failure.
+namespace blinker {
+static bool refuseResponseAllocation=false;
+static void* malloc(std::size_t n){
+ return refuseResponseAllocation ? nullptr : std::malloc(n);
+}
+}
 #define main existing_main
 #include "runner.cpp"
 #undef main
@@ -32,7 +41,22 @@ int main(int argc,char**argv){try{
  auto unauth=request(1,1,1);CHECK(exchange(unauth)==Bytes({1,0x80}));f.poll();CHECK(collect(unauth)[1]==0xff);
  seedRoots();const auto baseline=hw::blobs;const int writes=hw::writes,clears=hw::clears;
  auto q=request(1,1,2);
- if(name=="deadline-native"){
+ if(name=="collect-no-memory"){
+  auto proof=proofFor(f,q);CHECK(exchange(proof)==Bytes({1,0x80}));f.poll();
+  Bytes ticket(18);ticket[0]=1;ticket[1]=3;memcpy(ticket.data()+2,q.data()+44,16);
+  auto ep=hw::endpoints.at("blinker-maint-v1");uint8_t*reply=nullptr;ssize_t n=0;int code=ESP_OK;
+  blinker::refuseResponseAllocation=true;
+  auto& native=ProvisioningNativeSessions::instance();
+  CHECK(native.request([&]{hooks.decrypt((void*)0x1234,activeSession,nullptr,0,nullptr,nullptr);
+   code=ep.first(activeSession,ticket.data(),ticket.size(),&reply,&n,ep.second);}));
+  blinker::refuseResponseAllocation=false;
+  CHECK(code==ESP_ERR_NO_MEM&&!reply&&n==0);
+  f.poll(4);CHECK(hw::starts==1);f.scheme(0);
+  hw::now+=5000;f.poll(2);
+  auto rejected=authenticate(f,request(2,1,2));
+  CHECK(rejected.size()==117&&rejected[2]==5&&rejected[4]==uint8_t(ErrorCode::NotConnected));
+  CHECK(hw::starts==1);
+ }else if(name=="deadline-native"){
   hw::now=600000U;denied(q);f.poll(4);
   CHECK(!hw::manager&&!f.native.hasPendingStop()&&f.product.status().state==ProductLifecycleState::Fault);
  }else if(name=="reused-session"||name=="zero-reused-session"||name=="handshake-retired"||name=="nonce-expired"||name=="cleanup-retired"){

@@ -99,7 +99,8 @@ void check(const std::string& scenario) {
     const bool limited = scenario == "limited";
     if (limited) fixturePermissions = kControllerPermissionObserve | kControllerPermissionControl;
     seed();
-    if (scenario == "preserve") seedOwnedTask();
+    const bool taskOccupiesSlot = scenario == "task-occupied-collect";
+    if (scenario == "preserve" || taskOccupiesSlot) seedOwnedTask();
     if (scenario == "foreign") seedPreservedTask();
     if (scenario == "task-damaged") {
         seedOwnedTask();
@@ -151,7 +152,11 @@ void check(const std::string& scenario) {
     const auto request = requestBody(1, 1, 9);
     CHECK(direct(f, request).empty());
     const bool denied = limited || scenario == "foreign";
-    CHECK(bool(f.hello(features, true) & bbp2::FeatureNetworkMaintenance) == !denied);
+    const uint32_t taskFeatures = bbp2::FeatureTaskManagement | bbp2::FeatureAdminBleTaskDeviceProof |
+                                  bbp2::FeatureAdminBleTaskTypedGrant;
+    auto negotiated = f.hello(features | (taskOccupiesSlot ? taskFeatures : 0U), true);
+    CHECK(bool(negotiated & bbp2::FeatureNetworkMaintenance) == !denied);
+    if (taskOccupiesSlot) CHECK((negotiated & taskFeatures) == taskFeatures);
     if (denied) {
         CHECK(direct(f, request).empty());
         CHECK(hw::starts == 0);
@@ -244,6 +249,58 @@ void check(const std::string& scenario) {
         CHECK(direct(f, fresh) == Bytes({1, 0x80}));
         CHECK(direct(f, collectFor(fresh)).size() == 82);
         CHECK(hw::starts == 0);
+        verify();
+        return;
+    }
+    if (scenario == "occupied-collect" || taskOccupiesSlot) {
+        // Keep a Task challenge or the Proof's Pending response in the TX
+        // slot. Draining either one cannot stand in for Accepted.
+        TaskReadPrepare read;
+        read.requestId[0] = 7;
+        if (taskOccupiesSlot) {
+            CHECK(direct(f, proof) == Bytes({1, 0x80}));
+            uint8_t bytes[kTaskReadPrepareMaxSize];
+            ByteView inner;
+            CHECK(encodeTaskReadPrepare(read, MutableByteSpan(bytes, sizeof bytes), inner));
+            hw::blockSend = true;
+            f.taskRequest(TaskWireOperation::Read, inner);
+            CHECK(hw::packets.empty());
+        } else {
+            hw::blockSend = true;
+            CHECK(direct(f, proof).empty());
+        }
+        CHECK(direct(f, ticket).empty());
+        CHECK(hw::starts == 0 && hw::direct);
+        hw::blockSend = false;
+        f.poll(20);
+        auto sent = f.reply(true, uint8_t(taskOccupiesSlot ? bbp2::MessageKind::TaskManagement :
+                                         bbp2::MessageKind::NetworkMaintenance));
+        if (taskOccupiesSlot) {
+            TaskWireOperation op;
+            ByteView inner;
+            TaskManagementChallenge challenge;
+            CHECK(decodeTaskCarrier(sent.body, op, inner) && op == TaskWireOperation::Challenge);
+            CHECK(decodeTaskManagementChallenge(inner, challenge));
+            CHECK(!memcmp(challenge.requestId, read.requestId, sizeof read.requestId));
+        } else CHECK(sent.body.size == 2 && sent.body.data[1] == 0x80);
+        CHECK(f.decodedFrames.size() == 1);
+        CHECK(hw::starts == 0 && hw::direct);
+        const auto resultFor = [&](const Bytes& query) {
+            CHECK(direct(f, query) == Bytes({1, 0x80}));
+            auto t = collectFor(query);
+            auto queryProof = makeProof(query, direct(f, t));
+            CHECK(direct(f, queryProof) == Bytes({1, 0x80}));
+            auto response = direct(f, t);
+            CHECK(response.size() == 117);
+            return response;
+        };
+        auto rejected = resultFor(requestBody(2, 1, 9));
+        CHECK(rejected[2] == 5 && rejected[4] == uint8_t(ErrorCode::NotConnected));
+        CHECK(resultFor(request)[2] == 5);
+        CHECK(hw::starts == 0 && hw::direct);
+        CHECK(resultFor(requestBody(1, 1, 10))[2] == 1);
+        f.poll(6);
+        CHECK(hw::starts == 1 && hw::manager && !hw::direct);
         verify();
         return;
     }

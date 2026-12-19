@@ -566,19 +566,24 @@ inline esp_err_t Esp32WifiProvAdapter::onMaintenance(uint32_t session,const uint
     auto*self=enterDual(context,false);if(!self)return ESP_ERR_INVALID_STATE;
     struct Exit{Esp32WifiProvAdapter*s;~Exit(){leaveDual(s);}}exit{self};
     if(!self->maintenance_||!self->maintenanceReady())return ESP_ERR_INVALID_STATE;
-    uint8_t response[ProvisioningModeMaintenance::maximumResponse]={};size_t n=0;
+    // Native Collect releases a switch intent while copying the response.
+    // Reserve the caller-owned output first so an allocation failure cannot
+    // switch radios with ESP_ERR_NO_MEM as the only reply.
+    const size_t capacity = size == 18 ? ProvisioningModeMaintenance::maximumResponse : 2U;
+    auto* response = static_cast<uint8_t*>(malloc(capacity));
+    if (!response) return ESP_ERR_NO_MEM;
+    size_t n=0;
     Result r=Result::failure(ErrorCode::AuthenticationRequired);
     const bool observed=ProvisioningNativeSessions::instance().withCurrent(session,[&](uint32_t generation){
-        r=self->maintenance_->receive(session,generation,ByteView(input,size_t(size)),MutableByteSpan(response,sizeof response),n);
+        r=self->maintenance_->receive(session,generation,ByteView(input,size_t(size)),MutableByteSpan(response,capacity),n);
     });
-    if(!observed)return ESP_ERR_INVALID_STATE;
+    if(!observed){free(response);return ESP_ERR_INVALID_STATE;}
     if(!r) {
         // Fixed PENDING poll result; no radio, auth/store or secret access here.
-        if(r.code()!=ErrorCode::WouldBlock)return ESP_FAIL;
+        if(r.code()!=ErrorCode::WouldBlock){free(response);return ESP_FAIL;}
         response[0]=1;response[1]=0x80;n=2;
     }
-    auto*p=static_cast<uint8_t*>(malloc(n));if(!p)return ESP_ERR_NO_MEM;
-    memcpy(p,response,n);*output=p;*written=ssize_t(n);return ESP_OK;
+    *output=response;*written=ssize_t(n);return ESP_OK;
 }
 #endif
 
