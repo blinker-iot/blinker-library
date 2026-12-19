@@ -1,6 +1,5 @@
 """Probe the historical single-factory classic ESP32 profile. No upload or OTA package."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,13 +7,10 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build import CLASSIC_FLAGS, CONFIG, HERE, ROOT, digest, require, stage_library
-from check import verify_elf
+from build import CLASSIC_FLAGS, CONFIG, HERE, ROOT, digest, stage_library
+from check import FACTORY_SIZE, PARTITION_SHA, require, verify_factory
 
 
-PARTITION_SHA = "d1d1203c76d02e33ea0fffff310fd2cf53ae32a9f7ef92bd5346f8d5c983f023"
-TABLE_SHA = "cdc538af47591592c06643319fe1337bc480090cfb3795225b3be4e8cfb049ff"
-FACTORY_SIZE = 0x1E0000
 FQBN = ("esp32:esp32:esp32:CPUFreq=240,FlashMode=dio,FlashFreq=40,FlashSize=2M,"
         "PartitionScheme=custom,PSRAM=disabled,EraseFlash=none")
 
@@ -35,21 +31,6 @@ def compile_command(cli, config, out):
     for prop in properties:
         cmd.extend(["--build-property", prop])
     return cmd + [out / "ClassicDual"]
-
-
-def verify_factory(table, image, elf):
-    require(hashlib.sha256(table).hexdigest() == TABLE_SHA, "unexpected factory partition binary")
-    require(len(image) > 4096 and image[:1] == b"\xe9" and image[2:4] == b"\x02\x10" and
-            image[12:14] == b"\0\0" and image[32:36] == b"\x32\x54\xcd\xab",
-            "expected classic ESP32 2 MiB DIO 40 MHz image")
-    free = FACTORY_SIZE - ((len(image) + 4095) & ~4095)
-    require(free >= 0, "image exceeds factory partition")
-    require(image[23] == 1 and image[-32:] == hashlib.sha256(image[:-32]).digest(),
-            "image digest mismatch")
-    audit = verify_elf(elf)
-    require(image[0xb0:0xd0].hex() == audit["elfSha256"], "ELF digest mismatch")
-    return {**audit, "partitionSha256": TABLE_SHA, "imageBytes": len(image), "sectorFreeBytes": free,
-            "imageSha256": hashlib.sha256(image).hexdigest(), "installable": False, "otaSlots": 0}
 
 
 def main():

@@ -5,11 +5,12 @@ from pathlib import Path
 import struct
 import sys
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from check import capacity
-from build import CLASSIC_FLAGS, check_profile
+from build import CLASSIC_FLAGS, check_profile, factory_config, factory_flags, main
 from factory_probe import compile_command
 
 
@@ -35,6 +36,36 @@ def app(length):
 
 
 class Layout(unittest.TestCase):
+    def test_factory_rejects_mixed_sdk_and_wrong_csv_before_building(self):
+        args = ["build.py", "--sdk", "unused", "--reference", "unused", "--output", "unused",
+                "--factory-csv", str(HERE / "partitions.csv")]
+        for mode, expected in (("app", "requires --mode full"), ("stock", "requires --mode full"),
+                               ("full", "reference 2 MiB factory CSV")):
+            with self.subTest(mode=mode), patch.object(sys, "argv", args + ["--mode", mode]):
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    main()
+
+    def test_factory_idf_changes_only_flash_size_in_private_header(self):
+        firmware = (b"#define CONFIG_BT_NIMBLE_ENABLED 1\n"
+                    b"#define CONFIG_ESPTOOLPY_FLASHSIZE_4MB 1\n"
+                    b'#define CONFIG_ESPTOOLPY_FLASHSIZE "4MB"\n'
+                    b"#define unrelated_4MB 1\n")
+        result = factory_config(firmware)
+        self.assertEqual(result, firmware.replace(b"4MB", b"2MB", 2))
+        for invalid in (firmware + firmware, result, firmware.replace(b"4MB", b"8MB", 1),
+                        firmware + b"#define CONFIG_ESPTOOLPY_FLASHSIZE_8MB 1\n"):
+            with self.assertRaisesRegex(RuntimeError, "4 MiB IDF"):
+                factory_config(invalid)
+
+    def test_factory_idf_requires_one_config_path_for_every_component(self):
+        target, out = Path("sdk"), Path("new")
+        opts = "-Og -Isdk/config -Iexample"
+        self.assertEqual(factory_flags(opts, target, out), "-Og -Inew/config -Iexample")
+        for invalid in ("", opts + " -Isdk/config", opts + " -include elsewhere/sdkconfig.h",
+                        opts + " -DCONFIG_ESPTOOLPY_FLASHSIZE_4MB=1", opts.replace("config", "config2")):
+            with self.assertRaisesRegex(RuntimeError, "config include"):
+                factory_flags(invalid, target, out)
+
     def test_factory_keeps_all_profile_flags_writes_nothing_to_the_board(self):
         args = compile_command(Path("cli"), Path("config"), Path("out"))
         self.assertEqual(args[1], "compile")

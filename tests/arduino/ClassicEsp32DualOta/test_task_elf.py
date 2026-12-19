@@ -72,6 +72,9 @@ class TaskSymbols(unittest.TestCase):
         self.require_paths(REQUIRED, verify_elf, (
             "TaskEngine::runOne", "TaskEngine::persist", "TaskSnapshotStore::load", "TaskSnapshotStore::replace",
             "Esp32NvsAtomicBlobStore::load", "Esp32NvsAtomicBlobStore::replace", "nvs_commit",
+            "TaskCommandAdapter::receive", "TaskCommandAdapter::serviceConfirmation",
+            "verifyTypedTaskManagementGrant", "UpdateClass::end", "esp_ota_get_next_update_partition",
+            "esp_partition_write",
             "SignedReceiver::authorize", "mbedtls_pk_verify", "mbedtls_ecdsa_verify"))
 
     def test_classic_does_not_substitute_radio_or_common_manager_for_dual_handoff(self):
@@ -148,6 +151,10 @@ class TaskSymbols(unittest.TestCase):
                 verify_factory(bad, image, elf)
         result = verify_factory(factory, image, elf)
         self.assertEqual(result["sectorFreeBytes"], 0)
+        self.assertEqual(result["factoryBytes"], FACTORY_SIZE)
+        self.assertEqual(result["freeBytes"], FACTORY_SIZE - len(image))
+        self.assertEqual(result["twoSlotCeilingBytes"], 0xF0000)
+        self.assertEqual(result["twoSlotExcessBytes"], len(image) - 0xF0000)
         self.assertEqual(result["otaSlots"], 0)
         self.assertFalse(result["installable"])
         with self.assertRaisesRegex(RuntimeError, "ELF digest"):

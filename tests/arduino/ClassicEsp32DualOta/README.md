@@ -1,6 +1,7 @@
 # Classic ESP32 dual OTA capacity experiment
 
-Offline test fixture for a **4 MiB classic ESP32**. It uses real Wi-Fi, NimBLE,
+Offline capacity fixture for a **classic ESP32** with a 4 MiB dual-slot
+or 2 MiB single-factory layout. It uses real Wi-Fi, NimBLE,
 the dual provisioning profile, four tasks, a software power property, uptime
 and the signed OTA receiver. It has no board pin map. This fixture does not
 modify the Arduino release, default partition scheme, IDF configuration or any
@@ -61,8 +62,9 @@ The script requires a new output directory. It generates one throwaway P-256
 key in memory and a synthetic target. Only the public test policy goes into
 the image. The test sketch arms one receiver window on first Wi-Fi connection
 to retain that code in the link. A compile guard confines this behavior to
-the experimental build. The host checks the embedded key and signs/verifies
-in memory. Nothing is sent. Hashes differ across runs due to ephemeral keys.
+the experimental build. For the 4 MiB layout the host checks the embedded
+key and signs/verifies in memory. Nothing is sent. Hashes differ across runs
+due to ephemeral keys.
 `profile.json` covers source, compiled count, linked symbols, image size and
 both application slots. `verification.json` records the host signature check.
 Neither receipt verifies a board boot, device signature check, live transfer,
@@ -97,21 +99,79 @@ package for this layout. See `inputs.json`, `compile.log` and `result.json`.
 On the stock classic 3.3.11 SDK the compile failed before linking. Its
 `sdkconfig.h` selects Bluedroid and lacks the IDF NimBLE host requested by
 `Esp32WiFiBLEProduct.h` and `Esp32NimBle.h`. The missing
-`host/ble_gap.h` is consistent with that configuration. There is no measured
-2 MiB image size. A usable dual build would need a matching classic SDK
-with native IDF NimBLE and its provisioning components, then a fresh
-compile against this layout. Defining a preprocessor symbol cannot supply
-the host. The retained 4 MiB builds below have a different target header
-and cannot establish 2 MiB compatibility.
+`host/ble_gap.h` is consistent with that configuration. This stock SDK
+probe produced no image. Defining a preprocessor symbol cannot supply the
+host. Use the independent native IDF build below for the 2 MiB measurement.
 
-The executable check now requires both provisioning transports' start and
-stop functions, the four-task product switch, the maintenance poll and the
-task list page builder. Advertising and common provisioning symbols alone
-do not establish that both paths were linked.
+## Native NimBLE application with the 2 MiB factory layout
+
+Use the retained IDF stage described above. Pass the historical 149-byte
+factory CSV to the IDF runner. This path does not use the stock Arduino
+SDK. If the original CSV is unavailable, these four ASCII lines with CRLF
+terminators reproduce its exact digest. Choose fresh paths for the CSV and
+the output.
+
+```powershell
+$rows = @(
+    '# Name,Type,SubType,Offset,Size,Flags'
+    'nvs,data,nvs,0x9000,0x5000,'
+    'factory,app,factory,0x10000,0x1E0000,'
+    'coredump,data,coredump,0x1F0000,0x10000,'
+)
+if (Test-Path -LiteralPath $csv) { throw 'Use a new CSV path' }
+[IO.File]::WriteAllBytes($csv, [Text.Encoding]::ASCII.GetBytes(($rows -join "`r`n") + "`r`n"))
+```
+
+Run with the verified CSV and a fresh output path.
+
+```powershell
+node "$test/run.cjs" --sdk "$sdk" --reference "$reference" --mode full --factory-csv "$csv" --output "$newOutput"
+python -I -B "$test/check.py" --verify-factory "$newOutput"
+```
+
+The factory option requires `--mode full`. It changes only the two flash
+size definitions in a private copy of the pinned IDF `sdkconfig.h`. Every
+one of the 1,724 compilation commands must select this copy. The native
+NimBLE stack, 29 profile definitions and four-task implementation stay
+enabled. The 2 MiB ESP32 image and its partition binary are generated
+separately by IDF tools. The checker requires the expected SDK header,
+partition CSV and binary digests, DIO 40 MHz image header, appended digest,
+matching ELF and linked functions. Inspect `factory.bin`, `factory.elf`,
+`sizes.log` and `profile.json`. No factory bootloader or signed update
+package is produced. The generated linker scripts and precompiled vendor
+libraries come from the retained reference.
+
+The ELF checks cover BLE and SoftAP provisioning start and stop, the
+four-task product switch, maintenance poll, task list, typed grant
+verification, command dispatch, service confirmation, the signed Wi-Fi
+receiver and the platform's update partition selection, write and finish
+functions. A single-factory layout can contain all those functions and
+still have no OTA destination.
 
 ## Measurements
 
-These images use the same current library identity, source sketch, feature
+### Native NimBLE builds from library source `8a6814ed`
+
+Both builds linked the same sketch and library identity. The checks found
+all 42 required executable functions in each ELF. The 4 MiB build used
+application-only size optimization. The 2 MiB build recompiled the IDF
+components too, so the size difference includes optimization effects.
+
+| Layout | Mode | Image bytes | App region bytes | Free bytes | Free after sector rounding |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 4 MiB optional dual slots, per slot | `app` | 1,539,056 | 1,769,472 | 230,416 | 229,376 |
+| 2 MiB single factory | `full` | 1,417,840 | 1,966,080 | 548,240 | 544,768 |
+
+The 4 MiB build exceeds the original 1,310,720-byte slots by 228,336 bytes.
+The 2 MiB factory build fits the single app. Preserving NVS and the
+coredump region leaves at most 983,040 bytes per equal slot, 434,800 bytes
+short of this image. Even two copies of this app alone exceed the entire
+2 MiB flash. These are application link and capacity results only. Neither
+image is an installation candidate or a live OTA test.
+
+### Earlier 4 MiB comparison
+
+These images use the same historical library identity, source sketch, feature
 definitions and SDK inputs. The host verified all three with disposable keys.
 IDF rejected both 0x140000 slots for every image. The optional table passed
 the IDF size check and the independent two-slot check in every case.

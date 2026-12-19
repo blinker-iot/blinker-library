@@ -23,8 +23,10 @@ if (run.error) throw run.error;
 if (run.status !== 0) process.exit(1);
 // A factory-only board has no OTA destination. Never package its test binary.
 if (factory >= 0) process.exit(0);
-const image = fs.readFileSync(path.join(out, 'ota.bin'));
+const idfFactory = args.some(a => a === '--factory-csv' || a.startsWith('--factory-csv='));
+const image = fs.readFileSync(path.join(out, idfFactory ? 'factory.bin' : 'ota.bin'));
 if (!image.includes(pub)) throw Error('Expected ephemeral test key missing');
+if (idfFactory) process.exit(0);
 const signed = api.sign(options, image, pub, pair.privateKey);
 const verified = api.verify(options, signed, pub);
 const receipt = { ...verified, installable: false, policySpkiFound: true, syntheticSignatureVerified: true,

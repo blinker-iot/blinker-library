@@ -12,7 +12,7 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import arduino_release_profile as release
 sys.path.insert(0, str(HERE))
-from check import verify
+from check import PARTITION_SHA, require, verify, verify_factory_build, verify_linked
 
 PREFIX = "blinker_classic_nimble_reference"
 CONFIG = "src/BlinkerV2/arduino/config/"
@@ -37,11 +37,6 @@ PUBLIC_INPUTS = {
 }
 
 
-def require(ok, label):
-    if not ok:
-        raise RuntimeError(label)
-
-
 def check_profile(opts):
     # The retained Ninja stage uses a single joined -D token per definition.
     definitions = [arg for arg in opts.split() if arg.startswith(("-DBLINKER_", "-UBLINKER_", "BLINKER_"))]
@@ -51,6 +46,26 @@ def check_profile(opts):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def factory_config(header):
+    # The retained IDF target is 4 MiB. Change storage capacity only in a
+    # private copy, shared by every source file in the new application.
+    prefix = b"#define CONFIG_ESPTOOLPY_FLASHSIZE"
+    lines = [line for line in header.splitlines() if line.startswith(prefix)]
+    expected = [prefix + b"_4MB 1", prefix + b' "4MB"']
+    require(lines == expected, "expected the pinned 4 MiB IDF configuration")
+    for line in lines:
+        header = header.replace(line, line.replace(b"4MB", b"2MB"))
+    return header
+
+
+def factory_flags(opts, target, out):
+    old = "-I" + (target / "config").as_posix()
+    require(opts.split().count(old) == 1 and opts.count(old) == 1 and
+            not any(s in opts for s in ("sdkconfig.h", "CONFIG_ESPTOOLPY_FLASHSIZE")),
+            "unexpected IDF config include")
+    return opts.replace(old, "-I" + (out / "config").as_posix())
 
 
 def stage_library(origin, dest):
@@ -79,7 +94,13 @@ def main():
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=["stock", "app", "full"], default="app")
+    parser.add_argument("--factory-csv", type=Path, help="2 MiB single factory, full IDF app rebuild only")
     args = parser.parse_args()
+    factory = args.factory_csv is not None
+    if factory:
+        require(args.mode == "full", "factory requires --mode full")
+        require(digest(args.factory_csv) == PARTITION_SHA, "expected the reference 2 MiB factory CSV")
+    flash_size = "2MB" if factory else "4MB"
     sdk, ref, out = (p.resolve() for p in (args.sdk, args.reference, args.output))
     require(not any(c.isspace() for path in (sdk, ref, out) for c in str(path)),
             "use short paths without spaces")
@@ -102,6 +123,14 @@ def main():
     for p, expected in pins.items():
         require(digest(p) == expected, p.name)
     out.mkdir(parents=True, exist_ok=False)
+    partition_csv = HERE / "partitions.csv"
+    if factory:
+        partition_csv = out / "partitions.csv"
+        partition_csv.write_bytes(args.factory_csv.read_bytes())
+        require(digest(partition_csv) == PARTITION_SHA, "changed factory input")
+        (out / "config").mkdir()
+        header = out / "config/sdkconfig.h"
+        header.write_bytes(factory_config((target / "config/sdkconfig.h").read_bytes()))
     policy = sys.stdin.buffer.read()
     require(b"otaPolicy" in policy and len(policy) < 4096, "use run.cjs")
     (out / "LocalOtaPolicy.h").write_bytes(policy)
@@ -140,6 +169,8 @@ def main():
         if app:
             require(opts.count(old) == 1, "missing library include")
         opts = opts.replace(old, "-I" + (stage / "src").as_posix())
+        if factory:
+            opts = factory_flags(opts, target, out)
         rsp = obj.parent / "flags.rsp"
         rsp.write_text(opts)
         cmd = [cxx if file.suffix == ".cpp" else cc, "@" + rsp.as_posix()]
@@ -192,20 +223,26 @@ def main():
     flags = ninja[idx + 2].split("LINK_FLAGS = ")[1].replace('"', "")
     flags = flags.replace((target / (PREFIX + ".map")).as_posix(), (out / "ota.map").as_posix())
     require((out / "ota.map").as_posix() in flags and flags.count("-Map") == 1, "map")
+    name = "factory" if factory else "ota"
+    image, elf = out / (name + ".bin"), out / (name + ".elf")
     run([cxx, "@" + (target / "toolchain/cxxflags").as_posix(), *flags.split(),
-         "@" + local.as_posix(), "-o", out / "ota.elf"], out / "link.log")
+         "@" + local.as_posix(), "-o", elf], out / "link.log")
     run([py, "-B", components / "esptool_py/esptool/esptool.py", "--chip", "esp32", "elf2image",
-         "--flash_mode", "dio", "--flash_freq", "40m", "--flash_size", "4MB",
+         "--flash_mode", "dio", "--flash_freq", "40m", "--flash_size", flash_size,
          "--elf-sha256-offset", "0xb0", "--min-rev-full", "0", "--max-rev-full", "399",
-         "-o", out / "ota.bin", out / "ota.elf"], out / "image.log")
+         "-o", image, elf], out / "image.log")
     partition = components / "partition_table"
     table = out / "partitions.bin"
     run([py, "-B", partition / "gen_esp32part.py", "--offset", "0x8000", "--flash-size",
-         "4MB", HERE / "partitions.csv", table], out / "partition.log")
+         flash_size, partition_csv, table], out / "partition.log")
     run([py, "-B", partition / "check_sizes.py", "--offset", "0x8000", "partition",
-         "--type", "app", table, out / "ota.bin"], out / "sizes.log")
+         "--type", "app", table, image], out / "sizes.log")
     require(original == {p: digest(p) for p in inputs}, "retained input changed")
-    audit = verify(target, compiler, out)
+    if factory:
+        audit = verify_factory_build(out)
+        audit.update(linkedSymbols=verify_linked(compiler, elf), bootloaderBuilt=False)
+    else:
+        audit = verify(target, compiler, out)
     receipt = {"mode": args.mode, "compiled": len(items), "libraryIdentitySha256": identity,
                "retainedInputsUnchanged": True, "sourceSha256": digest(source), **audit}
     (out / "profile.json").write_text(json.dumps(receipt, indent=2) + "\n")
