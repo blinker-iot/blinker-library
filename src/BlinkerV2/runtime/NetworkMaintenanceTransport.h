@@ -27,6 +27,15 @@ public:
   return other|(verifiedHello_&&ProvisioningNativeSessions::instance().available()?bbp2::FeatureNetworkMaintenance:0U);
  }
  bool adminTaskHandlerInstalled()const override{return wire_.adminTaskHandlerInstalled();}
+ template<class SecureWire>
+ bool exchangePending(const SecureWire& wire)const{
+  AdminBlePeerBinding p;
+  if(!negotiated_ || !peer_ || state()!=TransportState::Online ||
+     !peer_->observe(p) || p.session!=session_ || !current_(owner_,p))return false;
+  // The first ATT fragments arrive before the maintenance mailbox exists.
+  return wire.secureRecordInProgress(session_) ||
+         (generation_ && maintenance_.directExchangePending(session_,generation_));
+ }
  uint32_t sessionPermissions(uint32_t s)const override{return wire_.sessionPermissions(s);}
  uint32_t sessionRevision()const override{return wire_.sessionRevision();}
  Result disconnectSession(uint32_t s)override{return wire_.disconnectSession(s);}

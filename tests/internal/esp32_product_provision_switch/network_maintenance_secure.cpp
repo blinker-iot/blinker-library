@@ -158,8 +158,65 @@ void check(const std::string& scenario) {
         verify();
         return;
     }
+    // Only the next native dial is made slow. A single connect can outlive
+    // both the challenge mailbox and the delivery budget for Accepted.
+    struct ResetHook { ~ResetHook(){hw::onCloudConnect = nullptr;} } resetHook;
+    unsigned calls = 0;
+    auto armSlowDial = [&] {
+        hw::onCloudConnect = [&] { ++calls; hw::now += 5100; };
+        hw::now += 1100;
+        f.poll();
+        CHECK(!calls);
+    };
+    if (scenario == "cloud-idle") {
+        armSlowDial();
+        f.poll();
+        CHECK(calls == 1 && hw::starts == 0);
+        verify();
+        return;
+    }
+    const bool partial = scenario == "cloud-partial";
+    const bool cloudStart = scenario == "cloud-start" || partial;
+    if (cloudStart || scenario == "cloud-limit" || scenario == "cloud-disconnect") armSlowDial();
+    unsigned splits = 0;
+    if (partial) {
+        Esp32NimBleLink::instance->continueAfterFirstFragment = [&] {
+            ++splits;
+            f.poll();
+            CHECK(!calls);
+            return true;
+        };
+    }
     CHECK(direct(f, request) == Bytes({1, 0x80}));
+    if (partial) {
+        Esp32NimBleLink::instance->continueAfterFirstFragment = nullptr;
+        CHECK(splits == 1);
+    }
     const auto ticket = collectFor(request);
+    if (scenario == "cloud-disconnect") {
+        CHECK(!calls);
+        auto& link = *Esp32NimBleLink::instance;
+        CHECK(link.disconnectSession(link.session.sessionId));
+        f.poll(2);
+        CHECK(calls == 1 && hw::starts == 0);
+        verify();
+        return;
+    }
+    if (scenario == "cloud-limit") {
+        // Clearing the mailbox still leaves a live challenge but does not
+        // reset the first deferred dial's 3000 ms maximum.
+        hw::now += 2000;
+        CHECK(direct(f, ticket).size() == 82);
+        hw::now += 999;
+        f.poll(2);
+        CHECK(!calls);
+        ++hw::now;
+        f.poll(2);
+        CHECK(calls == 1 && hw::starts == 0);
+        CHECK(direct(f, ticket).empty());
+        verify();
+        return;
+    }
     auto proof = makeProof(request, direct(f, ticket));
     if (scenario == "replay") {
         auto bad = proof;
@@ -231,7 +288,9 @@ void check(const std::string& scenario) {
         verify();
         return;
     }
-    CHECK(scenario == "handoff" || scenario == "preserve");
+    const bool cloudCollect = scenario == "cloud-collect";
+    CHECK(scenario == "handoff" || scenario == "preserve" || cloudStart || cloudCollect);
+    if (cloudCollect) armSlowDial();
     bool reentered = false;
     hw::onLinkPoll = [&] {
         if (reentered) return;
@@ -246,6 +305,7 @@ void check(const std::string& scenario) {
     hw::advanceTime = true;
     f.poll(6);
     CHECK(!hw::direct && hw::manager && hw::starts == 1 && hw::schemes.back() == 1);
+    CHECK(!calls);
     openSession();
     auto ready = nativeStep(f, requestBody(2, 1, 9));
     CHECK(ready.size() == 117 && ready[2] == 3 && ready[3] == 1);

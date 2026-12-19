@@ -48,6 +48,22 @@ public:
   if(challenge_&&challengeSession_==session&&challengeNative_==nativeGeneration)challenge_=false;
   if(mail_&&session_==session&&native_==nativeGeneration)clearMailbox();}
 
+ // Scheduling hint only. A synchronous cloud connect can consume the 5 s
+ // mailbox/acceptance TTL before the cooperative owner gets its next poll.
+ // Never renew a deadline or dispatch an intent from the connection gate.
+ bool directExchangePending(uint32_t session,uint32_t generation) {
+  Lock lock(gate_);
+  if(!lock || !admit_.load(std::memory_order_acquire) || !open_ || uint8_t(bearer_)!=2 ||
+     !ProvisioningNativeSessions::instance().matches(session,generation))return false;
+  if(mail_ && session_==session && native_==generation && !expired(mailAt_,5000))return true;
+  if(challenge_ && challengeSession_==session && challengeNative_==generation &&
+     !expired(challengeAt_,5000))return true;
+  for(const auto& e:entries_)
+   if(e.used && e.dispatch && e.state==State::Accepted && e.session==session &&
+      e.nativeGeneration==generation && !expired(e.started,5000))return true;
+  return false;
+ }
+
  // Main owner calls only after the old ownership release fence and actual
  // new native START + endpoint registration observation have passed.
  void ready(){Lock lock(gate_);if(!lock||!open_)return;nativeReady_=true;

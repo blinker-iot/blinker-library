@@ -92,6 +92,10 @@ public:
     }
 #if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS
     bool adminExchangePending() const {
+#if BLINKER_DIRECT_MAINTENANCE_ADMIN
+        // Share the same bounded dial delay with task reads and writes.
+        if (networkTransport_ && networkTransport_->exchangePending(transport_)) return true;
+#endif
         return adminTransport_ && adminTransport_->exchangePending();
     }
 #endif
