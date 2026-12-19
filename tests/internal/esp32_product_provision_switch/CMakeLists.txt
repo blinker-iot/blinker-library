@@ -46,6 +46,7 @@ target_link_libraries(network_maintenance PRIVATE maintenance_portable)
 target_include_directories(network_maintenance PRIVATE stubs "${REPO}/tests/host/stubs" "${REPO}/tests/host/support")
 target_compile_definitions(network_maintenance PRIVATE ARDUINO_ARCH_ESP32 BLINKER_PRODUCT_WIFI_BLE=1 BLINKER_ESP32_PROVISIONING_DUAL=1 BLINKER_INTERNAL_ESP32_PROVISIONED_TASKS=1 BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS=1 BLINKER_OFFICIAL_CLOUD_SESSION_TLS=1 BLINKER_OFFICIAL_MQTT_TLS=1 BLINKER_ESP32_NIMBLE_MAX_PACKET_SIZE=256 BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE=1)
 foreach(case roundtrip zero-session zero-reused-session reused-session handshake-retired cleanup-retired queued-retired nonce-expired bad-proof-once control-only query-unknown result-settlement close-during-root-read held-retirement ledger-capacity conflicting-id
+             reopen-ble-challenge reopen-ap-challenge reopen-ap-request reopen-ap-proof reopen-ap-reply reopen-ap-result reopen-ap-live reopen-ap-busy
              interrupted-switch interrupted-same-target end-after-start abandoned-result retired-result retired-challenge held-collect collect-no-memory)
  add_test(NAME actual_network_maintenance_${case} COMMAND network_maintenance ${case})
 endforeach()
@@ -96,7 +97,7 @@ target_compile_definitions(pilot_display PRIVATE $<TARGET_PROPERTY:network_maint
 add_test(NAME actual_pilot_display COMMAND pilot_display panel readings)
 add_test(NAME actual_pilot_periodic COMMAND pilot_migration panel periodic)
 add_test(NAME actual_pilot_display_periodic COMMAND pilot_display panel periodic)
-foreach(case ble softap softap-no-info wifi-only bootstrap-only)
+foreach(case ble softap softap-reconnect softap-no-info wifi-only bootstrap-only)
  add_test(NAME actual_pilot_migration_${case} COMMAND "${CMAKE_COMMAND}"
           "-DPROGRAM=$<TARGET_FILE:pilot_migration>" "-DSCENARIO=${case}"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/pilot_migration.cmake")

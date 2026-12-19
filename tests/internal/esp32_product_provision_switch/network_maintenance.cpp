@@ -99,6 +99,52 @@ int main(int argc,char**argv){try{
   const auto old=authenticate(f,request(2,1,2));
   CHECK(old.size()==117&&old[2]==4&&old[4]==0);
   CHECK(authenticate(f,q)[2]==4);f.poll(3);CHECK(hw::starts==3);
+ }else if(name.find("reopen-")==0){
+  const bool ap=name.find("reopen-ap-")==0;
+  if(ap){
+   CHECK(authenticate(f,q)[2]==1);f.poll(6);f.scheme(1);freshSession();
+  }
+  const uint8_t target=ap?0:1;
+  const int starts=hw::starts;
+  const auto abandoned=request(1,target,3),next=request(1,target,4);
+  if(name=="reopen-ap-busy"){
+   CHECK(exchange(abandoned)==Bytes({1,0x80}));
+   // Poll may overlap a callback before it processes the Begin. Registry
+   // contention cannot prove the authenticated owner has disconnected.
+   auto& sessions=ProvisioningNativeSessions::instance();
+   hooks.decrypt((void*)0x1234,activeSession,nullptr,0,nullptr,nullptr);
+   CHECK(sessions.withCurrent(activeSession,[&](uint32_t){f.poll();}));
+   f.poll();CHECK(collect(abandoned)[1]==0x81);
+  }else if(name=="reopen-ap-request"||name=="reopen-ap-reply"){
+   CHECK(exchange(abandoned)==Bytes({1,0x80}));
+   if(name=="reopen-ap-reply")f.poll(); // challenge reply still waiting for Collect
+  }else{
+   const auto proof=proofFor(f,abandoned);
+   if(name=="reopen-ap-live"){
+    // A different live session cannot displace the original challenge.
+    CHECK(hooks.new_transport_session((void*)0x1234,8)==0);
+    (void)::exchange(next,8);f.poll();
+    CHECK(exchange(proof)==Bytes({1,0x80}));f.poll();CHECK(collect(abandoned)[2]==1);
+    f.poll(6);f.scheme(target);CHECK(hw::starts==starts+1);
+    CHECK(hw::blobs==baseline&&hw::writes==writes&&hw::clears==clears&&hw::overlaps==0);
+    return 0;
+   }
+   if(name=="reopen-ap-proof"||name=="reopen-ap-result"){
+    CHECK(exchange(proof)==Bytes({1,0x80}));
+    if(name=="reopen-ap-result")f.poll(); // accepted but never collected
+   }
+  }
+  // The connection may reuse its numeric ID. Neither opening the new
+  // session nor reading blinker-config guarantees an intervening poll.
+  freshSession();getInfo();
+  CHECK(authenticate(f,next)[2]==1);
+  CHECK(hw::starts==starts);f.poll(6);f.scheme(target);CHECK(hw::starts==starts+1);
+  freshSession();getInfo();
+  auto ready=authenticate(f,request(2,target,4));CHECK(ready.size()==117&&ready[2]==3);
+  auto old=authenticate(f,request(2,target,3));
+  if(name=="reopen-ap-result")CHECK(old.size()==117&&old[2]==5&&old[4]==uint8_t(ErrorCode::NotConnected));
+  else CHECK(old[1]==0xff&&old[2]==uint8_t(ErrorCode::NotFound));
+  CHECK(hw::starts==starts+1);
  }else if(name=="held-collect"||name=="retired-challenge"){
   auto p=proofFor(f,q);
   if(name=="retired-challenge"){

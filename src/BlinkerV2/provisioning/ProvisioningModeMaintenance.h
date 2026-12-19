@@ -48,6 +48,15 @@ public:
   if(challenge_&&challengeSession_==session&&challengeNative_==nativeGeneration)challenge_=false;
   if(mail_&&session_==session&&native_==nativeGeneration)clearMailbox();}
 
+ // WiFiProv can reconnect and send Begin before the next product poll.
+ // Only the registry can prove the former owner retired. A different
+ // requester (or the same numeric session ID) is not that proof.
+ void retireBeforeNativeBegin(uint32_t session){
+  Lock lock(gate_);
+  if(!lock||!open_||!admit_.load(std::memory_order_acquire)||uint8_t(bearer_)==2||(!mail_&&!challenge_))return;
+  if(ProvisioningNativeSessions::instance().currentWitness(session))retireDisconnectedLocked();
+ }
+
  // Scheduling hint only. A synchronous cloud connect can consume the 5 s
  // mailbox/acceptance TTL before the cooperative owner gets its next poll.
  // Never renew a deadline or dispatch an intent from the connection gate.
@@ -111,8 +120,8 @@ public:
   Lock lock(gate_);if(!lock)return;
   if(!admit_.load(std::memory_order_acquire)){open_=false;challenge_=false;clearMailbox();}
   auto& sessions=ProvisioningNativeSessions::instance();
-  if(challenge_&&sessions.retired(challengeSession_,challengeNative_))challenge_=false;
-  if(mail_&&responseReady_&&(expired(mailAt_,5000)||sessions.retired(session_,native_)))clearMailbox();
+  retireDisconnectedLocked();
+  if(mail_&&responseReady_&&expired(mailAt_,5000))clearMailbox();
   for(size_t k=0;k<capacity;++k){auto& e=entries_[k];
    // Collect is the sole dispatch trigger. If the uncollected reply was
    // retired, settle this ID without ever replaying its mutation.
@@ -138,7 +147,9 @@ public:
     break;
    }
   }
-  if(open_ && mail_&&!responseReady_){if(expired(mailAt_,5000))clearMailbox();else if(ProvisioningNativeSessions::instance().matches(session_,native_))process();else clearMailbox();}
+  // A contended session registry proves neither retirement nor admission.
+  // Keep the original ticket and deadline, and process only a live owner.
+  if(open_ && mail_&&!responseReady_){if(expired(mailAt_,5000))clearMailbox();else if(sessions.matches(session_,native_))process();}
  }
 
 private:
@@ -164,6 +175,11 @@ private:
  static void put32(uint8_t*p,uint32_t v){p[0]=uint8_t(v>>24);p[1]=uint8_t(v>>16);p[2]=uint8_t(v>>8);p[3]=uint8_t(v);}
  bool expired(uint32_t start,uint32_t ttl)const{return uint32_t(clock_.monotonicMillis()-start)>=ttl;}
  void retireLocked(){admit_.store(false,std::memory_order_release);open_=false;nativeReady_=false;challenge_=false;clearMailbox();}
+ void retireDisconnectedLocked(){
+  auto& sessions=ProvisioningNativeSessions::instance();
+  if(challenge_&&sessions.retired(challengeSession_,challengeNative_))challenge_=false;
+  if(mail_&&sessions.retired(session_,native_))clearMailbox();
+ }
  void clearMailbox(){mail_=false;responseReady_=false;responseSize_=inputSize_=0;dispatchIndex_=capacity;std::memset(input_,0,sizeof input_);std::memset(response_,0,sizeof response_);}
  bool rootLocator(uint8_t*out){DeviceKey key;DeviceKeyLocator locator;Result r=access_.load(key);if(r)r=deriveDeviceKeyLocator(key,locator);clearDeviceKey(key);if(r)std::memcpy(out,locator.bytes,16);return bool(r);}
  bool credential(const uint8_t*q,ControllerCredential& c){DeviceAccessAdminSelector s;

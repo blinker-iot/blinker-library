@@ -390,13 +390,27 @@ void migrate(const std::string& scenario) {
             return;
         }
         bootstrap();
-        if (scenario == "softap" || scenario == "softap-no-info") {
+        if (scenario == "softap" || scenario == "softap-no-info" || scenario == "softap-reconnect") {
             getInfo(true);
             CHECK(nativeStep(f, requestBody(1, 1, 10))[2] == 1);
             f.poll(6);
             CHECK(hw::schemes == std::vector<int>({0, 1}) && !hw::direct && hw::manager);
             reconnect();
-            if (scenario == "softap") getInfo(true);
+            if (scenario != "softap-no-info") getInfo(true);
+            if (scenario == "softap-reconnect") {
+                // The first route disappears after a status challenge.
+                // Reconnect, read the same identity and query the original
+                // operation, without another switch or any intervening poll.
+                auto query = requestBody(2, 1, 10);
+                CHECK(nativeExchange(query) == Bytes({1, 0x80}));
+                f.poll();
+                CHECK(nativeExchange(collectFor(query)).size() == 82);
+                reconnect();
+                getInfo(true);
+                query[44] ^= 1;
+                CHECK(nativeStep(f, query)[2] == 3);
+                CHECK(hw::schemes == std::vector<int>({0, 1}) && hw::manager && !hw::direct);
+            }
         }
         finishProvisioning(f, scenario != "bootstrap-only");
         CHECK(hw::writes == writes + 1 && !hw::clears);
@@ -455,7 +469,7 @@ void resume(const std::string& scenario) {
         CHECK(hw::direct && !hw::manager && hw::starts == starts);
         CHECK(fresh.native.extension().taskServiceReady() && !hw::blobs.count("bl_v2_tasks"));
     } else {
-        CHECK(scenario == "ble" || scenario == "softap");
+        CHECK(scenario == "ble" || scenario == "softap" || scenario == "softap-reconnect");
         checkRestored();
     }
 }

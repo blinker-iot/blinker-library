@@ -572,6 +572,10 @@ inline esp_err_t Esp32WifiProvAdapter::onMaintenance(uint32_t session,const uint
     const size_t capacity = size == 18 ? ProvisioningModeMaintenance::maximumResponse : 2U;
     auto* response = static_cast<uint8_t*>(malloc(capacity));
     if (!response) return ESP_ERR_NO_MEM;
+    // Reap a closed connection before withCurrent holds the registry lock.
+    // The new request still needs its own live decryption witness below.
+    if(input && size == ssize_t(ProvisioningModeMaintenance::requestSize) && input[0]==1 && input[1]==1)
+        self->maintenance_->retireBeforeNativeBegin(session);
     size_t n=0;
     Result r=Result::failure(ErrorCode::AuthenticationRequired);
     const bool observed=ProvisioningNativeSessions::instance().withCurrent(session,[&](uint32_t generation){
