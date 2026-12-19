@@ -90,6 +90,8 @@ target_link_libraries(pilot_display PRIVATE maintenance_s3)
 target_compile_definitions(pilot_display PRIVATE $<TARGET_PROPERTY:network_maintenance_direct,COMPILE_DEFINITIONS>
  BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE=1)
 add_test(NAME actual_pilot_display COMMAND pilot_display panel readings)
+add_test(NAME actual_pilot_periodic COMMAND pilot_migration panel periodic)
+add_test(NAME actual_pilot_display_periodic COMMAND pilot_display panel periodic)
 foreach(case ble softap softap-no-info wifi-only bootstrap-only)
  add_test(NAME actual_pilot_migration_${case} COMMAND "${CMAKE_COMMAND}"
           "-DPROGRAM=$<TARGET_FILE:pilot_migration>" "-DSCENARIO=${case}"
@@ -101,3 +103,8 @@ foreach(profile secure without_ble_tasks)
   add_test(NAME actual_network_${profile}_${case} COMMAND network_maintenance_${profile} ${case})
  endforeach()
 endforeach()
+
+# Explicit target for the gateway test, never a hardware upload.
+add_executable(pilot_cloud EXCLUDE_FROM_ALL pilot_cloud.cpp)
+target_link_libraries(pilot_cloud PRIVATE maintenance_s3)
+target_compile_definitions(pilot_cloud PRIVATE BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE=1)

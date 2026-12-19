@@ -143,6 +143,31 @@ int main() {
     assert(wrappingTable.firstExpired(3998U) == nullptr);
     assert(wrappingTable.firstExpired(3999U) != nullptr);
 
+    // A frame can arrive from transport.poll() before pollTelemetry() has
+    // removed an expired slot. Even an idempotent Open must not revive it.
+    bbp2::TelemetryControlBody late;
+    late.operation = bbp2::TelemetryControlOperation::Renew;
+    late.streamId = wrapping.streamId;
+    late.streamEpoch = status.streamEpoch;
+    late.leaseMillis = 30000;
+    assert(wrappingTable.apply(late, app, endpoints, 3999U, status).code() == ErrorCode::NotFound);
+    assert(wrappingTable.apply(late, app, endpoints, 4000U, status).code() == ErrorCode::NotFound);
+    late.operation = bbp2::TelemetryControlOperation::Close;
+    late.leaseMillis = 0;
+    assert(wrappingTable.apply(late, app, endpoints, 4000U, status).code() == ErrorCode::NotFound);
+    assert(wrappingTable.apply(wrapping, app, endpoints, 4000U, status).code() == ErrorCode::NotFound);
+    auto* old = wrappingTable.firstExpired(4000U);
+    assert(old && old->expiresAtMillis == 3999U && !wrappingTable.firstDue(4000U));
+    wrappingTable.close(*old);
+    assert(wrappingTable.apply(wrapping, app, endpoints, 4000U, status));
+    assert(status.streamEpoch != late.streamEpoch);
+    late.operation = bbp2::TelemetryControlOperation::Renew;
+    late.streamEpoch = status.streamEpoch;
+    late.leaseMillis = 30000;
+    assert(wrappingTable.apply(late, app, endpoints, 8999U, status));
+    assert(status.status == bbp2::TelemetryStatusCode::Renewed);
+    assert(!wrappingTable.firstExpired(38998U) && wrappingTable.firstExpired(38999U));
+
     bbp2::TelemetryControlBody renew;
     renew.operation = bbp2::TelemetryControlOperation::Renew;
     renew.streamId = 1U;

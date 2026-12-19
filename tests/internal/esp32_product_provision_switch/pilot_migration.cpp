@@ -20,14 +20,21 @@ std::string panelHex(ByteView bytes) {
     return value;
 }
 
+auto panelSchema() {
+    using namespace pilot_panel;
+    return makeDeviceSchema(power, level, count, temperature, preciseValue,
+                            statusText, refresh, uptimeSeconds
+#if defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
+                            , displayMode, displayLine
+#endif
+                            );
+}
+
+#include "pilot_periodic.h"
+
 void checkPanelManifest(bool exportPages = false) {
     using namespace pilot_panel;
-    auto schema = makeDeviceSchema(power, level, count, temperature, preciseValue,
-                                    statusText, refresh, uptimeSeconds
-#if defined(BLINKER_INTERNAL_S3_PILOT_DISPLAY_MODE)
-                                    , displayMode, displayLine
-#endif
-                                    );
+    const auto schema = panelSchema();
     EndpointRegistry registry(schema.endpointTable());
     CHECK(registry.seal());
     uint8_t hash[kSha256Size] = {};
@@ -458,6 +465,10 @@ void resume(const std::string& scenario) {
 int main(int argc, char** argv) {
     try {
         CHECK(argc == 3);
+        if (std::string(argv[1]) == "panel" && std::string(argv[2]) == "periodic") {
+            testPilotPeriodic();
+            return 0;
+        }
         if (std::string(argv[1]) == "panel" && std::string(argv[2]) == "manifest") {
             checkPanelManifest(true);
             return 0;

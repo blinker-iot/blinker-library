@@ -56,6 +56,13 @@ Result TelemetryLeaseTable::apply(
         return Result::failure(ErrorCode::InvalidArgument);
     }
     TelemetryLeaseSlot* lease = find(source, control.streamId);
+    // Transports poll before the expiry sweep. A queued control can therefore
+    // see a slot that is still occupied but no longer valid. Do not let Renew
+    // or an identical Open extend its epoch. Leave the expired slot for the
+    // normal Expired notification and counter, just as when no control arrived.
+    if (lease != nullptr && reached(nowMillis, lease->expiresAtMillis)) {
+        return Result::failure(ErrorCode::NotFound);
+    }
     if (control.operation == bbp2::TelemetryControlOperation::Renew ||
         control.operation == bbp2::TelemetryControlOperation::Close) {
         if (lease == nullptr) return Result::failure(ErrorCode::NotFound);
