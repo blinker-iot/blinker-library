@@ -56,10 +56,15 @@ public:explicit Esp32NvsAtomicBlobStore(Esp32NvsBlobStoreConfig c):key_(c.namesp
 class Esp32MbedTlsCryptoProvider:public DeterministicTestCrypto,public IP256DigestVerifier{
 public:Result verifyDigest(ByteView key,ByteView digest,ByteView signature)override{
  ++native_fixture::signatureCalls;
+#ifdef BLINKER_TEST_VERIFY_TASK_GRANT
+ return verifyLoopbackGrant(key,digest,signature);
+#else
  const bool match=key.size==65&&digest.size==32&&signature.size==64&&
   constantTimeEqual(digest,ByteView(native_fixture::expectedGrantDigest,32));
  if(native_fixture::onVerify)native_fixture::onVerify();
- return match&&!native_fixture::rejectSignature?Result::success():Result::failure(ErrorCode::AuthenticationRequired);}
+ return match&&!native_fixture::rejectSignature?Result::success():Result::failure(ErrorCode::AuthenticationRequired);
+#endif
+}
 };
 class Esp32NimBleLink:public IBleModeLink{
  ble::ModeProfile profile_;BleLinkState state_=BleLinkState::Stopped;

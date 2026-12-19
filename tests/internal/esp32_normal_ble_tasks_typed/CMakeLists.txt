@@ -26,6 +26,12 @@ foreach(mode IN ITEMS typed cloud_v1)
   target_compile_options(typed_product_${mode} PRIVATE /W4 /showIncludes)
  endif()
 endforeach()
+if(WIN32)
+  # Reads synthetic fixture data only. Windows CNG verifies the gateway's
+  # ephemeral P-256 grants, including the key ID checked by the device ring.
+  add_executable(timer_product gateway_product.cpp gateway_verify.cpp)
+  target_link_libraries(timer_product PRIVATE typed_core_typed bcrypt)
+endif()
 foreach(case codec negotiation task-cycle wrong-tag v1-downgrade floor-low floor-equal pending-reply pending-expired root-replaced poll-expired native-disconnect proof-50ms proof-60ms)
  add_test(NAME typed_tx1_${case} COMMAND typed_product_typed ${case})
  set_tests_properties(typed_tx1_${case} PROPERTIES TIMEOUT 15)
