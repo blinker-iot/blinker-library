@@ -22,7 +22,11 @@ REQUIRED = {
         "_ZN7blinker23ControllerGrantVerifier6verifyENS_8ByteViewES1_RKNS_34ControllerGrantVerificationContextENS_15MutableByteSpanERNS_15ControllerGrantE",
     "NetworkMaintenanceTransport::receiveThunk":
         "_ZN7blinker27NetworkMaintenanceTransport12receiveThunkEPvNS_8ByteViewERKNS_9RxContextE",
-    "ProvisioningModeMaintenance::poll": "_ZN7blinker27ProvisioningModeMaintenance4pollEv",
+    # Current poll takes the dispatch callback and pending-TX state. The
+    # archived 4 MiB reference predates both arguments.
+    "ProvisioningModeMaintenance::poll": (
+        "_ZN7blinker27ProvisioningModeMaintenance4pollEPFNS_6ResultEPvNS_21ProvisioningTransportEEb",
+        "_ZN7blinker27ProvisioningModeMaintenance4pollEv"),
     "Esp32WifiBleProduct<4>::switchProvisioning": (
         "_ZN7blinker11integration15official_detail19Esp32WifiBleProductINS1_20Esp32WifiBlePlatform"
         "ENS1_29Esp32ProvisionedTaskExtensionINS1_18DeviceKeyWifiStackIS3_NS1_12ArduinoClockELt361EEE"

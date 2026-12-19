@@ -91,6 +91,17 @@ class TaskSymbols(unittest.TestCase):
                     verify_elf(fixture(partial))
                 self.assertIn(path, str(caught.exception))
 
+    def test_only_precise_historical_and_current_maintenance_signatures_are_accepted(self):
+        names = symbols(REQUIRED)
+        for sig in ("Ev", "EPFNS_6ResultEPvNS_21ProvisioningTransportEEb", "Eb"):
+            with self.subTest(signature=sig):
+                names["ProvisioningModeMaintenance::poll"] = "_ZN7blinker27ProvisioningModeMaintenance4poll" + sig
+                if sig == "Eb":
+                    with self.assertRaisesRegex(ValueError, "Maintenance::poll"):
+                        verify_elf(fixture(names.values()))
+                else:
+                    verify_elf(fixture(names.values()))
+
     def test_classic_image_and_linked_code_must_match(self):
         elf = fixture(symbols(REQUIRED).values())
         image = app(0x150000)
