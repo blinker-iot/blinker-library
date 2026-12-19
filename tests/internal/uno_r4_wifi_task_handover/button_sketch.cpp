@@ -37,6 +37,8 @@ bool sendMessage(Bridge& bridge, const std::vector<uint8_t>& msg, Kind kind = Ki
 }
 }
 
+#include "button_clock.h"
+
 int main(int argc, char** argv) {
     prefs::reset();
     resetDisconnectedRadio();
@@ -48,7 +50,16 @@ int main(int argc, char** argv) {
     Bridge bridge;
     modem.bridge = &bridge;
     buttonLevel = LOW;
-    fixtureFaulted = argc == 2 && !strcmp(argv[1], "rpc-fault");
+    const std::string mode = argc == 2 ? argv[1] : "";
+    fixtureFaulted = mode == "rpc-fault";
+    ClockCase scenario = ClockCase::None;
+    if (mode == "clock") scenario = ClockCase::Online;
+    else if (mode == "holdover") scenario = ClockCase::Holdover;
+    else if (mode == "reconnect") scenario = ClockCase::Reconnect;
+    else if (mode == "late") scenario = ClockCase::Late;
+    else if (mode == "no-time") scenario = ClockCase::NoTime;
+    else CHECK(argc == 1 || fixtureFaulted);
+    WiFiClient::simulateHttp = scenario != ClockCase::None;
     const unsigned before = prefs::state().putCalls;
     setup();
     tick();
@@ -96,6 +107,14 @@ int main(int argc, char** argv) {
         CHECK(Blinker.status().networkReady && ext.taskError() == ErrorCode::Ok);
         bool value = true;
         CHECK(power.current(value) && !value);
+        if (scenario != ClockCase::None) {
+            CHECK(runClock(scenario) == 0);
+            CHECK(ext.taskError() == ErrorCode::Ok);
+            Blinker.end();
+            modem.bridge = nullptr;
+            printf("UNO setup, task carrier and scheduled power verified (%s).\n", mode.c_str());
+            return 0;
+        }
         Blinker.end();
         modem.bridge = nullptr;
         prefs::reboot();

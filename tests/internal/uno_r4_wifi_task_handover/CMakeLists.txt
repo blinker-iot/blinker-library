@@ -75,6 +75,11 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/sketch/UserCredentials.h"
 button_tasks(uno_wifi_button_sketch button_sketch.cpp)
 target_include_directories(uno_wifi_button_sketch PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/sketch")
 add_test(NAME uno_wifi_button_sketch_rpc_fault COMMAND uno_wifi_button_sketch rpc-fault)
+add_test(NAME uno_wifi_button_sketch_clock COMMAND uno_wifi_button_sketch clock)
+add_test(NAME uno_wifi_button_sketch_holdover COMMAND uno_wifi_button_sketch holdover)
+add_test(NAME uno_wifi_button_sketch_late COMMAND uno_wifi_button_sketch late)
+add_test(NAME uno_wifi_button_sketch_reconnect COMMAND uno_wifi_button_sketch reconnect)
+add_test(NAME uno_wifi_button_sketch_no_time COMMAND uno_wifi_button_sketch no-time)
 
 function(reject name)
   set(t uno_reject_${name})
