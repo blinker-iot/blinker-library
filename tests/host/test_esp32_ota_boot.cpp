@@ -129,6 +129,18 @@ void trialCases() {
     }
     if (test("trial-stable")) image = ESP_OTA_IMG_VALID;
     if (test("trial-new")) image = ESP_OTA_IMG_NEW;
+    if (test("trial-staged-no-record")) {
+        // First OTA after an initial OTA_0 installation. The running slot
+        // has no record, but a different slot is already selected.
+        running.subtype = ESP_PARTITION_SUBTYPE_APP_OTA_0;
+        previous.subtype = ESP_PARTITION_SUBTYPE_APP_OTA_0 + 1;
+        stateResult = ESP_ERR_NOT_FOUND;
+        boot = &previous;
+        CHECK(trial.begin(start, 100U) == TrialState::Refused);
+        CHECK(trial.review().phase == BootPhase::DifferentBootSlot);
+        CHECK(trial.review().stateQuery == ESP_ERR_NOT_FOUND && !accepts && !rejects);
+        return;
+    }
     const TrialState initial = trial.begin(start, 100U);
     if (test("trial-stable") || test("trial-new")) {
         CHECK(initial == (test("trial-stable") ? TrialState::NotPending : TrialState::Refused));

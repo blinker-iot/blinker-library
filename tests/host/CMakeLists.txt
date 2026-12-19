@@ -125,6 +125,12 @@ blinker_test(blinker_esp32_ota_boot_tests test_esp32_ota_boot.cpp
     ../arduino/CompileEsp32OtaBoot/BootPolicy.cpp)
 target_compile_definitions(blinker_esp32_ota_boot_tests PRIVATE ARDUINO_ARCH_ESP32=1)
 target_include_directories(blinker_esp32_ota_boot_tests PRIVATE esp32_ota_boot)
+foreach(rollback IN ITEMS 0 1)
+    set(stage_test blinker_esp32_ota_stage_${rollback})
+    blinker_test(${stage_test} test_esp32_ota_stage.cpp)
+    target_compile_definitions(${stage_test} PRIVATE ARDUINO_ARCH_ESP32=1 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=${rollback})
+    target_include_directories(${stage_test} PRIVATE esp32_ota_boot)
+endforeach()
 target_include_directories(blinker_diagnostics_output_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/stubs/diagnostics")
 
@@ -494,7 +500,14 @@ endforeach()
 foreach(arch ESP32 ESP8266)
     add_test(NAME blinker_ota_station_${arch} COMMAND blinker_ota_station_${arch})
 endforeach()
-foreach(boot_case missing missing-metadata single-slot small-metadata factory staged
+foreach(rollback IN ITEMS 0 1)
+    set(stage_test blinker_esp32_ota_stage_${rollback})
+    foreach(stage_case selected reconnect held end-failed unchanged unreadable wrong-size wrong-subtype
+            wrong-address no-record read-error old-valid wrong-policy pending invalid)
+        add_test(NAME ${stage_test}_${stage_case} COMMAND ${stage_test} ${stage_case})
+    endforeach()
+endforeach()
+foreach(boot_case missing missing-metadata single-slot small-metadata factory staged trial-staged-no-record
         capacity-boot-size capacity-boot-subtype capacity-duplicate-slot
         capacity-overlap-before capacity-overlap-after capacity-slot-metadata
         capacity-running-metadata capacity-overflow capacity-past-flash capacity-partial-sector

@@ -157,11 +157,13 @@ BootReview inspectBoot() {
     result.runningSize = running->size;
     result.bootAddress = boot->address;
     result.stateQuery = esp_ota_get_state_partition(running, &result.imageState);
-    if (result.stateQuery != ESP_OK) {
-        result.phase = result.stateQuery == ESP_ERR_NOT_FOUND ? BootPhase::NoRecord : BootPhase::ReadFailed;
+    if (result.stateQuery != ESP_OK && result.stateQuery != ESP_ERR_NOT_FOUND) {
+        result.phase = BootPhase::ReadFailed;
     } else if (running->address != boot->address || running->size != boot->size ||
                running->subtype != boot->subtype) {
         result.phase = BootPhase::DifferentBootSlot;
+    } else if (result.stateQuery == ESP_ERR_NOT_FOUND) {
+        result.phase = BootPhase::NoRecord;
     } else if (result.imageState != ESP_OTA_IMG_PENDING_VERIFY) {
         result.phase = BootPhase::NotPending;
     } else {

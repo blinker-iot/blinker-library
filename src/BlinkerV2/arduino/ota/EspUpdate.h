@@ -6,6 +6,7 @@
 #if defined(ARDUINO_ARCH_ESP32)
 #include "Esp32BootGuard.h"
 #include <Update.h>
+#include <sdkconfig.h>
 #include <esp_ota_ops.h>
 #include <esp_mac.h>
 #include <mbedtls/pk.h>
@@ -32,7 +33,13 @@ public:
     }
 
     uint32_t capacity() const {
-        if (boot_detail::updateHold().load()) return 0;
+        const auto* slot = writableSlot();
+        return slot ? slot->size : 0;
+    }
+
+private:
+    static const esp_partition_t* writableSlot() {
+        if (boot_detail::updateHold().load()) return nullptr;
         const esp_partition_t* running = esp_ota_get_running_partition();
         const esp_partition_t* boot = esp_ota_get_boot_partition();
         const esp_partition_t* slot = esp_ota_get_next_update_partition(nullptr);
@@ -44,22 +51,23 @@ public:
             boot->address != running->address || boot->size != running->size ||
             boot->subtype != running->subtype || !otaSlot(slot) || slot->subtype == running->subtype ||
             overlaps(slot, running) || overlaps(slot, metadata) || overlaps(running, metadata) ||
-            metadata->size / metadata->erase_size < 2) return 0;
+            metadata->size / metadata->erase_size < 2) return nullptr;
         // Boot selection may fall back to the first app on corrupt otadata.
         // No record is normal only for factory or an initial OTA_0 image.
         const bool factory = running->subtype == ESP_PARTITION_SUBTYPE_APP_FACTORY;
-        if (!factory && !otaSlot(running)) return 0;
+        if (!factory && !otaSlot(running)) return nullptr;
         esp_ota_img_states_t state = ESP_OTA_IMG_INVALID;
         const esp_err_t query = factory ? ESP_ERR_NOT_FOUND : esp_ota_get_state_partition(running, &state);
         if (query == ESP_OK)
-            return state == ESP_OTA_IMG_VALID || state == ESP_OTA_IMG_UNDEFINED ? slot->size : 0;
+            return state == ESP_OTA_IMG_VALID || state == ESP_OTA_IMG_UNDEFINED ? slot : nullptr;
         if (query != ESP_ERR_NOT_FOUND || (!factory && running->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_0))
-            return 0;
+            return nullptr;
         return cleanOtaRecords(metadata->erase_size, [metadata](uint32_t at, uint8_t* data, size_t n) {
             return esp_partition_read(metadata, at, data, n) == ESP_OK;
-        }) ? slot->size : 0;
+        }) ? slot : nullptr;
     }
 
+public:
     bool matches(const uint8_t* header) const {
         const uint16_t chip = uint16_t(header[12]) | (uint16_t(header[13]) << 8);
         const unsigned flash = header[3] >> 4;
@@ -110,18 +118,23 @@ public:
 #endif
 
     bool begin(uint32_t length) {
+        if (Update.isRunning()) return false;
 #if defined(ARDUINO_ARCH_ESP32)
         if (!length) return false;
-#endif
-        if (Update.isRunning() || length > capacity()) return false;
-#if defined(ARDUINO_ARCH_ESP8266)
+        const auto* slot = writableSlot();
+        if (!slot || length > slot->size || !Update.begin(length, U_FLASH)) return false;
+        // IDF partition descriptors remain valid for the application lifetime.
+        target_ = slot;
+        return true;
+#else
+        if (length > capacity()) return false;
         if (length < 4128 || (length & 15U) || ESP.getMaxFreeBlockSize() < 5120) return false;
         sketch_.reset(length);
         sleep_ = wifi_get_sleep_type();
-#endif
         if (Update.begin(length, U_FLASH)) return true;
         restore();
         return false;
+#endif
     }
 
     bool write(uint8_t* data, size_t count) {
@@ -132,6 +145,9 @@ public:
     }
 
     void abort() {
+#if defined(ARDUINO_ARCH_ESP32)
+        target_ = nullptr;
+#endif
         if (Update.isRunning()) {
 #if defined(ARDUINO_ARCH_ESP32)
             Update.abort();
@@ -145,13 +161,40 @@ public:
     }
 
     bool commit() {
+#if defined(ARDUINO_ARCH_ESP32)
+        const auto* target = target_;
+        target_ = nullptr;
+        // A terminal call may change otadata even on failure. A new receiver
+        // in this boot must not retry against a transiently readable old slot.
+        if (!target) return false;
+        if (boot_detail::updateHold().exchange(true)) {
+            abort();
+            return false;
+        }
+        if (!Update.end(false)) return false;
+        const auto* boot = esp_ota_get_boot_partition();
+        if (!boot || boot->type != target->type || boot->subtype != target->subtype ||
+            boot->address != target->address || boot->size != target->size) return false;
+        // Invalid otadata can also select OTA_0 by default. Require a
+        // recorded state consistent with this build's first-boot policy.
+        esp_ota_img_states_t state = ESP_OTA_IMG_INVALID;
+        if (esp_ota_get_state_partition(target, &state) != ESP_OK) return false;
+#if defined(CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE) && CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+        return state == ESP_OTA_IMG_NEW;
+#else
+        return state == ESP_OTA_IMG_UNDEFINED;
+#endif
+#else
         const bool ok = Update.end(false);
         restore();
         return ok;
+#endif
     }
 
 private:
 #if defined(ARDUINO_ARCH_ESP32)
+    const esp_partition_t* target_ = nullptr;
+
     static bool otaSlot(const esp_partition_t* part) {
         return part->type == ESP_PARTITION_TYPE_APP &&
             part->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_MIN &&
