@@ -24,6 +24,12 @@ public:
      // This hint never extends reassembly, grant or connect deadlines.
      if (secureWire_->secureRecordInProgress(source_.session)) return true;
      const uint32_t age = clock_.monotonicMillis() - receivedAt_;
+#if defined(BLINKER_ENABLE_TASK_LIST) && BLINKER_ENABLE_TASK_LIST
+        // The next page is a new challenge. Cover only the unused part of
+        // this Commit's reply budget. ConnectionStartGate still caps the
+        // entire run of exchanges from the first deferred dial.
+        if (betweenPages_ && age < budget_) return true;
+#endif
      return (busy() && age < budget_) ||
             (age < ConnectionStartGate::maxDelayMillis && adapter_.pending(source_));
  }
@@ -72,7 +78,20 @@ public:
         adapter_.poll();
         if (leaseFailed_) { adapter_.disconnect(source_); clear(); return; }
         if (!current()) { resetConnection(); return; }
-        if (stage_ == Drain) { if (!hasReplyLeases()) clear(); return; }
+        if (stage_ == Drain) {
+            if (!hasReplyLeases()) {
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS && defined(BLINKER_ENABLE_TASK_LIST) && BLINKER_ENABLE_TASK_LIST
+                // Only a successfully drained result/proof pair qualifies.
+                betweenPages_ = resultSize_ != 0U && adapter_.moreAdminReads_;
+#endif
+                clear();
+            }
+            return;
+        }
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS && defined(BLINKER_ENABLE_TASK_LIST) && BLINKER_ENABLE_TASK_LIST
+        if (betweenPages_ && static_cast<uint32_t>(clock_.monotonicMillis() - receivedAt_) >= budget_)
+            betweenPages_ = false;
+#endif
 
 
         if (stage_ == Empty) return;
@@ -222,7 +241,12 @@ private:
 secureZero(MutableByteSpan(pair_,sizeof(pair_)));resultSize_=0;
 #endif
 size_=0;}}
- void resetConnection(){adapter_.disconnect(source_);negotiated_=false;proofNegotiated_=false;clear();}
+    void resetConnection(){
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS && defined(BLINKER_ENABLE_TASK_LIST) && BLINKER_ENABLE_TASK_LIST
+        betweenPages_ = false;
+#endif
+        adapter_.disconnect(source_);negotiated_=false;proofNegotiated_=false;clear();
+    }
  static TaskWireFailure wireError(ErrorCode c){return c==ErrorCode::WouldBlock?TaskWireFailure::Busy:TaskWireFailure::Unauthorized;}
  static void connectedThunk(void* c,const RxContext& r){auto& s=*static_cast<AdminBleTaskTransport*>(c);s.resetConnection();if(s.connected_)s.connected_(s.sessionContext_,r);}
  static void disconnectedThunk(void* c,const RxContext& r){auto& s=*static_cast<AdminBleTaskTransport*>(c);s.resetConnection();if(s.disconnected_)s.disconnected_(s.sessionContext_,r);}
@@ -255,6 +279,9 @@ public:
 
         memcpy(workspace_.data + 10U, frame.body.data, frame.body.size);
         size_ = static_cast<uint16_t>(frame.body.size); sequence_ = frame.header.sequence;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS && defined(BLINKER_ENABLE_TASK_LIST) && BLINKER_ENABLE_TASK_LIST
+        betweenPages_ = false;
+#endif
         budget_=1000U; receivedAt_ = clock_.monotonicMillis(); rootGeneration_ = adapter_.rootGeneration(); stage_ = Request;
     }
 private:
@@ -267,6 +294,9 @@ private:
  uint8_t pair_[335]={};uint16_t resultSize_=0;
 #endif
  bool proofNegotiated_=false;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS && defined(BLINKER_ENABLE_TASK_LIST) && BLINKER_ENABLE_TASK_LIST
+    bool betweenPages_ = false;
+#endif
  bool enabled_,started_=false,negotiated_=false,polling_=false,processing_=false;ErrorCode error_=ErrorCode::Ok;
 };
 }

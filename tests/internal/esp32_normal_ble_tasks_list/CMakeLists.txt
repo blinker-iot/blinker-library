@@ -30,6 +30,7 @@ if(MSVC)
  target_compile_options(list_product_typed PRIVATE /W4 /showIncludes)
 endif()
 foreach(case IN ITEMS empty multipage stale-revision cloud-compact cloud-multipage
+ snapshot-empty snapshot-compact snapshot-pages snapshot-disconnect snapshot-limit snapshot-error snapshot-metadata
  cloud-during-commit cloud-during-write abandoned-prepare disconnected-prepare bounded-dial
  partial-read partial-create partial-timeout partial-disconnect partial-guest partial-plain partial-limit)
  add_test(NAME list_tx1_${case} COMMAND list_product_typed ${case})

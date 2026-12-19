@@ -285,6 +285,15 @@ static void cloudDuringCommit(bool write) {
     f.poll(); // Schedule PhaseConnect. The next poll receives Commit.
     CHECK(!calls);
     auto response = f.commitTyped(c, write ? TaskGrantOperationTag::Create : TaskGrantOperationTag::Catalog);
+ if (!write) {
+  // A Catalog alone is indistinguishable from the start of a snapshot.
+  // Never hold a lone Catalog beyond the existing Commit reply budget.
+  CHECK(!calls);
+  hw::now += 999;
+  f.poll(2);
+  CHECK(!calls);
+  ++hw::now;
+ }
     f.poll(2);
     hw::onCloudConnect = nullptr;
     CHECK(calls == 1 && framesAtDial == 2 && f.verifiedMacPairs == 1);
@@ -295,6 +304,125 @@ static void cloudDuringCommit(bool write) {
     } else {
         CHECK(response.kind == TaskManagementResultKind::Catalog && hw::blobs == before);
     }
+}
+
+// A phone snapshot needs Catalog, optional Target reads, and at least one
+// List page. A dial between any two verified replies can lose the entire
+// operation even when no individual frame is interrupted.
+static void cloudDuringSnapshot(const std::string& name) {
+ const bool empty = name == "snapshot-empty";
+ const bool compact = name == "snapshot-compact";
+ const auto seeded = seedSnapshot(!empty, compact);
+ ListFixture f;
+ f.negotiate();
+ const auto before = hw::blobs;
+ const auto writes = hw::writes;
+ TaskReadPrepare header;
+ header.catalog = true;
+ auto first = f.readPrepare(header);
+ const uint32_t began = hw::now;
+ unsigned calls = 0, framesAtDial = 0;
+ uint32_t elapsedAtDial = 0;
+ struct ResetHook { ~ResetHook() { hw::onCloudConnect = nullptr; } } resetHook;
+ hw::onCloudConnect = [&] {
+  ++calls;
+  elapsedAtDial = hw::now - began;
+  for (const auto& p : hw::packets) {
+   ble::FragmentView fragment;
+   CHECK(ble::parseFragment(ByteView(p.data(), p.size()), fragment));
+   if (fragment.header.flags & ble::FragmentFlagEnd) ++framesAtDial;
+  }
+  hw::now += 3100;
+  std::cerr << "blocking dial: prior pairs=" << f.verifiedMacPairs << " elapsed after dial=" << hw::now - began << "\n";
+ };
+ hw::now += 1100;
+ f.poll(); // HTTP retry due; no automatic clock advancement in the fixture.
+ CHECK(!calls);
+ const auto catalog = f.commitTyped(first, TaskGrantOperationTag::Catalog);
+ CHECK(catalog.kind == TaskManagementResultKind::Catalog && catalog.count == seeded.records.size());
+ CHECK(hw::now - began < 3000 && !calls);
+ if (name == "snapshot-disconnect") {
+  CHECK(Esp32NimBleLink::instance->disconnectSession(91));
+  f.poll(2);
+  CHECK(calls == 1 && elapsedAtDial == 1100);
+  return;
+ }
+ if (name == "snapshot-limit") {
+  // More successful Catalog exchanges may fill gaps but never move the
+  // original dial deadline. readPrepare advances this clock by 300 ms.
+  for (unsigned i=0; i<9; ++i) {
+   const auto repeated = f.commitTyped(f.readPrepare(header), TaskGrantOperationTag::Catalog);
+   CHECK(!calls && repeated.kind == TaskManagementResultKind::Catalog);
+  }
+  hw::now += 299;
+  f.poll(2);
+  CHECK(!calls);
+  ++hw::now;
+  f.poll(2);
+  CHECK(calls == 1 && elapsedAtDial == 1100 + 3000);
+  return;
+ }
+ if (name == "snapshot-error") {
+  TaskReadPrepare target;
+  target.catalog = true;
+  target.index = 0;
+  memcpy(target.catalogFingerprint, catalog.catalog.fingerprint, 32);
+  target.catalogFingerprint[0] ^= 1;
+  const auto grant = f.typedGrant(f.readPrepare(target), TaskGrantOperationTag::Target);
+  CHECK(!calls);
+  f.taskRequest(TaskWireOperation::Commit, ByteView(grant.data(), grant.size()));
+  CHECK(!f.hasTaskReply() && calls == 1 && elapsedAtDial == 1400 && hw::blobs == before);
+  return;
+ }
+ if (name == "snapshot-metadata") {
+  TaskReadPrepare meta;
+  const auto result = f.commitTyped(f.readPrepare(meta), TaskGrantOperationTag::Metadata);
+  CHECK(result.kind == TaskManagementResultKind::Metadata);
+  CHECK(calls == 1 && elapsedAtDial == 1400 && framesAtDial == 2);
+  return;
+ }
+ if (!compact) {
+  TaskReadPrepare target;
+  target.catalog = true;
+  target.index = 0;
+  memcpy(target.catalogFingerprint, catalog.catalog.fingerprint, 32);
+  const auto item = f.commitTyped(f.readPrepare(target), TaskGrantOperationTag::Target);
+  CHECK(item.kind == TaskManagementResultKind::Target && item.index == 0);
+  CHECK(hw::now - began < 3000 && !calls);
+ }
+ uint8_t snapshot[16] = {};
+ size_t offset = 0, pages = 0;
+ do {
+  TaskReadPrepare page;
+  page.list = true;
+  page.index = static_cast<uint32_t>(offset);
+  if (offset) {
+   page.expectedRevision = catalog.tableRevision;
+   memcpy(page.snapshotId, snapshot, sizeof(snapshot));
+  }
+  const auto challenge = f.readPrepare(page);
+  CHECK(!calls);
+  const auto result = f.commitTyped(challenge, TaskGrantOperationTag::List);
+  CHECK(result.kind == TaskManagementResultKind::List && result.list.offset == offset);
+  if (!offset) memcpy(snapshot, challenge.nonce, sizeof(snapshot));
+  CHECK(constantTimeEqual(ByteView(result.list.snapshotId,16), ByteView(snapshot,16)));
+  cbor::Reader reader(ByteView(result.list.records, result.list.recordsLength));
+  size_t rows = 0;
+  CHECK(reader.readArraySize(rows) && (rows || empty) && rows <= seeded.records.size() - offset);
+  for (size_t i = 0; i < rows; ++i) {
+   TaskSnapshotRecord item;
+   CHECK(taskListRecordAt(result.list, i, item) && exactRecord(item, seeded.records[offset + i]));
+  }
+  offset += rows;
+  ++pages;
+  if (offset < seeded.records.size()) CHECK(hw::now - began < 3000 && !calls);
+ } while (offset < seeded.records.size());
+ CHECK((empty || compact) ? pages == 1 : pages > 1);
+ // Once the final pair has left TX1, the synchronous dial can start at once.
+ f.poll(2);
+ CHECK(calls == 1 && framesAtDial == 2 && elapsedAtDial < 3000);
+ CHECK(hw::writes == writes && hw::blobs == before && f.verifiedMacPairs == pages + (compact ? 1 : 2));
+ std::cout << name << " pages=" << pages << " releasedAt=" << elapsedAtDial << "\n";
 }
 
 // A GATT write can complete in a later product poll. While only the first
@@ -345,6 +473,10 @@ static void cloudDuringFirstFragment(const std::string& name) {
         CHECK(result.kind == (write ? TaskManagementResultKind::Mutation : TaskManagementResultKind::Catalog));
         CHECK(f.verifiedMacPairs == 1 && hw::signatureCalls == signatures + 1);
         CHECK(hw::writes == writes + (write ? 1U : 0U));
+  if (!write) {
+   CHECK(!calls);
+   hw::now += 1000; // No following snapshot page.
+  }
     } else {
         if (plain) f.sendHello(bbp2::FeatureAuthentication, false);
         else {
@@ -489,6 +621,7 @@ static void boundedDial() {
 
 int main(int argc,char** argv){try{
  CHECK(argc==2);const std::string selected=argv[1];
+ if (selected.rfind("snapshot-",0)==0) { cloudDuringSnapshot(selected); return 0; }
  if (selected.rfind("partial-", 0) == 0) { cloudDuringFirstFragment(selected); return 0; }
  if (selected=="abandoned-prepare" || selected=="disconnected-prepare") {
   abandonedPrepare(selected=="disconnected-prepare");

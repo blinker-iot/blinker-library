@@ -63,6 +63,10 @@ private:
     TaskCommandSource source_;
     uint64_t channel_;
     bool active_, started_, busy_;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS && defined(BLINKER_ENABLE_TASK_LIST) && BLINKER_ENABLE_TASK_LIST
+    // Private scheduling hint from the last verified Commit, never a grant.
+    bool moreAdminReads_ = false;
+#endif
     TaskCommandAdapter(const TaskCommandAdapter&);
     TaskCommandAdapter& operator=(const TaskCommandAdapter&);
 };

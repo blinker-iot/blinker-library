@@ -104,6 +104,15 @@ Result TaskCommandAdapter::receiveAdminCommitWithDeviceProof(const TaskCommandSo
  if(r) r=TaskCombinedReceipt::encode(instance_,roots_,context,value,binding,output,response,proofOut,proof);
  if(r && (!active_ || !started_ || !sameSource(source) || generation!=authority_.generation())) r=Result::failure(ErrorCode::AuthenticationRequired);
  cancel();
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_TYPED_GRANTS && defined(BLINKER_ENABLE_TASK_LIST) && BLINKER_ENABLE_TASK_LIST
+    // A snapshot reads the directory, optionally its targets, then List
+    // until all rows have arrived. buildTaskListPage writes a one-byte
+    // CBOR array header, as checked by TaskManagementSession::listPage.
+    moreAdminReads_ = r && (value.kind == TaskManagementResultKind::Catalog ||
+        value.kind == TaskManagementResultKind::Target ||
+        (value.kind == TaskManagementResultKind::List && value.list.recordsLength &&
+         value.list.offset + (value.list.records[0] & 0x1FU) < value.count));
+#endif
  if(!r) { secureZero(output); secureZero(proofOut); response=ByteView(); proof=ByteView(); }
  return r;
 #endif
