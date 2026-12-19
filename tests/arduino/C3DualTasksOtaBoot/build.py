@@ -1,10 +1,11 @@
-"""Offline link comparison using the retained C3 application build, never a board."""
+"""Offline link comparison using a retained C3 runtime, never a board."""
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 import subprocess as sp
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +14,15 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 SLOT = 0x1a0000
 LIMIT = 0x198000
+RUNTIME_PROFILE = {
+    "Esp32ServerKeys.h": "88aad35c433f9fd9ec33d71cf41ce04ffbf5162f4105e9a3196c4e0ad767577f",
+    "OfficialConfig.h": "9b9a33b749ef9f9f5f26143b9485e1749efa835e5dbb7bc4f9285e102db59063",
+    "PortableServerKeys.h": "d7a5950dac9211a28b6297b5edb6b37cbd626123b8fcdea0974266973483a4e5",
+}
+UPDATE_FILES = {
+    "Updater.cpp": "646f996842a1cbd3bc6c75d8e90ae546bebba2285db4316fca28de4ca2d8f497",
+    "Updater_Signing.cpp": "26852ef86905740f5d3845bed02dd99c678ad409a6e169d3103ee81640aedd79",
+}
 
 
 def require(value, reason):
@@ -96,15 +106,7 @@ def compile_library(work, library, compiler_args, archiver):
     return archive
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    for name in ("sdk", "runtime", "stage", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--current", action="store_true",
-                        help="rebuild all Blinker units from the clean current Git tree")
-    args = parser.parse_args()
-    esp, target, stage, out = (p.resolve() for p in (args.sdk, args.runtime, args.stage, args.output))
-    require(out.is_relative_to(ROOT / "build") and not out.exists(), "use a fresh library build path")
+def retained_stage(stage, current):
     original = stage / "first-ota/work"
     library = stage / "app/lib/src"
     previous = load(original / "verified.json")
@@ -119,13 +121,65 @@ def main():
     require(digest(original / "COM13_power.cpp") == previous["productSourceSha256"] ==
             "6034b286abf31d3f9066dae738ad24a5a71808c29e845220f6aecdffdca6e382",
             "original sketch")
-    require(digest(target / "C3TypedRuntime.ino.partitions.bin") ==
-            "e1d0c2c121b9bb6218fd8bf1ded42271d1af87ba586e583faf1b3bc75c46faa7", "layout")
+    if current:
+        require(digest(original / "units.json") ==
+                "ccf19b8818cb5e1e2f1de84b3c6d1d5c80115e00c842eb58231d92d078a49477", "reference units")
+        require(digest(original / "verified.json") ==
+                "a5e86ecd58f03c4a8b73a1cf1ab4f776f48ea62d125ecb6a812274ac908d8dfc", "reference profile")
+    return original, library, previous, units
+
+
+def layout(path):
+    data = path.read_bytes()
+    checksum = hashlib.sha256(data).hexdigest()
+    require(checksum == "e1d0c2c121b9bb6218fd8bf1ded42271d1af87ba586e583faf1b3bc75c46faa7", "layout")
+    entries = {}
+    for pos in range(0, len(data), 32):
+        magic, kind, subtype, start, size, label, flags = struct.unpack_from("<HBBII16sI", data, pos)
+        if magic != 0x50aa:
+            break
+        entries[label.rstrip(b"\0").decode()] = [kind, subtype, start, size, flags]
+    require(entries.get("otadata") == [1, 0, 0xe000, 0x2000, 0] and
+            entries.get("app0") == [0, 16, 0x10000, SLOT, 0] and
+            entries.get("app1") == [0, 17, 0x10000 + SLOT, SLOT, 0], "dual OTA layout")
+    return {"sha256": checksum, "entries": entries}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    for name in ("sdk", "runtime", "output"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--stage", type=Path, help="retained C3 business build, optional with --current")
+    parser.add_argument("--scratch-root", type=Path, help="existing dedicated parent of a fresh output")
+    parser.add_argument("--current", action="store_true",
+                        help="rebuild all Blinker units from the clean current Git tree")
+    args = parser.parse_args()
+    esp, target, out = (p.resolve() for p in (args.sdk, args.runtime, args.output))
+    if args.scratch_root:
+        root = args.scratch_root.resolve(strict=True)
+        require(root.is_dir() and root != root.parent and out.parent == root, "scratch output")
+    else:
+        require(out.is_relative_to(ROOT / "build"), "library build path")
+    require(not out.exists(), "use a fresh output")
+    if args.stage:
+        original, library, previous, units = retained_stage(args.stage.resolve(), args.current)
+    else:
+        require(args.current, "omit --stage only with --current")
+        require(digest(target / "compile_commands.json") ==
+                "99b36d2ce68688cd1266f9d3f072df05d9a4cb7344623feaf0b8a0a4376c7da6" and
+                digest(target / "C3TypedRuntime.ino.map") ==
+                "b9093b9377036cbc05c8f1d165090618c86832a00bed57eacaf7d9f5c7a58c48", "runtime recipe")
+        library = target.parent / "library/src"
+        original = out / "current"
+        previous = {"source": "C3TypedRuntime-7ddf91b9", "profileSha256": RUNTIME_PROFILE, "symbols": ()}
+        units = {"libraryUnits": 17, "profileSha256": RUNTIME_PROFILE, "updateSources": UPDATE_FILES}
+    partitions = layout(target / "C3TypedRuntime.ino.partitions.bin")
     sdk = esp / "hardware/esp32/3.3.11"
     ld = esp / "tools/esp32c3-libs/3.3.11"
     flags = (ld / "flags/ld_flags").read_text()
-    require(flags.split().count("-fno-lto") == 1 and
-            flags.replace("-fno-lto", "") == (original / "ld_flags").read_text(), "link flags")
+    require(flags.split().count("-fno-lto") == 1, "link flags")
+    if args.stage:
+        require(flags.replace("-fno-lto", "") == (original / "ld_flags").read_text(), "retained flags")
     tool = lambda name: esp / ("tools/esp-rv32/2601/bin/riscv32-esp-elf-" + name + ".exe")
     gcc = tool("g++")
     require(capture(gcc, "-dumpfullversion").strip() == "14.2.0", "compiler")
@@ -141,10 +195,18 @@ def main():
                if line.startswith("LOAD ")][:21]
     objects[2] = original / "business-lto.a"
     update = [original / (n + ".o") for n in ("Updater.cpp", "Updater_Signing.cpp")]
-    require(digest(objects[2]) == units["archive"] and [digest(p) for p in update] == units["update"],
-            "retained library and updater")
-    for p in objects[1:2] + objects[3:]:
-        require(p.is_relative_to(target) and digest(p) == previous["sdkInputs"][p.name], p.name)
+    platform = objects[1:2] + objects[3:]
+    if args.stage:
+        require(digest(objects[2]) == units["archive"] and [digest(p) for p in update] == units["update"],
+                "retained library and updater")
+        for p in platform:
+            require(p.is_relative_to(target) and digest(p) == previous["sdkInputs"][p.name], p.name)
+    else:
+        require(all(p.resolve().is_relative_to(target) for p in platform), "external runtime object")
+        inputs = [(p.name, digest(p)) for p in platform]
+        require(hashlib.sha256(json.dumps(inputs).encode()).hexdigest() ==
+                "d107b706ee1c69145dca1b408d423901c6614c5807a57ec5407166f25e522ae5", "runtime objects")
+        units["sdkInputs"] = dict(inputs)
 
     # Use the same new, unissued test public key for both builds. The Node
     # process exits without exporting a private key or signing anything.
@@ -154,6 +216,7 @@ def main():
       process.stdout.write(require('./tools/signed-ota.cjs').policy({marker:'LABC3B01',sequence:'12'},pub));
     """], cwd=ROOT)
     out.mkdir(parents=True, exist_ok=False)
+    os.environ.update({"TMP": str(out), "TEMP": str(out)})
 
     def flags_for(local):
         compile_args = argv[:66]
@@ -166,16 +229,22 @@ def main():
         return compile_args
 
     if args.current:
-        require(digest(original / "units.json") ==
-                "ccf19b8818cb5e1e2f1de84b3c6d1d5c80115e00c842eb58231d92d078a49477", "reference units")
-        require(digest(original / "verified.json") ==
-                "a5e86ecd58f03c4a8b73a1cf1ab4f776f48ea62d125ecb6a812274ac908d8dfc", "reference profile")
         rebuild = out / "current"
         revision, identity = stage_source(library / "BlinkerV2/arduino/config", rebuild, previous["profileSha256"])
         library = rebuild / "src"
+        if not args.stage:
+            (rebuild / "ld_flags").write_text(flags.replace("-fno-lto", ""))
+            for obj in update:
+                source = sdk / "libraries/Update/src" / obj.stem
+                require(digest(source) == UPDATE_FILES[source.name], source.name)
+                with obj.with_suffix(".log").open("xb") as log:
+                    sp.run([*flags_for(rebuild), source, "-o", obj], cwd=rebuild, stdout=log,
+                           stderr=sp.STDOUT, check=True)
+            units["update"] = [digest(p) for p in update]
         objects[2] = compile_library(rebuild, library, flags_for(rebuild), tool("gcc-ar"))
         units = {**units, "id": revision, "libraryIdentity": identity, "archive": digest(objects[2]),
-                 "sourceManifest": digest(rebuild / "sources.json"), "reference": previous["source"]}
+                 "sourceManifest": digest(rebuild / "sources.json"), "reference": previous["source"],
+                 "buildScript": digest(HERE / "build.py"), "policy": hashlib.sha256(policy).hexdigest()}
 
     def build(kind):
         work = out / kind
@@ -190,7 +259,9 @@ def main():
 
         (work / "LocalOtaPolicy.h").write_bytes(policy)
         compile_args = flags_for(work)
-        sources = [original / "COM13_power.cpp"]
+        sources = [original / "COM13_power.cpp"] if args.stage else [HERE / "main.cpp"]
+        if not args.stage and not trial:
+            compile_args += ["-DBLINKER_C3_TRIAL_COMPILE_ONLY=1", "-DBLINKER_C3_ORDINARY_BOOT=1"]
         if trial:
             # Select the new hook explicitly. Keep the existing product library,
             # TLS config, core, wrapping and non-sketch LTO inputs unchanged.
@@ -232,39 +303,106 @@ def main():
         run("image", [esptool, "--chip", "esp32c3", "elf2image", "--flash-mode", "dio", "--flash-freq",
                       "40m", "--flash-size", "4MB", "--elf-sha256-offset", "0xb0", "-o", image, elf])
         run("info", [esptool, "--chip", "esp32c3", "image-info", image])
-        return verify(work, tool, previous, trial, library if args.current else None)
+        result = verify(work, tool, previous, trial, library if args.current else None)
+        result["sketchSources"] = {p.name: digest(work / p.name) for p in sources}
+        return result
 
     with ThreadPoolExecutor(2) as pool:
         baseline, trial = pool.map(build, ["baseline", "trial"])
     summary = {"installable": False, "signed": False, "boardTested": False, "rebuiltLibrary": args.current,
                "baseline": baseline, "trial": trial, "deltaBytes": trial["bytes"] - baseline["bytes"],
-               "retainedApplicationBytes": previous["artifacts"]["bytes"], "inputs": units}
+               "retainedApplicationBytes": previous["artifacts"]["bytes"] if args.stage else None,
+               "gatewayLimit": LIMIT, "slotBytes": SLOT, "layout": partitions, "inputs": units}
     (out / "comparison.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary))
 
 
 def verify_current(library, work, symbols, trial):
     """Fail a current build if the staged fix is absent from the linked product."""
-    source = "main.cpp.d" if trial else "COM13_power.cpp.d"
+    source = "main.cpp.d" if trial or (work / "main.cpp.d").is_file() else "COM13_power.cpp.d"
     deps = (work / source).read_text(errors="replace").replace("\\", "/")
     for path in ("platform/esp32/Esp32WiFiBLEProduct.h", "ports/esp32/Esp32WiFiProv.ipp"):
         require((library / "BlinkerV2/arduino" / path).as_posix() in deps, path)
-    verify_timer_code(symbols)
+    return verify_timer_code(symbols)
 
 
 def verify_timer_code(symbols):
     # nm -C --defined-only. A data object or a debug string is not a linked function.
-    functions = [line.split(None, 2)[2] for line in symbols.splitlines()
-                 if re.match(r"^[0-9a-f]+ [tTWw] \S", line)]
+    functions = {line.split(None, 2)[2]: line.split()[0] for line in symbols.splitlines()
+                 if re.match(r"^[0-9a-f]+ [tTWw] \S", line)}
+    found = {}
     for name in ("Esp32WifiProvAdapter::prepareCandidateSlot(",
+                 "Esp32WifiProvAdapter::enterDual(", "Esp32WifiProvAdapter::onMaintenance(",
                  "Esp32WifiProvAdapter::commitConnectedNetwork()",
-                 "WifiCredentialStore::rollbackToPrevious()",
+                 "WifiCredentialStore::commit(", "WifiCredentialStore::rollbackToPrevious()",
                  "Esp32NvsAtomicBlobStore::load(", "Esp32NvsAtomicBlobStore::replace(",
                  "TaskEngine::persist(", "TaskEngine::runOne(",
                  "TaskSnapshotStore::load(", "TaskSnapshotStore::replace(",
+                 "TaskCommandAdapter::receiveAdminCommitWithDeviceProof(",
+                 "TaskCloudTransport<blinker::ManagedMqttTransport>::start()",
+                 "AdminBleTaskTransport::start()",
                  "TaskProductLifecycle<blinker::integration::official_detail::Esp32TaskModule<4u>, "
                  "blinker::BorrowedTaskProductOwner>::poll("):
-        require(any(f.startswith("blinker::" + name) for f in functions), name)
+        match = next((f for f in functions if f.startswith("blinker::" + name)), None)
+        require(match, name)
+        found[match] = functions[match]
+    for name in ("NetworkClientSecure::connect(char const*, unsigned short)",
+                 "PubSubClient::connect(char const*, char const*, char const*)",
+                 "__wrap_protocomm_req_handle", "mbedtls_ecdsa_verify"):
+        require(name in functions, name)
+        found[name] = functions[name]
+    return found
+
+
+def direct_calls(symbols, listing, caller, callees, tail=False):
+    """RISC-V GCC 14.2, unstripped ELF. Do not count symbol text in place of a call."""
+    start, size = symbols[caller]
+    branch = "j" if tail else "jal"
+    pattern = r"^\s*([0-9a-f]+):\s+([0-9a-f]+)\s+" + branch + r"\s+([0-9a-f]+) <([^>]+)>"
+    edges = {(name, int(target, 16)) for pc, op, target, name in re.findall(pattern, listing, re.M)
+             if start <= int(pc, 16) and int(pc, 16) + len(op) // 2 <= start + size}
+    for name in callees:
+        require(name in symbols and (name, symbols[name][0]) in edges, caller + " -> " + name)
+
+
+def verify_ota_calls(tool, elf, trial):
+    receiver = "_ZN7blinker3ota6detail14SignedReceiverINS1_9EspUpdateENS1_13BuildSequenceEE"
+    update = "_ZN7blinker3ota6detail9EspUpdate"
+    poll = receiver + "4pollI13NetworkClientEENS0_5StateERT_m"
+    authorize, write = receiver + "9authorizeEv", receiver + "10writeChunkEj"
+    slot, commit = update + "12writableSlotEv", update + "6commitEv"
+    end, verify_end = "_ZN11UpdateClass3endEb", "_ZN11UpdateClass10_verifyEndEv"
+    calls = {
+        "_Z4loopv": [poll],
+        poll: [authorize, write],
+        authorize: ["mbedtls_pk_verify", slot],
+        slot: ["esp_ota_get_running_partition", "esp_ota_get_boot_partition",
+               "esp_ota_get_next_update_partition", "esp_ota_get_state_partition", "esp_partition_read"],
+        write: [slot, "_ZN11UpdateClass5beginEjiihPKc", "_ZN11UpdateClass5writeEPhj", commit],
+        commit: [end, "esp_ota_get_boot_partition", "esp_ota_get_state_partition"],
+        end: [verify_end],
+        verify_end: ["esp_ota_set_boot_partition"],
+    }
+    inspect = "_ZN7blinker3ota11inspectBootEv"
+    confirm = "_ZN7blinker3ota18confirmHealthyBootERKNS0_10BootReviewE"
+    rollback = "_ZN7blinker3ota14selectRollbackERKNS0_10BootReviewE"
+    decide = "_ZN7blinker3ota11boot_detailL6decideERKNS0_10BootReviewEb"
+    nm = capture(tool("nm"), "-S", "--defined-only", elf)
+    functions = {name: (int(addr, 16), int(size, 16)) for addr, size, name in re.findall(
+        r"^([0-9a-f]+)\s+([0-9a-f]+)\s+[tTWw]\s+(\S+)$", nm, re.M)}
+    if trial:
+        calls["_Z5setupv"] = [inspect]
+        calls["_Z4loopv"] += [confirm, rollback]
+        calls[inspect] = ["esp_ota_get_state_partition", "esp_ota_check_rollback_is_possible"]
+        calls[confirm] = [decide]
+        calls[rollback] = [decide]
+        calls[decide] = ["esp_ota_mark_app_valid_cancel_rollback", "esp_ota_mark_app_invalid_rollback"]
+    else:
+        require(all(f not in functions for f in (inspect, confirm, rollback, decide)), "baseline trial code")
+    for caller, callees in calls.items():
+        listing = capture(tool("objdump"), "-d", "--disassemble=" + caller, elf)
+        direct_calls(functions, listing, caller, callees, caller in (confirm, rollback))
+    return calls
 
 
 def verify_timer_trial(loop, check):
@@ -283,8 +421,10 @@ def verify(work, tool, previous, trial, current_library=None):
             and image.count(b"LABC3B01") == 1 and b"BLKC3O02" not in image, "C3 test image")
     require(len(image) <= LIMIT and not (work / "link.log").read_bytes().strip(), "size or linker warning")
     symbols = capture(tool("nm"), "-C", "--defined-only", elf)
+    audit = {}
     if current_library:
-        verify_current(current_library, work, symbols, trial)
+        audit["linkedFunctions"] = verify_current(current_library, work, symbols, trial)
+        audit["otaCalls"] = verify_ota_calls(tool, elf, trial)
     for symbol in previous["symbols"]:
         require(symbol in symbols, symbol)
     hook = re.search(r"^([0-9a-f]+) ([TW]) verifyRollbackLater$", symbols, re.M)
@@ -306,6 +446,7 @@ def verify(work, tool, previous, trial, current_library=None):
             expected_health = bool(trial and current_library)
             if expected_health:
                 check = capture(tool("objdump"), "-d", "--disassemble=_ZN12_GLOBAL__N_117timerServiceReadyEv", elf)
+                (work / "timerServiceReady.log").write_text(check)
                 verify_timer_trial(dis, check)
             else:
                 require("timerServiceReady" not in dis, "unexpected task health check on legacy build")
@@ -316,7 +457,7 @@ def verify(work, tool, previous, trial, current_library=None):
                          "blinker::ota::selectRollback(", "esp_ota_mark_app_invalid_rollback",
                          "esp_ota_mark_app_valid_cancel_rollback", "esp_ota_check_rollback_is_possible"):
             require(required in symbols, required)
-    return {"bytes":len(image), "gatewaySlack":LIMIT-len(image), "slotSlack":SLOT-len(image),
+    return {**audit, "bytes":len(image), "gatewaySlack":LIMIT-len(image), "slotSlack":SLOT-len(image),
             "timerHealthChecked":bool(trial and current_library),
             "roundedGatewaySlack":LIMIT-((len(image)+4095)&~4095), "hook":hook[2], "hookAddress":hook[1],
             "imageSha256":hashlib.sha256(image).hexdigest(), "elfSha256":digest(elf)}

@@ -5,7 +5,11 @@
 #include <Arduino.h>
 #include <BlinkerWiFiBLE.h>
 #include <BlinkerWiFiOTA.h>
+#if !defined(BLINKER_C3_ORDINARY_BOOT)
 #include "PowerTrialHealth.h"
+#elif defined(BLINKER_C3_TRIAL_CHECK_TASKS)
+#error "The baseline must not test trial health"
+#endif
 #include "LocalOtaPolicy.h"
 #if !defined(CONFIG_IDF_TARGET_ESP32C3) || !BLINKER_ESP32_PROVISIONING_DUAL || \
     !BLINKER_INTERNAL_PROVISION_MODE_MAINTENANCE || !BLINKER_INTERNAL_ESP32_DUAL_PROVISIONED_TASKS || \
@@ -17,8 +21,10 @@
 BLINKER_PROPERTY(power, bool, blinker::readWrite());
 namespace {
 using namespace blinker::ota;
+#if !defined(BLINKER_C3_ORDINARY_BOOT)
 BootTrial trial;
 PowerTrialHealth health;
+#endif
 WiFiWindow ota;
 bool started = false, attempted = false, expectedPower = false;
 
@@ -34,6 +40,7 @@ bool stationOnline() {
     return ip && ip != 0xffffffffU;
 }
 
+#if !defined(BLINKER_C3_ORDINARY_BOOT)
 #if defined(BLINKER_C3_TRIAL_CHECK_TASKS)
 // Keep a distinct product check in the LTO image for the offline call audit.
 __attribute__((noinline)) bool timerServiceReady() {
@@ -56,10 +63,13 @@ TrialHealth businessHealth() {
         Blinker.time(utc);
     return health.observe(millis(), fatal, ready, utc);
 }
+#endif
 }
 
 void setup() {
+#if !defined(BLINKER_C3_ORDINARY_BOOT)
     trial.begin(millis(), 120000U);
+#endif
     pinMode(13, OUTPUT);
     applyPower(false);
     power.onWrite(applyPower);
@@ -69,6 +79,7 @@ void setup() {
 
 void loop() {
     if (started) Blinker.run();
+#if !defined(BLINKER_C3_ORDINARY_BOOT)
     if (trial.state() == TrialState::Waiting) {
         const TrialHealth verdict = businessHealth();
         trial.poll(millis(), verdict);
@@ -77,6 +88,9 @@ void loop() {
     // Unknown, refused and pending trials never open a maintenance window.
     if (!started || (trial.state() != TrialState::NotPending &&
                      trial.state() != TrialState::HealthConfirmed)) return;
+#else
+    if (!started) return;
+#endif
     const uint32_t now = millis();
     if (!attempted && stationOnline()) {
         attempted = true;
