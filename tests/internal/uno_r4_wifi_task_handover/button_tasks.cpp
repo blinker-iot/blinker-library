@@ -85,8 +85,58 @@ int checkSnapshot() {
 
 enum class RadioBoot { Disconnected, Retained, RetainedUnknownName };
 
+int submitNetwork(Boot& b, Bridge& bridge, Fixture& phone, UnoWifiPurpose purpose) {
+    CHECK(b.send(bridge, Fixture::message(1,1), Kind::InitiatorHandshake));
+    CHECK(bridge.output.size() == sizeof phone.hello);
+    memcpy(phone.hello, bridge.output.data(), sizeof phone.hello);
+    auto challenge = Fixture::message(2,2,23);
+    challenge[6] = static_cast<uint8_t>(purpose);
+    fill(challenge.data()+7,16,112);
+    CHECK(b.send(bridge, challenge));
+    CHECK(b.send(bridge, phone.auth(false, purpose)));
+    CHECK(b.send(bridge, phone.stage()));
+    CHECK(!b.product.extension().wifiCommitObserved());
+    CHECK(b.send(bridge, Fixture::message(5,5)));
+    CHECK(b.send(bridge, Fixture::message(6,6)) && b.product.extension().wifiCommitObserved());
+    return 0;
+}
+
+int reopenSetup(Boot& b, Bridge& bridge, Fixture& phone) {
+    auto& ext = b.product.extension();
+    const unsigned before = prefs::state().putCalls;
+    CHECK(ext.wifiCommitObserved() && b.lifecycle.status().networkReady);
+    // A rejected attempt (expired original button press) cannot erase the
+    // previous result. Only the next admitted press owns a fresh result.
+    CHECK(!ext.beginSetupWindow(UnoWifiPurpose::ReplaceNetwork,
+                                prefs::state().nowMillis - 60000U));
+    CHECK(ext.wifiCommitObserved());
+    WiFi.disconnectClearsConnected = true;
+    for (bool submit : {false, true}) {
+        bridge = Bridge{};
+        buttonLevel = HIGH;
+        b.tick();
+        buttonLevel = LOW;
+        b.tick();
+        b.tick(3000);
+        buttonLevel = HIGH;
+        CHECK(bridge.state == State::Advertising && bridge.mode == Mode::AdminWifi);
+        CHECK(!ext.wifiCommitObserved() && !ext.enrollmentObserved());
+        // First cancel without writing. Then re-submit the identical
+        // profile. This must report success without another flash write.
+        if (submit) CHECK(submitNetwork(b, bridge, phone, UnoWifiPurpose::ReplaceNetwork) == 0);
+        bridge.state = State::Closed;
+        b.tick();
+        CHECK(bridge.state == State::Closed && !ext.requiresRecovery());
+        CHECK(ext.wifiCommitObserved() == submit && !ext.enrollmentObserved());
+        CHECK(WiFi.beginCalls == (submit ? 3U : 2U) && !strcmp(WiFi.lastSsid, "TEST"));
+        CHECK(b.finishJoin() == 0);
+        CHECK(!writes && prefs::state().putCalls == before);
+    }
+    return 0;
+}
+
 int run(std::optional<TaskBoot>& board, bool cutBeforeJoin, prefs::PutMode fault,
-        RadioBoot radio = RadioBoot::Disconnected) {
+        RadioBoot radio = RadioBoot::Disconnected, bool reopen = false) {
     prefs::reset();
     writes = 0;
     powerValue = false;
@@ -100,17 +150,7 @@ int run(std::optional<TaskBoot>& board, bool cutBeforeJoin, prefs::PutMode fault
         auto& b = board->boot;
         CHECK(!WiFi.beginCalls && b.press(bridge) && bridge.mode == Mode::AdminWifi);
         CHECK(b.product.extension().taskError() == ErrorCode::Ok);
-        CHECK(b.send(bridge, Fixture::message(1,1), Kind::InitiatorHandshake));
-        CHECK(bridge.output.size() == sizeof phone.hello);
-        memcpy(phone.hello, bridge.output.data(), sizeof phone.hello);
-        auto challenge = Fixture::message(2,2,23);
-        challenge[6] = static_cast<uint8_t>(UnoWifiPurpose::EmptyNetwork);
-        fill(challenge.data()+7,16,112);
-        CHECK(b.send(bridge, challenge));
-        CHECK(b.send(bridge, phone.auth(false, UnoWifiPurpose::EmptyNetwork)));
-        CHECK(b.send(bridge, phone.stage()));
-        CHECK(b.send(bridge, Fixture::message(5,5)));
-        CHECK(b.send(bridge, Fixture::message(6,6)) && b.product.extension().wifiCommitObserved());
+        CHECK(submitNetwork(b, bridge, phone, UnoWifiPurpose::EmptyNetwork) == 0);
         CHECK(WiFi.beginCalls == 0);
         if (!cutBeforeJoin) {
             b.tick(60000);
@@ -126,6 +166,7 @@ int run(std::optional<TaskBoot>& board, bool cutBeforeJoin, prefs::PutMode fault
             b.tick();
             CHECK(b.lifecycle.status().networkReady == (fault == prefs::PutNormally));
             CHECK(prefs::state().putCalls == before + 1);
+            if (reopen) CHECK(reopenSetup(b, bridge, phone) == 0);
         }
         CHECK(writes == 0);
         board.reset();
@@ -183,6 +224,7 @@ int main() {
     CHECK(run(board, true, prefs::PutNormally) == 0);
     CHECK(run(board, true, prefs::PutNormally, RadioBoot::Retained) == 0);
     CHECK(run(board, true, prefs::PutNormally, RadioBoot::RetainedUnknownName) == 0);
+    CHECK(run(board, false, prefs::PutNormally, RadioBoot::Disconnected, true) == 0);
     for (auto fault : {prefs::PutNormally, prefs::RejectNextPut, prefs::CorruptNextPut,
                        prefs::ApplyButReportFailure, prefs::ApplyButFailReadback, prefs::ApplyButFailMetadata}) {
         CHECK(run(board, false, fault) == 0);

@@ -75,6 +75,9 @@ public:
   if(setup_ || polling_ || recovery_ || !normalStarted_ || generation_==UINT32_MAX ||
       stack_.clock().monotonicMillis()-original>=60000U ||
       (purpose!=UnoWifiPurpose::EmptyNetwork && purpose!=UnoWifiPurpose::ReplaceNetwork))return Result::failure(ErrorCode::StateConflict);
+  // Keep the last observation through close and rejected attempts. A new
+  // physical window starts without a WiFi commit or enrollment of its own.
+  committed_=false;enrolled_=false;
   opened_=original;purpose_=purpose;normal_.stop();normalStarted_=false;
   if(normal_.hasPendingStop()){recovery_=true;return Result::failure(ErrorCode::WouldBlock);}
   setup_=true;Result r=stack_.random().fill(MutableByteSpan(owner_,16));

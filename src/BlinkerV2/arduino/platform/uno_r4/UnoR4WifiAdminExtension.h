@@ -66,6 +66,9 @@ public:
             return Result::failure(ErrorCode::StateConflict);
         if(purpose!=UnoWifiPurpose::EmptyNetwork && purpose!=UnoWifiPurpose::ReplaceNetwork)
             return Result::failure(ErrorCode::InvalidArgument);
+        // Only this window's enrollment can authorize its phase transition.
+        // Keep both observations latched until the next accepted window.
+        committed_=false;enrolled_=false;
         used_=true;physicalOpened_=originalPhysicalOpenedAt;purpose_=purpose;
         normal_.stop();normalStarted_=false;
         if(normal_.hasPendingStop()){recovery_=true;return Result::failure(ErrorCode::WouldBlock);}
