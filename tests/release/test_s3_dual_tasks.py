@@ -10,6 +10,8 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tests/release")]
@@ -234,6 +236,75 @@ class PilotBuild(unittest.TestCase):
                 result = subprocess.run(command + extra + [str(path)], capture_output=True, timeout=20)
                 with self.subTest(extra=extra):
                     self.assertEqual(result.returncode == 0, not extra, result.stderr[:400])
+
+
+class PilotSignedReceiver(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "update.der"
+        self.key = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        self.path.write_bytes(self.key)
+
+    def test_disabled_by_default_and_does_not_remove_existing_controls(self):
+        self.assertIsNone(pilot.ota_policy(None, None))
+        self.assertNotIn(pilot.OTA_FLAG, pilot.FLAGS)
+        for display in (False, True):
+            default = pilot.sketch_files(display)
+            opt_in = pilot.sketch_files(display, (self.key, 23))
+            self.assertEqual(set(opt_in) - set(default),
+                             {"S3LocalConsole.h", "S3BootEvidence.h", "PilotOta.h", "LocalOtaPolicy.h"})
+            self.assertTrue(all(opt_in[k] == v for k, v in default.items()))
+            self.assertNotIn("PilotOta.h", default)
+            self.assertNotIn(b"ESP.restart", opt_in["PilotOta.h"])
+
+    def test_bad_sequence_or_missing_input(self):
+        for path, seq in [(None, "1"), (self.path, None)] + [
+                (self.path, s) for s in ("0", "-1", "03", "1.5", " 10", "4294967295", "4294967296")]:
+            with self.subTest(seq=seq), self.assertRaises(ValueError):
+                pilot.ota_policy(path, seq)
+        self.assertEqual(pilot.ota_policy(self.path, "4294967294"), (self.key, 0xfffffffe))
+
+    def test_local_maintenance_must_use_native_usb_not_uart(self):
+        for signed in (False, True):
+            flags = pilot.FLAGS + ([pilot.OTA_FLAG] if signed else [])
+            cmd = pilot.recipe.compile_command("cli", "config", Path("out"), flags)
+            board = cmd[cmd.index("--fqbn") + 1]
+            self.assertIn("USBMode=hwcdc,", board)
+            self.assertIn("CDCOnBoot=cdc," if signed else "CDCOnBoot=default,", board)
+            if not signed:
+                self.assertEqual(board, pilot.recipe.FQBN)
+
+    def test_dedicated_public_key_only(self):
+        with patch.object(pilot, "SPKI", pilot.digest(self.key)), self.assertRaises(ValueError):
+            pilot.ota_policy(self.path, "23")
+        for data in [bytes(91), self.key + b"\0", self.key[:-1], b"not a public key"]:
+            self.path.write_bytes(data)
+            with self.assertRaises(ValueError):
+                pilot.ota_policy(self.path, "23")
+
+    def test_policy_matches_official_cli(self):
+        dest = self.path.with_suffix(".h")
+        subprocess.run(["node", pilot.ROOT / "tools/signed-ota.cjs", "policy",
+                        "--public", self.path, "--marker", pilot.OTA_MARKER, "--sequence", "23",
+                        "--out", dest], check=True, capture_output=True, timeout=15)
+        self.assertEqual(pilot.policy_header((self.key, 23)), dest.read_bytes())
+
+    def test_policy_must_match_image_and_be_unique(self):
+        policy = (self.key, 23)
+        marker = pilot.OTA_MARKER.encode() + bytes(4)
+        packed = marker + struct.pack("<I", 23) + self.key
+        features = b"S3OTA/1 open\0S3OTA/1 refused\0S3BOOT/1 check="
+        pilot.verify_ota(features + packed, policy)
+        pilot.verify_ota(b"plain image", None)
+        for image in (packed, features, features + packed + packed, features + packed[:-1],
+                      features + marker + struct.pack("<I", 24) + self.key,
+                      features + marker + struct.pack("<I", 23) + bytes(91)):
+            with self.assertRaises(ValueError):
+                pilot.verify_ota(image, policy)
+            with self.assertRaises(ValueError):
+                pilot.verify_ota(image, None)
 
 
 if __name__ == "__main__":

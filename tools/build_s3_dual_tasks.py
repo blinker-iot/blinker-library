@@ -23,6 +23,9 @@ SPKI = "02879e20a6ad6e021ed7e6c857f0a351db14b1568c467db519aac09920b6d061"
 NAME = "S3DualTasksPilot"
 FLAGS = [*recipe.DUAL_FLAGS, "INTERNAL_S3_DUAL_TASKS_PILOT=1"]
 DISPLAY_FLAG = "INTERNAL_S3_PILOT_DISPLAY_MODE=1"
+OTA_FLAG = recipe.PILOT_USB_FLAG
+OTA_MARKER = "S3DT4P01"
+BOOT_APP0_SHA = "f94c5d786a7a8fab06ac5d10e33bf37711a6697636dc037559ea19cc410a17f0"
 PREFIX = "src/BlinkerV2/arduino/config/"
 REQUIRED = audit.DUAL_REQUIRED + (
     "TaskCloudTransport<", "buildTaskListPage(", "verifyTypedTaskManagementGrant(",
@@ -86,13 +89,50 @@ def render_headers(p):
     }.items()}
 
 
-def sketch_files(display=False):
+def ota_policy(path, sequence):
+    """Accept only a public update key, independent of the task signer."""
+    if path is None and sequence is None:
+        return None
+    require(path is not None and sequence is not None and re.fullmatch(r"[1-9][0-9]{0,9}", sequence)
+            and int(sequence) < 0xffffffff, "supply a public key and a sequence with room for a newer release")
+    path = path.resolve(strict=True)
+    require(path.is_file() and not path.is_relative_to(ROOT) and path.stat().st_size == 91,
+            "expected an external P-256 public SPKI DER")
+    data = path.read_bytes()
+    key = serialization.load_der_public_key(data)
+    require(isinstance(key, ec.EllipticCurvePublicKey) and isinstance(key.curve, ec.SECP256R1)
+            and key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo) == data
+            and digest(data) != SPKI, "expected a dedicated P-256 OTA public key")
+    return data, int(sequence)
+
+
+def policy_header(policy):
+    key, sequence = policy
+    return ('#pragma once\nconst blinker::ota::Policy otaPolicy = {"' + OTA_MARKER + '", ' +
+            str(sequence) + 'U, {' + ','.join(map(str, key)) + '}};\n').encode("ascii")
+
+
+def verify_ota(image, policy):
+    marker = OTA_MARKER.encode("ascii") + bytes(4)
+    require(image.count(marker) == int(policy is not None), "unexpected OTA policy count")
+    for feature in (b"S3OTA/1 open\x00", b"S3OTA/1 refused\x00", b"S3BOOT/1 check="):
+        require((feature in image) == bool(policy), "unexpected maintenance console")
+    if policy:
+        key, sequence = policy
+        require(marker + sequence.to_bytes(4, "little") + key in image, "incorrect signed receiver policy")
+
+
+def sketch_files(display=False, policy=None):
     files = {item: (recipe.HERE / item).read_bytes() for item in
              ("BootPolicy.cpp", "NvsPreservation.cpp", "partitions.csv")}
     files["PowerTrialHealth.h"] = (ARDUINO / "C3DualTasksOtaBoot/PowerTrialHealth.h").read_bytes()
     files["PilotPanel.h"] = (ARDUINO / NAME / "PilotPanel.h").read_bytes()
     if display:
         files["PilotDisplay.h"] = (ARDUINO / NAME / "PilotDisplay.h").read_bytes()
+    if policy:
+        for name in ("S3LocalConsole.h", "S3BootEvidence.h", "PilotOta.h"):
+            files[name] = (ARDUINO / NAME / name).read_bytes()
+        files["LocalOtaPolicy.h"] = policy_header(policy)
     files[NAME + ".ino"] = (ARDUINO / NAME / (NAME + ".ino")).read_bytes()
     return files
 
@@ -120,8 +160,13 @@ def main():
     for key in ("cli", "config", "profile", "provisioning", "output"):
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--display-mode", action="store_true", help="Append a software display selector and readout")
+    parser.add_argument("--ota-public", type=Path, help="External P-256 update public key, SPKI DER")
+    parser.add_argument("--ota-sequence", help="Current firmware release sequence for the optional signed receiver")
     opts = parser.parse_args()
-    flags = [*FLAGS, DISPLAY_FLAG] if opts.display_mode else FLAGS
+    policy = ota_policy(opts.ota_public, opts.ota_sequence)
+    flags = [*FLAGS, DISPLAY_FLAG] if opts.display_mode else list(FLAGS)
+    if policy:
+        flags.append(OTA_FLAG)
     out = opts.output.resolve()
     require(not out.exists() and not out.is_relative_to(ROOT) and not re.search(r"\s", str(out)),
             "use a new, private output outside the repository, without spaces")
@@ -142,7 +187,7 @@ def main():
     headers = render_headers(p)
     files = recipe.tracked_library()
     files.update({PREFIX + k: v for k, v in headers.items()})
-    fixtures = sketch_files(opts.display_mode)
+    fixtures = sketch_files(opts.display_mode, policy)
     sketch = out / NAME
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     sketch.mkdir()
@@ -156,7 +201,7 @@ def main():
     inputs = dict(source=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                   profileId=PROFILE, publicProfileSha256=profile_hash,
                   libraryIdentitySha=sources[release.LIBRARY_IDENTITY_HEADER],
-                  sources=sources, flags=flags, fqbn=recipe.FQBN, profile=profile,
+                  sources=sources, flags=flags, fqbn=recipe.board_for(flags), profile=profile,
                   fixture={k: digest(v) for k, v in fixtures.items()}, writeAuthorized=False)
     (out / "inputs.json").write_text(json.dumps(inputs, indent=2), encoding="utf-8")
     command = recipe.compile_command(cli, config, out, flags)
@@ -166,12 +211,17 @@ def main():
     if result.returncode:
         raise SystemExit("Compilation failed. Check the private compile.log.")
     require(json.loads((out / "inputs.json").read_bytes()) == inputs, "build inputs changed")
+    signed_required = audit.REQUIRED + ("esp_ota_get_next_update_partition", "esp_ota_get_partition_description",
+                                       "HWCDC::available()", "HWCDC::read()", "HWCDCSerial")
     report = audit.inspect_graph(out, tools, name=NAME + ".ino", flags=flags, headers=profile,
-                                 functions=audit.DUAL_FUNCTIONS, required=REQUIRED, forbidden=FORBIDDEN)
+                                 functions=audit.FUNCTIONS if policy else audit.DUAL_FUNCTIONS,
+                                 required=tuple(dict.fromkeys(REQUIRED + signed_required)) if policy else REQUIRED,
+                                 forbidden=() if policy else FORBIDDEN)
     target = out / "target"
     image = (target / (NAME + ".ino.bin")).read_bytes()
     require(digest(image) == report["imageSha256"], "image changed after verification")
     embedded(image, p, pop, opts.display_mode)
+    verify_ota(image, policy)
     report.update(schema=1, profileId=PROFILE, signatureAlgorithm=2, keyId=1, p256SpkiSha256=SPKI,
                   p256RawSha256=digest(p.p256_keys[0].public_key), publicProfileSha256=profile_hash,
                   taskCapacity=4, taskTargets=["power:bool"], taskList=True, typedBle=True,
@@ -180,6 +230,11 @@ def main():
                   controlPort=p.control_port, firmwareVersion=p.firmware_version, allowPlainStorage=True,
                   otaWindow=False, hardwareVerified=False, writeAuthorized=False, runtimeSigningMatched=False,
                   bootloaderSha256=digest((target / (NAME + ".ino.bootloader.bin")).read_bytes()))
+    if policy:
+        require(digest((target / "boot_app0.bin").read_bytes()) == BOOT_APP0_SHA, "unknown initial OTA data")
+        report.update(otaReceiver="local-serial-signed-wifi", otaConsole="usb-hwcdc", otaMarker=OTA_MARKER,
+                      otaSequence=policy[1], otaPublicSha256=digest(policy[0]), otaWindow=True,
+                      autoArm=False, autoRestart=False, installable=False, bootApp0Sha256=BOOT_APP0_SHA)
     with (out / "verification.json").open("x", encoding="utf-8") as dest:
         json.dump(report, dest, indent=2)
     print("S3 pilot verified locally:", len(image), "bytes, SHA256", report["imageSha256"])

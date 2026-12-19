@@ -17,6 +17,12 @@
 #endif
 
 #include "PilotPanel.h"
+#if BLINKER_INTERNAL_S3_PILOT_SIGNED_OTA
+#if !ARDUINO_USB_MODE || !ARDUINO_USB_CDC_ON_BOOT
+#error "Signed S3 maintenance needs the native USB CDC console"
+#endif
+#include "PilotOta.h"
+#endif
 bool begun = false;
 blinker::ota::BootTrial trial;
 PowerTrialHealth health;
@@ -27,7 +33,7 @@ bool stationOnline() {
     return address != 0 && address != 0xffffffffU;
 }
 
-// Retain deferred validation of a pending boot without installing an OTA receiver.
+// Both builds defer confirmation until the application and task service are healthy.
 static __attribute__((noinline)) void checkTrial() {
     const auto status = Blinker.status();
     const bool fatal = !begun || !status.started ||
@@ -42,6 +48,9 @@ static __attribute__((noinline)) void checkTrial() {
 }
 
 void setup() {
+#if BLINKER_INTERNAL_S3_PILOT_SIGNED_OTA
+    Serial.begin(115200);
+#endif
     trial.begin(millis(), 120000U);
     begun = pilot_panel::begin();
 }
@@ -52,4 +61,11 @@ void loop() {
         pilot_panel::poll(millis(), Blinker.status().cloudReady);
     }
     if (trial.state() == blinker::ota::TrialState::Waiting) checkTrial();
+#if BLINKER_INTERNAL_S3_PILOT_SIGNED_OTA
+    using blinker::ota::TrialState;
+    const bool current = trial.state() == TrialState::NotPending ||
+        trial.state() == TrialState::HealthConfirmed;
+    s3_maintenance::poll(begun && current && stationOnline() &&
+        Blinker.status().state == blinker::ProductLifecycleState::Active);
+#endif
 }

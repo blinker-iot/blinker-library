@@ -109,11 +109,22 @@ def build():
         raise SystemExit('Compilation failed. See ' + str(out / 'compile.log'))
 
 
+PILOT_USB_FLAG = 'INTERNAL_S3_PILOT_SIGNED_OTA=1'
+
+
+def board_for(flags):
+    # USBMode selects the peripheral. CDCOnBoot separately selects whether
+    # Arduino Serial uses that peripheral or the board's unrelated UART0.
+    if PILOT_USB_FLAG in flags:
+        return FQBN.replace('CDCOnBoot=default,', 'CDCOnBoot=cdc,')
+    return FQBN
+
+
 def compile_command(cli, arduino_config, out, flags):
     src = out / 'lib'
     defs = ' '.join('-DBLINKER_' + flag for flag in flags)
     config = src / 'src/BlinkerV2/arduino/config/OfficialConfig.h'
-    cmd = [cli, 'compile', '--config-file', arduino_config, '--fqbn', FQBN,
+    cmd = [cli, 'compile', '--config-file', arduino_config, '--fqbn', board_for(flags),
            '--jobs', '2', '--build-path', out / 'target', '--library', src]
     for prop in ['compiler.' + kind + '.extra_flags=' + defs for kind in ('S', 'c')] + [
             'compiler.cpp.extra_flags=' + defs + ' -include ' + config.as_posix(),

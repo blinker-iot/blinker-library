@@ -35,6 +35,21 @@ function app32(chip = 9, withHash = true, policies = []) {
 }
 const image = app32();
 
+test('S3 dual Tasks4 requires its own receiver and 16 MiB dual-slot layout even without a CLI flag', () => {
+  const s3 = {...options, marker:'S3DT4P01'};
+  const bound = app32(9, true, [{...s3, publicKey:spki}]);
+  const valid = sign(s3, bound, spki, privateKey);
+  assert.equal(verify(s3, valid, spki).marker, s3.marker);
+  assert.throws(() => sign(s3, image, spki, privateKey), /missing embedded policy/);
+  assert.throws(() => verify(s3, {...valid, image}, spki), /missing embedded policy/);
+  assert.throws(() => sign({...s3, chip:'esp32c3'}, app32(5), spki, privateKey), /trial layout/);
+  assert.throws(() => sign(s3, Buffer.concat([bound, Buffer.alloc(0x300000)]), spki, privateKey), /trial layout/);
+  const smallFlash = Buffer.from(bound);
+  smallFlash[3] = 0x2f;
+  assert.throws(() => sign(s3, smallFlash, spki, privateKey), /trial layout/);
+  assert.throws(() => sign({...s3, sequence:'4294967295'}, bound, spki, privateKey), /layout or sequence/);
+});
+
 test('the signed release cannot relabel an embedded Blinker policy', () => {
   const current = {...options, publicKey: spki};
   const strict = {...options, requirePolicy: true};

@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check
@@ -23,6 +24,35 @@ class S3ProductChecks(unittest.TestCase):
         self.assertGreater(check.capacity(table, image)['freeAfterRounding'], 0)
         check.check_policy(image, signature)
 
+    def test_init_data_is_decoded_only_at_exact_function_entry(self):
+        # Xtensa 2601 prints the whole function as words in one retained
+        # layout. Disassemble at the original VMA, not at any interior byte.
+        words = ' 420344b8 366100a5 d4cddcba'
+        start = '420344b8 T initArduino'
+        decoded = '420344b8: 366100 entry a1, 48\n420344bb: a5d4cd call8 0x42002204'
+        def inspect(tool, *args):
+            if '-s' not in args:
+                return '420344b8: a5006136'
+            self.assertEqual(args, ('-s', '-j', '.flash.text',
+                                    '--start-address=1107510456', '--stop-address=1107510464'))
+            return words
+        def objdump(args, **kwargs):
+            self.assertIn('--adjust-vma=0x420344b8', args)
+            self.assertEqual(Path(args[-1]).read_bytes(), bytes.fromhex('366100a5d4cddcba'))
+            return decoded
+        with patch.object(check.subprocess, 'check_output', side_effect=objdump):
+            self.assertEqual(check.startup_disassembly(inspect, Path('.'), start), decoded)
+            for bad in (start.replace(' T ', ' W '), start + '\n' + start):
+                with self.assertRaises(ValueError):
+                    check.startup_disassembly(inspect, Path('.'), bad)
+            for bad in (decoded.replace('bb:', 'bc:'), decoded.replace('call8', 'call0'),
+                        decoded.replace('a5d4cd', '000000'), decoded.replace('entry', 'nop')):
+                with patch.object(check.subprocess, 'check_output', return_value=bad), self.assertRaises(ValueError):
+                    check.startup_disassembly(inspect, Path('.'), start)
+            words = words.replace('b8 ', 'bc ')
+            with self.assertRaises(ValueError):
+                check.startup_disassembly(inspect, Path('.'), start)
+
     def test_linked_application(self):
         elf = (out / 'target' / (check.NAME + '.elf')).read_bytes()
         result = check.linked_application(elf, image)
@@ -31,6 +61,11 @@ class S3ProductChecks(unittest.TestCase):
         other[176] ^= 1
         with self.assertRaisesRegex(ValueError, 'ELF digest'):
             check.linked_application(elf, other)
+        for at in (23, len(image) // 2, -1):
+            changed = bytearray(image)
+            changed[at] ^= 1
+            with self.subTest(at=at), self.assertRaisesRegex(ValueError, 'image digest'):
+                check.linked_application(elf, changed)
 
     def test_trial_calls_require_each_destination(self):
         # Symbol presence alone must not count as a trial, and a call seen

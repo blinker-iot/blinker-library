@@ -15,6 +15,7 @@ const ids = new Map(Object.entries({esp32: 0, esp32s2: 2, esp32c3: 5, esp32s3: 9
   esp32c5: 23, esp32h21: 25, esp32h4: 28}));
 const pilotLayouts = new Map([
   ['BLKS3O01', {chip:'esp32s3', flash:4, maxBytes:0x300000}],
+  ['S3DT4P01', {chip:'esp32s3', flash:4, maxBytes:0x300000, requirePolicy:true}],
   ['BLKC3O02', {chip:'esp32c3', flash:2, maxBytes:0x198000}]
 ]);
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest();
@@ -47,7 +48,7 @@ function signer(spki) {
 
 function policy({marker, sequence}, spki) {
   requireTrue(/^[A-Z0-9]{8}$/.test(marker) && /^[1-9][0-9]{0,9}$/.test(sequence) &&
-    Number(sequence) <= 0xffffffff, 'invalid layout or sequence');
+    Number(sequence) <= (marker === 'S3DT4P01' ? 0xfffffffe : 0xffffffff), 'invalid layout or sequence');
   signer(spki);
   return '#pragma once\nconst blinker::ota::Policy otaPolicy = {"' + marker + '", ' +
     sequence + 'U, {' + [...spki].join(',') + '}};\n';
@@ -157,7 +158,8 @@ function checkProductPolicy(options, image, spki) {
       image.subarray(pos, pos + spki.length).equals(spki), 'embedded policy does not match release');
     found = true;
   }
-  requireTrue(!options.requirePolicy || found, 'missing embedded policy');
+  requireTrue(!(options.requirePolicy || pilotLayouts.get(options.marker)?.requirePolicy) || found,
+    'missing embedded policy');
 }
 
 function prefix(options, image, spki) {
