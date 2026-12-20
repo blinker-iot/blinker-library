@@ -283,7 +283,47 @@ void finishProvisioning(ListFixture& f, bool withWifi) {
     CHECK(!hw::manager && !hw::overlaps);
 }
 
-void fillTasks(ListFixture& f) {
+// Only the second row is enabled in the interrupted scenario. Observe the
+// actual persisted record even during the software property's write callback.
+constexpr uint32_t countdownMs = 3000;
+unsigned powerCalls = 0;
+void checkCountdown(uint32_t revision, uint32_t sequence, TaskProgress progress) {
+    const auto& bytes = hw::blobs.at("bl_v2_tasks");
+    TaskSnapshotHeader header;
+    TaskSnapshotRecord rows[4];
+    size_t count = 0;
+    CHECK(TaskSnapshotCodec::decode(ByteView(bytes.data(), bytes.size()), header, rows, 4, count));
+    CHECK(count == 4 && header.tableRevision == revision);
+    for (size_t i = 0; i < count; ++i) {
+        const auto& row = rows[i];
+        CHECK(row.taskId == i + 1 && row.definitionRevision == 1 && row.enabled == (i == 1));
+        CHECK(row.startSequence == (i == 1 ? sequence : 0));
+        CHECK(row.progress == (i == 1 ? progress : TaskProgress::None));
+    }
+}
+
+void observePower(bool value) {
+    ++powerCalls;
+    CHECK(value && powerCalls == 1);
+    checkCountdown(6, 2, TaskProgress::Claimed);
+}
+
+void startCountdown(ListFixture& f, uint32_t revision) {
+    TaskMutation m;
+    m.kind = TaskMutationKind::Start;
+    m.taskId = 2;
+    m.expectedRevision = revision;
+    m.requestId[0] = uint8_t(2 + revision);
+    uint8_t buf[kTaskMutationPrepareMaxSize];
+    ByteView body;
+    CHECK(encodeTaskMutationPrepare(m, MutableByteSpan(buf, sizeof(buf)), body));
+    const auto challenge = f.prepare(TaskWireOperation::Mutation, body);
+    const auto result = f.commitTyped(challenge, TaskGrantOperationTag::Start, revision);
+    CHECK(result.kind == TaskManagementResultKind::Mutation && !result.mutation.replayed);
+    CHECK(result.count == 4 && result.tableRevision == revision + 1 && result.mutation.taskId == 2);
+}
+
+void fillTasks(ListFixture& f, bool arm) {
     CHECK(f.native.extension().taskServiceReady() && !hw::blobs.count("bl_v2_tasks"));
     f.negotiate();
     hw::now += 60000;
@@ -295,8 +335,8 @@ void fillTasks(ListFixture& f) {
         TaskMutation m;
         m.requestId[0] = uint8_t(2 + revision);
         m.expectedRevision = revision;
-        m.definition.enabled = false;
-        m.definition.timing.durationMillis = 1800000 + revision;
+        m.definition.enabled = arm && revision == 1;
+        m.definition.timing.durationMillis = m.definition.enabled ? countdownMs : 1800000 + revision;
         m.definition.keyLength = 5;
         memcpy(m.definition.key, "power", 5);
         m.definition.valueLength = 1;
@@ -310,14 +350,17 @@ void fillTasks(ListFixture& f) {
         CHECK(r.count == revision + 1 && r.tableRevision == revision + 1 && r.mutation.taskId == revision + 1);
     }
     CHECK(f.verifiedMacPairs == 5);
+    if (arm) {
+        hw::now += 6000;
+        startCountdown(f, 4);
+        checkCountdown(5, 1, TaskProgress::CountdownArmed);
+        CHECK(f.verifiedMacPairs == 6 && powerCalls == 0);
+    }
 }
 
-void checkRestored() {
+void readRows(ListFixture& fresh, uint32_t revision, uint32_t sequence, TaskProgress progress) {
     const auto before = hw::blobs;
-    const auto writes = hw::writes, starts = hw::starts;
-    ListFixture fresh;
-    CHECK(hw::starts == starts && !hw::manager && hw::direct && fresh.native.extension().taskServiceReady());
-    fresh.negotiate();
+    const auto writes = hw::writes;
     TaskReadPrepare query;
     query.list = true;
     hw::now += 6000;
@@ -327,7 +370,7 @@ void checkRestored() {
         hw::now += 300;
         auto challenge = fresh.readPrepare(query);
         auto result = fresh.commitTyped(challenge, TaskGrantOperationTag::List);
-        CHECK(result.kind == TaskManagementResultKind::List && result.count == 4 && result.tableRevision == 4);
+        CHECK(result.kind == TaskManagementResultKind::List && result.count == 4 && result.tableRevision == revision);
         if (!offset) memcpy(query.snapshotId, challenge.nonce, sizeof(query.snapshotId));
         CHECK(!memcmp(result.list.snapshotId, query.snapshotId, sizeof(query.snapshotId)));
         CHECK(result.list.offset == offset);
@@ -338,8 +381,11 @@ void checkRestored() {
         for (size_t i = 0; i < count; ++i, ++offset) {
             TaskSnapshotRecord record;
             CHECK(taskListRecordAt(result.list, i, record));
-            CHECK(record.taskId == offset + 1 && !record.enabled && record.definitionRevision == 1);
-            CHECK(record.timing.durationMillis == 1800000 + offset);
+            const bool enabled = sequence != 0 && offset == 1;
+            CHECK(record.taskId == offset + 1 && record.enabled == enabled && record.definitionRevision == 1);
+            CHECK(record.startSequence == (enabled ? sequence : 0));
+            CHECK(record.progress == (enabled ? progress : TaskProgress::None));
+            CHECK(record.timing.durationMillis == (enabled ? countdownMs : 1800000 + offset));
             CHECK(record.keyLength == 5 && !memcmp(record.key, "power", 5));
             CHECK(record.valueLength == 1 && record.value[0] == (offset % 2 ? 0xf5 : 0xf4));
         }
@@ -347,7 +393,59 @@ void checkRestored() {
     CHECK(hw::blobs == before && hw::writes == writes && !hw::clears);
 }
 
+void checkRestored() {
+    const auto before = hw::blobs;
+    const auto writes = hw::writes, starts = hw::starts;
+    ListFixture fresh;
+    CHECK(hw::starts == starts && !hw::manager && hw::direct && fresh.native.extension().taskServiceReady());
+    fresh.negotiate();
+    readRows(fresh, 4, 0, TaskProgress::None);
+    CHECK(hw::blobs == before && hw::writes == writes && !hw::clears);
+}
+
+void checkInterrupted() {
+    checkCountdown(5, 1, TaskProgress::CountdownArmed);
+    const auto before = hw::blobs;
+    const auto writes = hw::writes, starts = hw::starts;
+    ListFixture fresh(true);
+    CHECK(fresh.power.onWrite(observePower));
+    fresh.poll(4);
+    // The product cannot acknowledge a healthy task service before the first
+    // cold-boot write credit durably records the interrupted countdown.
+    hw::now += 5999;
+    fresh.poll(2);
+    CHECK(!fresh.native.extension().taskServiceReady() && !powerCalls);
+    CHECK(hw::writes == writes && hw::blobs == before);
+    ++hw::now;
+    fresh.poll(3);
+    CHECK(fresh.native.extension().taskServiceReady() && !powerCalls);
+    CHECK(hw::starts == starts && !hw::manager && hw::direct && hw::writes == writes + 1);
+    checkCountdown(5, 1, TaskProgress::Interrupted);
+    fresh.connectDirect();
+    fresh.negotiate();
+    readRows(fresh, 5, 1, TaskProgress::Interrupted);
+    // Let the original start cooldown and the write budget replenish. Merely
+    // waiting, reading and reconnecting must not resume the old countdown.
+    hw::now += 30000;
+    fresh.poll(3);
+    CHECK(!powerCalls && hw::writes == writes + 1);
+    startCountdown(fresh, 5);
+    checkCountdown(6, 2, TaskProgress::CountdownArmed);
+    hw::now += countdownMs - 1;
+    fresh.poll(2);
+    CHECK(!powerCalls && hw::writes == writes + 2);
+    ++hw::now;
+    fresh.poll(3);
+    CHECK(powerCalls == 1 && hw::writes == writes + 4);
+    checkCountdown(6, 2, TaskProgress::Completed);
+    readRows(fresh, 6, 2, TaskProgress::Completed);
+    CHECK(powerCalls == 1 && hw::writes == writes + 4 && hw::blobs.size() == before.size());
+    for (const auto& item : before)
+        if (item.first != "bl_v2_tasks") CHECK(hw::blobs.at(item.first) == item.second);
+}
+
 void migrate(const std::string& scenario) {
+    const bool interrupted = scenario == "roundtrip-interrupted";
     manualBoot();
     const auto original = hw::blobs;
     const auto writes = hw::writes;
@@ -366,6 +464,7 @@ void migrate(const std::string& scenario) {
     };
     {
         ListFixture f(true);
+        if (interrupted) CHECK(f.power.onWrite(observePower));
         f.poll(4);
         CHECK(hw::manager && !hw::direct && hw::schemes == std::vector<int>({0}));
         CHECK(!f.native.extension().taskServiceReady());
@@ -390,13 +489,24 @@ void migrate(const std::string& scenario) {
             return;
         }
         bootstrap();
-        if (scenario == "softap" || scenario == "softap-no-info" || scenario == "softap-reconnect") {
+        if (scenario == "softap" || scenario == "softap-no-info" || scenario == "softap-reconnect" || interrupted) {
             getInfo(true);
             CHECK(nativeStep(f, requestBody(1, 1, 10))[2] == 1);
             f.poll(6);
             CHECK(hw::schemes == std::vector<int>({0, 1}) && !hw::direct && hw::manager);
             reconnect();
             if (scenario != "softap-no-info") getInfo(true);
+            if (interrupted) {
+                CHECK(nativeStep(f, requestBody(2, 1, 10))[2] == 3);
+                CHECK(nativeStep(f, requestBody(1, 0, 12))[2] == 1);
+                f.poll(6);
+                CHECK(hw::schemes == std::vector<int>({0, 1, 0}) && hw::manager && !hw::direct);
+                CHECK(!f.native.extension().taskServiceReady());
+                reconnect();
+                getInfo(true);
+                CHECK(nativeStep(f, requestBody(2, 0, 12))[2] == 3);
+                CHECK(hw::writes == writes + 1 && !hw::blobs.count("bl_v2_tasks"));
+            }
             if (scenario == "softap-reconnect") {
                 // The first route disappears after a status challenge.
                 // Reconnect, read the same identity and query the original
@@ -420,7 +530,7 @@ void migrate(const std::string& scenario) {
         } else {
             CHECK(hw::direct && f.product.status().networkReady);
             f.connectDirect();
-            fillTasks(f);
+            fillTasks(f, interrupted);
         }
     }
     CHECK(!hw::manager && !hw::direct && !hw::overlaps);
@@ -468,6 +578,8 @@ void resume(const std::string& scenario) {
         fresh.negotiate();
         CHECK(hw::direct && !hw::manager && hw::starts == starts);
         CHECK(fresh.native.extension().taskServiceReady() && !hw::blobs.count("bl_v2_tasks"));
+    } else if (scenario == "roundtrip-interrupted") {
+        checkInterrupted();
     } else {
         CHECK(scenario == "ble" || scenario == "softap" || scenario == "softap-reconnect");
         checkRestored();
