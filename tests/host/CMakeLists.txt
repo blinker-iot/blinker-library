@@ -518,6 +518,7 @@ foreach(boot_case missing missing-metadata single-slot small-metadata factory st
         capacity-factory capacity-classic capacity-next-larger
         trial-bad-timeout trial-healthy trial-timeout trial-late-healthy trial-failed trial-unknown
         trial-changed trial-lost-fallback trial-stable trial-new trial-business
+        trial-business-recover trial-business-late trial-business-wrap
         bad-query empty-record stable new aborted stale-review no-fallback lost-fallback
         confirm rollback confirm-error confirm-unreadable confirm-changed rollback-error rollback-mismatch)
     add_test(NAME blinker_esp32_ota_boot_${boot_case} COMMAND blinker_esp32_ota_boot_tests ${boot_case})

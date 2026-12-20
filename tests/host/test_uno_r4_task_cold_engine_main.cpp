@@ -4,6 +4,12 @@
 #include "UnoR4TaskStorage.h"
 #include "BlinkerV2/runtime/TaskEngine.h"
 #include "support/TaskAuthorityFixture.h"
+#include "BlinkerV2/api/Product.h"
+#include "BlinkerV2/api/TaskProductLifecycle.h"
+#include "BlinkerV2/runtime/TaskTimeEnvironment.h"
+#include "BlinkerV2/runtime/TimeSyncService.h"
+#include "BlinkerV2/arduino/platform/TaskModule.h"
+#include <functional>
 using namespace blinker;
 #define CHECK(x) do { if (!(x)) { std::cerr << "line " << __LINE__ << ": " #x << '\n'; std::exit(1); } } while(0)
 struct Env : ITaskEnvironment {
@@ -216,7 +222,244 @@ void uncertainCompletionNeverReplays() {
     }
 }
 
+// Real Product, task engine, UNO journal and time service. The host supplies
+// Preferences, connectivity, authority, the monotonic tick and the time reply.
+namespace delayed_uno_product {
+struct Tick : IClock {
+    uint32_t now = 0;
+    uint32_t monotonicMillis() const override { return now; }
+    bool unixTime(uint64_t& out) const override {
+        out = 0;
+        return false;
+    }
+};
+
+struct Random : IRandom {
+    Result fill(MutableByteSpan out) override {
+        std::memset(out.data, 7, out.size);
+        return Result::success();
+    }
+};
+
+struct Transport : IProductLifecycle {
+    IClock& tick;
+    IRandom& random;
+    TaskTimeEnvironment& environment;
+    std::function<void()> deliverNetworkState;
+
+    Transport(IClock& clock, IRandom& rng, TaskTimeEnvironment& env)
+        : tick(clock), random(rng), environment(env) {}
+
+    Result attach(Client& client) override { return client.setMonotonicClock(&tick); }
+
+    // Match WiFiProduct: bind the task environment, then let Client configure
+    // the same time service during Product::begin().
+    Result attachTime(Client& client, ITimeSync& service) override {
+        const Result attached = environment.attach(service);
+        return attached ? client.setTimeSync(service, tick, random) : attached;
+    }
+
+    Result start() override { return Result::success(); }
+    void poll(uint32_t) override { deliverNetworkState(); }
+    void stop() override {}
+    ProductLifecycleStatus status() const override { return ProductLifecycleStatus(); }
+    ProductCapabilities capabilities() const override { return ProductCapabilities(); }
+};
+
+struct Fixture {
+    typedef integration::official_detail::TaskModule<4> Module;
+    Tick tick;
+    Random random;
+    TimeSyncService time;
+    bool network = false;
+    bool authorized = false;
+    unsigned calls = 0U;
+    static Fixture* active;
+    TaskTimeEnvironment environment;
+    PropertySpec<bool> spec;
+    Property<bool> power;
+    DeviceSchema<Property<bool>> schema;
+    Device device;
+    TaskPropertyBinding bindings[1];
+    TaskPropertyTarget target;
+    RenesasUnoPreferencesBlobBank bank;
+    RenesasUnoTaskSnapshotBlobStore<4> blob;
+    Module module;
+    Transport transport;
+    TaskProductLifecycle<Module> lifecycle;
+    Product product;
+
+    static void scope(void* context, TaskAuthorityObservation& out) {
+        const Fixture& f = *static_cast<Fixture*>(context);
+        out = TaskAuthorityObservation();
+        if (f.network && f.authorized) {
+            out.binding = testAuthority();
+            out.state = TaskAuthorityState::Current;
+        }
+    }
+
+    static void writePower(bool value) {
+        CHECK(active && value);
+        ++active->calls;
+        CHECK(active->power.report(value));
+    }
+
+    Fixture()
+        : environment(&scope, this), spec("power", readWrite()), power(spec),
+          schema(power), device(schema), bindings{TaskPropertyBinding(power)},
+          target(bindings, 1U), bank(), blob(bank, r4Policy().maximumCommitMillis),
+          module(blob, environment, target, r4Policy()), transport(tick, random, environment),
+          lifecycle(transport, module, target), product(device, lifecycle) {
+        CHECK(!active);
+        active = this;
+        CHECK(bank.begin());
+        CHECK(power.onWrite(&writePower));
+        transport.deliverNetworkState = [this]() { lifecycle.setTaskReady(network); };
+        lifecycle.setTaskReady(false);
+        CHECK(product.begin(&time));
+    }
+
+    ~Fixture() {
+        product.end();
+        bank.end();
+        active = nullptr;
+    }
+
+    void poll() { product.run(1000U); }
+
+    TaskSnapshotRecord at(size_t index) {
+        TaskSnapshotRecord out;
+        CHECK(module.engine().recordAt(index, out));
+        return out;
+    }
+
+    void synchronize(uint64_t utc) {
+        TimeSyncPeer peer;
+        peer.authenticated = true;
+        peer.permissions = kAuthorizationPermissionControl;
+        peer.features = bbp2::FeatureTimeSync;
+        peer.source = WallTimeSource::Server;
+        peer.sessionId = 1;
+        uint8_t request[32], reply[32];
+        size_t n = 0;
+        CHECK(time.request(peer, 1, MutableByteSpan(request, sizeof request), n));
+        bbp2::TimeResponseView sample;
+        CHECK(bbp2::decodeTimeRequest(ByteView(request, n), sample.nonce));
+        sample.utcAtReplyMillis = utc;
+        sample.uncertaintyMillis = 100;
+        CHECK(bbp2::encodeTimeResponse(sample, MutableByteSpan(reply, sizeof reply), n));
+        bbp2::FrameView frame;
+        frame.header.kind = static_cast<uint8_t>(bbp2::MessageKind::TimeResponse);
+        frame.header.sequence = 1;
+        frame.header.flags = bbp2::FlagIsResponse;
+        frame.body = ByteView(reply, n);
+        CHECK(time.receive(peer, frame));
+    }
+};
+
+Fixture* Fixture::active = nullptr;
+
+void seedJournal(Env& e, uint64_t due) {
+    Target target;
+    Boot seed(e, target, r4Policy());
+    initializeR4(seed, e);
+
+    TaskMutation first = create();
+    first.definition.timing.durationMillis = 30000U;
+    seed.mutate(first);
+    e.advance(60000U);
+    seed.mutate(start());
+
+    TaskMutation second = first;
+    second.requestId[0] = 3;
+    second.expectedRevision = 2;
+    e.advance(60000U);
+    seed.mutate(second);
+    TaskMutation arm = start();
+    arm.requestId[0] = 4;
+    arm.taskId = 2;
+    arm.expectedRevision = 3;
+    e.advance(60000U);
+    seed.mutate(arm);
+
+    TaskMutation calendar = create();
+    calendar.requestId[0] = 5;
+    calendar.expectedRevision = 4;
+    calendar.definition.timing = TaskTiming();
+    calendar.definition.timing.kind = TaskTimingKind::UtcOnce;
+    calendar.definition.timing.utcMillis = due;
+    e.advance(60000U);
+    seed.mutate(calendar);
+
+    // Model a reset after claiming the second countdown, before its outcome
+    // was journaled. The first countdown is still armed in durable storage.
+    TaskSnapshotHeader header;
+    TaskSnapshotRecord records[4];
+    size_t count = 0;
+    CHECK(seed.store.load(header, records, 4, count));
+    CHECK(count == 3U && target.calls == 0U);
+    CHECK(records[0].progress == TaskProgress::CountdownArmed);
+    CHECK(records[1].progress == TaskProgress::CountdownArmed);
+    records[1].progress = TaskProgress::Claimed;
+    CHECK(seed.store.replace(header, records, count));
+}
+
+void run() {
+    fake_preferences::reset();
+    Env e;
+    const uint64_t due = e.utc + 600000U;
+    seedJournal(e, due);
+    fake_preferences::reboot();
+    Fixture f;
+
+    // A network handoff during transport.poll admits tasks on the next poll.
+    f.poll();
+    CHECK(f.module.engine().state() == TaskEngineState::Uninitialized && !f.calls);
+    f.network = true;
+    f.poll();
+    CHECK(f.module.engine().state() == TaskEngineState::Uninitialized && !f.calls);
+    f.poll();
+    CHECK(f.module.engine().state() == TaskEngineState::AwaitingAuthority && !f.calls);
+
+    f.authorized = true;
+    f.tick.now += 60000U;
+    f.poll();
+    CHECK(f.module.engine().state() == TaskEngineState::Ready && !f.calls);
+    CHECK(f.at(0).progress == TaskProgress::Interrupted);
+    CHECK(f.at(1).progress == TaskProgress::Claimed);
+    CHECK(f.at(2).consumedUtcMillis == 0U);
+    TaskObservation observation;
+    f.environment.observe(observation);
+    CHECK(observation.time.state == WallClockState::Unsynchronized);
+
+    f.synchronize(due - 1000U);
+    f.poll();
+    CHECK(!f.calls);
+    f.tick.now += 999U;
+    f.poll();
+    f.environment.observe(observation);
+    CHECK(observation.time.state == WallClockState::Synchronized);
+    CHECK(observation.time.utcMillis == due - 1U);
+    CHECK(!f.calls && f.at(2).consumedUtcMillis == 0U);
+    ++f.tick.now;
+    f.poll();
+    CHECK(f.calls == 1U);
+    CHECK(f.at(2).progress == TaskProgress::Completed);
+    CHECK(f.at(2).consumedUtcMillis == due);
+
+    f.tick.now += 1000U;
+    f.poll();
+    f.poll();
+    CHECK(f.calls == 1U);
+    CHECK(f.at(0).progress == TaskProgress::Interrupted);
+    CHECK(f.at(1).progress == TaskProgress::Claimed);
+    std::cout << "UNO lifecycle: delayed network and authority, interrupted countdown, "
+                 "retained claim, synchronized calendar without replay\n";
+}
+} // namespace delayed_uno_product
+
 int main() {
+    delayed_uno_product::run();
     interruptedCountdown();
     claimedNeverReplays();
     uncertainCreateColdRecovery();

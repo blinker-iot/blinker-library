@@ -280,6 +280,50 @@ void businessChecks() {
     CHECK(app.observe(start + 21000U, false, true, 0) == TrialHealth::Waiting);
 }
 
+// Each CTest process models one boot. The real decision guard is boot-wide.
+void businessTrial() {
+    const bool recovered = test("trial-business-recover");
+    const bool late = test("trial-business-late");
+    const bool wrap = test("trial-business-wrap");
+    CHECK(recovered || late || wrap);
+    const uint32_t origin = wrap ? 0xfffff000U : 1000U;
+    BootTrial coupled;
+    PowerTrialHealth continuity;
+    CHECK(coupled.begin(origin, 120000U) == TrialState::Waiting);
+    auto observe = [&](uint32_t elapsed, bool ready) {
+        const uint32_t now = origin + elapsed;
+        const TrialHealth verdict = continuity.observe(now, false, ready, 1000U + elapsed / 1000U);
+        if (elapsed == 120000U) CHECK(verdict == (wrap ? TrialHealth::Healthy : TrialHealth::Waiting));
+        return coupled.poll(now, verdict);
+    };
+    // Model a loss of readiness during provisioning, without a radio switch.
+    for (uint32_t elapsed = 0; elapsed <= 4000U; elapsed += 1000U)
+        CHECK(observe(elapsed, true) == TrialState::Waiting);
+    CHECK(!accepts && !rejects);
+    CHECK(observe(4500U, false) == TrialState::Waiting);
+
+    // Recovery must restart the five-second health window while retaining
+    // the original deadline. Even a healthy verdict at that instant is late.
+    const uint32_t resumed = recovered ? 5000U : late ? 116000U : 115000U;
+    const uint32_t decision = recovered ? 10000U : 120000U;
+    for (uint32_t elapsed = resumed; elapsed < decision; elapsed += 1000U) {
+        CHECK(observe(elapsed, true) == TrialState::Waiting);
+        CHECK(!accepts && !rejects);
+    }
+    if (recovered) {
+        CHECK(observe(decision, true) == TrialState::HealthConfirmed);
+        CHECK(accepts == 1 && !rejects && image == ESP_OTA_IMG_VALID);
+    } else {
+        CHECK(observe(decision, true) == TrialState::RollbackSelected);
+        CHECK(!accepts && rejects == 1 && image == ESP_OTA_IMG_INVALID && boot == &previous);
+    }
+    const TrialState terminal = coupled.state();
+    CHECK(observe(121000U, true) == terminal);
+    CHECK(coupled.poll(uint32_t(origin + 122000U), TrialHealth::Failed) == terminal);
+    CHECK(accepts == unsigned(recovered) && rejects == unsigned(!recovered));
+    CHECK(!restarts); // Selecting fallback does not itself prove a reboot.
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     mode = argv[1];
@@ -291,6 +335,7 @@ int main(int argc, char** argv) {
     if (!std::strncmp(mode, "watch-", 6)) { watchdogCases(); return 0; }
     if (!std::strncmp(mode, "capacity-", 9)) { capacityCases(); return 0; }
     if (test("trial-business")) { businessChecks(); return 0; }
+    if (!std::strncmp(mode, "trial-business-", 15)) { businessTrial(); return 0; }
     if (!std::strncmp(mode, "trial-", 6)) { trialCases(); return 0; }
     if (test("single-slot")) slots = 1;
     if (test("small-metadata")) metadata.size = 4096;
