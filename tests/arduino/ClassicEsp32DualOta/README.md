@@ -150,6 +150,28 @@ still have no OTA destination.
 
 ## Measurements
 
+### Matched full builds from library source `c8b1032b`
+
+Both runs compiled 1,724 units with `--mode full`, including the
+provisioning re-entry changes in `408ec461`. They used the same sketch
+and library identity. The verifier matched each binary to its own ELF
+and partition table and found all 42 required executable functions.
+
+| Flash layout | Application bytes | Bytes per app region | Free bytes | Free after sector rounding |
+| --- | ---: | ---: | ---: | ---: |
+| 2 MiB, one factory app | 1,418,096 | 1,966,080 | 547,984 | 544,768 |
+| 4 MiB, two optional app slots | 1,418,096 | 1,769,472 | 351,376 | 348,160 |
+
+On 2 MiB, splitting the available space into equal slots gives at most
+983,040 bytes per slot, a deficit of 435,056 bytes. The factory layout
+has no update destination. On 4 MiB, the original 1,310,720-byte slots
+are 107,376 bytes too small. The optional layout below fits both slots.
+Check the installed partition table before considering an update.
+
+The 4 MiB run also verified a test packet with an ephemeral key. Both
+images are offline fixtures. These checks leave device provisioning,
+task recovery after power loss, and booting an updated image unverified.
+
 ### Native NimBLE builds from library source `8a6814ed`
 
 Both builds linked the same sketch and library identity. The checks found
