@@ -121,7 +121,8 @@ void boot(const WifiCredentialProfile& expected, bool confirmed) {
     assert(hw::writes == writes && !EEPROM.commits);
 }
 
-bool join(const WifiCredentialProfile& expected, const char* scenario, bool confirmed) {
+bool join(const WifiCredentialProfile& expected, const char* scenario, bool confirmed,
+          const char* lostAddress = nullptr) {
     hw::mode = scenario;
     boot(expected, confirmed);
     WifiCredentialStoreConfig config;
@@ -156,6 +157,34 @@ bool join(const WifiCredentialProfile& expected, const char* scenario, bool conf
         assert(lifecycle.online() && hw::configReads == reads && hw::writes == writes + expectedWrites);
     } else {
         assert(lifecycle.state() == WifiConnectionState::ConfirmingCandidate);
+    }
+    if (lostAddress) {
+        // Keep WL_CONNECTED while DHCP loses the address. This can coincide
+        // with the first persistence retry after an interrupted confirmation.
+        const unsigned trials = hw::trials, reads = hw::configReads;
+        hw::mode = lostAddress;
+        hw::now = 1000;
+        assert(WiFi.status() == WL_CONNECTED);
+        lifecycle.poll();
+        if (lifecycle.state() != WifiConnectionState::RetryBackoff) {
+            std::cerr << "ESP8266 " << scenario << " after " << lostAddress
+                      << " stayed in state " << unsigned(lifecycle.state()) << '\n';
+            return false;
+        }
+        assert(lifecycle.lastError() == ErrorCode::NotConnected && !lifecycle.online());
+        assert(lifecycle.confirmedProfile() == ok && station.state() == WifiStationState::Stopped);
+        assert(hw::writes == writes + expectedWrites && hw::configReads == reads);
+        if (ok) {
+            hw::mode = "normal";
+            hw::now += 4999;
+            lifecycle.poll();
+            assert(!lifecycle.online() && hw::trials == trials);
+            ++hw::now;
+            lifecycle.poll();
+            assert(!lifecycle.online() && hw::trials == trials + 1);
+            lifecycle.poll();
+            assert(lifecycle.online() && hw::configReads == reads + 1 && hw::writes == writes + expectedWrites);
+        }
     }
     return true;
 }
@@ -206,6 +235,12 @@ int run(const Esp8266TaskReferenceLayout& slots, const WifiCredentialProfile& ex
     }
     for (const char* scenario : {"normal", "torn", "lost-ack"}) {
         hw::flash = seeded;
+        for (const char* loss : {"no-ip", "bad-ip"}) {
+            good &= join(expected, scenario, false, loss);
+            assert(!memcmp(seeded.data() + slots.slot0, hw::flash.data() + slots.slot0,
+                           seeded.size() - slots.slot0));
+            hw::flash = seeded;
+        }
         assert(join(expected, scenario, false));
         assert(!memcmp(seeded.data() + slots.slot0, hw::flash.data() + slots.slot0,
                        seeded.size() - slots.slot0));

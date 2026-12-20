@@ -81,7 +81,7 @@ python tests/arduino/Esp8266SetupTasks/check_interop.py --core <Arduino-ESP8266-
 
 在 APP 工作树另运行 `node node_modules/vitest/vitest.mjs run src/app/tools/esp8266-provision/esp8266-setup.spec.ts`。
 
-验证首次联网、正式连接与四任务恢复时，给上面的 Python 命令追加 `--window-core <Release/blinker_device_v2_core.lib>`。使用与本工作树匹配的 x64 MSVC Release 便携核心库。测试直接编入示例的 `prepare()`、原生窗口、站点适配和原子存储。Node 通过标准输入输出提供 APP 实际生成的两条密文。
+验证首次联网、正式连接与四任务恢复时，给上面的 Python 命令追加 `--window-core <Release/blinker_device_v2_core.lib>`。使用与本工作树匹配的 x64 MSVC Release 便携核心库。脚本从库目录或上一级的 CMakeCache.txt 读取资源配置及通道容量，保证测试程序和库的对象布局一致。没有配套 CMake 记录的独立库须使用 Arduino 默认资源配置。测试直接编入示例的 `prepare()`、原生窗口、站点适配和原子存储。Node 通过标准输入输出提供 APP 实际生成的两条密文。
 
 成功首配后，`tests/internal/esp8266_atomic_bank/setup_tasks.h` 用首配生成的实例和合成授权写入四个 UTC 定时。在同一份模拟 Flash 上重建 `WifiConnectionLifecycle` 与 `Esp8266TaskModule<4>`，核验异常连接不误写确认记录、确认写入中断和回执丢失时保留任务。重启后先等授权和校时，首个到期任务执行一次。在下一次重启中重复同一时间段不再执行。另加 `--starter` 可单独验证无任务的首次联网镜像。
 

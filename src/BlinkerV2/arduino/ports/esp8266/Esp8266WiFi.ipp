@@ -10,10 +10,13 @@ extern "C" {
 namespace blinker {
 namespace esp8266_wifi_detail {
 
-inline bool stationReady() {
+inline bool hasUsableAddress() {
     const IPAddress ip = WiFi.localIP();
-    return WiFi.getMode() == WIFI_STA && ip[0] != 0 && ip[0] != 127 &&
-           ip[0] < 224 && WiFi.status() == WL_CONNECTED;
+    return ip[0] != 0 && ip[0] != 127 && ip[0] < 224;
+}
+
+inline bool stationReady() {
+    return hasUsableAddress() && WiFi.getMode() == WIFI_STA && WiFi.status() == WL_CONNECTED;
 }
 
 // Do not borrow the caller's ByteViews or retain another plaintext password
@@ -113,6 +116,11 @@ inline void Esp8266WifiStation::poll() {
             // a cold boot. Leave retries and deadlines to the lifecycle.
             if (!matchesPending() || !esp8266_wifi_detail::stationReady()) return;
             clearPending();
+        } else if (!esp8266_wifi_detail::hasUsableAddress()) {
+            // The SDK reports link status and the station address separately.
+            // Let the lifecycle retry before using or confirming a lost link.
+            fail(ErrorCode::NotConnected);
+            return;
         }
         state_ = WifiStationState::Connected;
         lastError_ = ErrorCode::Ok;

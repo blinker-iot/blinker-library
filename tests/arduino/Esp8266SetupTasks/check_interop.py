@@ -7,6 +7,33 @@ import tempfile
 here = Path(__file__).resolve().parent
 repo = here.parents[2]
 
+def window_defines(library: Path) -> list[str]:
+    """Mirror the host core's build-wide layout flags in the sketch translation unit."""
+    for folder in (library.parent, library.parent.parent):
+        cache = folder / "CMakeCache.txt"
+        if not cache.is_file():
+            continue
+        flags = {}
+        for row in cache.read_text(encoding="utf-8").splitlines():
+            entry, _, value = row.partition("=")
+            flags[entry.partition(":")[0]] = value
+        if "BLINKER_HOST_RESOURCE_PROFILE" not in flags:
+            continue
+        result = []
+        for key in ("RESOURCE_PROFILE", "MAX_TRANSPORTS", "MAX_PEER_SESSIONS"):
+            value = flags.get("BLINKER_HOST_" + key, "")
+            if not value and key != "RESOURCE_PROFILE":
+                continue
+            if not value.isascii() or not value.isdecimal() or (
+                key == "RESOURCE_PROFILE" and value not in ("1", "2", "3")
+            ):
+                raise ValueError(f"Invalid host {key} in {cache}")
+            result.append(f"/DBLINKER_{key}={value}")
+        return result
+    # Standalone non-CMake libraries must use the Arduino defaults.
+    return []
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--core", required=True, type=Path)
@@ -41,7 +68,9 @@ if __name__ == "__main__":
         link = []
         if args.window_core:
             host = repo / "tests/internal/esp8266_atomic_bank/setup_window.cpp"
-            link = [str(args.window_core.resolve(strict=True))]
+            library = args.window_core.resolve(strict=True)
+            link = [str(library)]
+            cl.extend(window_defines(library))
             cl.append(f"/I{host.parent}")
             if args.starter:
                 cl.append("/DBLINKER_ESP8266_BOOTSTRAP_WINDOW=1")
