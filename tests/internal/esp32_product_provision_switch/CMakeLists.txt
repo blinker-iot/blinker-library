@@ -98,7 +98,8 @@ target_compile_definitions(pilot_display PRIVATE $<TARGET_PROPERTY:network_maint
 add_test(NAME actual_pilot_display COMMAND pilot_display panel readings)
 add_test(NAME actual_pilot_periodic COMMAND pilot_migration panel periodic)
 add_test(NAME actual_pilot_display_periodic COMMAND pilot_display panel periodic)
-foreach(case ble softap softap-reconnect softap-no-info wifi-only bootstrap-only roundtrip-interrupted)
+foreach(case ble softap softap-reconnect softap-no-info wifi-only bootstrap-only roundtrip-interrupted
+             roundtrip-wifi-unavailable)
  add_test(NAME actual_pilot_migration_${case} COMMAND "${CMAKE_COMMAND}"
           "-DPROGRAM=$<TARGET_FILE:pilot_migration>" "-DSCENARIO=${case}"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/pilot_migration.cmake")

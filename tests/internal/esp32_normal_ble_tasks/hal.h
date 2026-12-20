@@ -35,6 +35,8 @@ inline size_t failPacketAbove=0;
 inline bool holdDisconnect=false;
 inline unsigned sendAttempts=0,disconnectRequests=0;
 inline std::function<void()> onLinkPoll,onSendPacket,onCloudConnect;
+inline bool wifiUnavailable=false;
+inline unsigned wifiJoinFailures=0;
 inline uint8_t expectedGrantDigest[32]={};
 inline unsigned signatureCalls=0;
 inline bool rejectSignature=false;
@@ -127,9 +129,20 @@ public:void setCACert(const char*){}template<class T>int connect(T,uint16_t,int3
 };
 class FixtureStation:public IWifiStation{
  WifiStationState s_=WifiStationState::Stopped;
-public:Result start(const WifiNetworkConfig&)override{s_=WifiStationState::Connected;return Result::success();}
- void poll()override{}void stop()override{s_=WifiStationState::Stopped;}
- WifiStationState state()const override{return s_;}ErrorCode lastError()const override{return ErrorCode::Ok;}
+public:
+ Result start(const WifiNetworkConfig&)override{
+  s_=native_fixture::wifiUnavailable?WifiStationState::Connecting:WifiStationState::Connected;
+  return Result::success();
+ }
+ void poll()override{
+  if(s_==WifiStationState::Connecting){
+   s_=WifiStationState::Failed;
+   ++native_fixture::wifiJoinFailures;
+  }
+ }
+ void stop()override{s_=WifiStationState::Stopped;}
+ WifiStationState state()const override{return s_;}
+ ErrorCode lastError()const override{return s_==WifiStationState::Failed?ErrorCode::NotConnected:ErrorCode::Ok;}
 };
 class Esp32WifiNetworkPlatform{
  Esp32NvsAtomicBlobStore instance_{{"instance"}},selector_{{"selector"}},slot0_{{"wifi0"}},slot1_{{"wifi1"}};

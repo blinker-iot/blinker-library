@@ -410,6 +410,8 @@ void checkInterrupted() {
     ListFixture fresh(true);
     CHECK(fresh.power.onWrite(observePower));
     fresh.poll(4);
+    const auto joinFailures = hw::wifiJoinFailures;
+    if (hw::wifiUnavailable) CHECK(joinFailures && !fresh.product.status().networkReady);
     // The product cannot acknowledge a healthy task service before the first
     // cold-boot write credit durably records the interrupted countdown.
     hw::now += 5999;
@@ -424,12 +426,16 @@ void checkInterrupted() {
     fresh.connectDirect();
     fresh.negotiate();
     readRows(fresh, 5, 1, TaskProgress::Interrupted);
+    if (hw::wifiUnavailable) {
+        CHECK(hw::wifiJoinFailures > joinFailures && !fresh.product.status().networkReady);
+    }
     // Let the original start cooldown and the write budget replenish. Merely
     // waiting, reading and reconnecting must not resume the old countdown.
     hw::now += 30000;
     fresh.poll(3);
     CHECK(!powerCalls && hw::writes == writes + 1);
     startCountdown(fresh, 5);
+    if (hw::wifiUnavailable) CHECK(!fresh.product.status().networkReady && hw::direct);
     checkCountdown(6, 2, TaskProgress::CountdownArmed);
     hw::now += countdownMs - 1;
     fresh.poll(2);
@@ -439,13 +445,16 @@ void checkInterrupted() {
     CHECK(powerCalls == 1 && hw::writes == writes + 4);
     checkCountdown(6, 2, TaskProgress::Completed);
     readRows(fresh, 6, 2, TaskProgress::Completed);
+    if (hw::wifiUnavailable) {
+        CHECK(!fresh.product.status().networkReady && hw::direct && !hw::manager && hw::starts == starts);
+    }
     CHECK(powerCalls == 1 && hw::writes == writes + 4 && hw::blobs.size() == before.size());
     for (const auto& item : before)
         if (item.first != "bl_v2_tasks") CHECK(hw::blobs.at(item.first) == item.second);
 }
 
 void migrate(const std::string& scenario) {
-    const bool interrupted = scenario == "roundtrip-interrupted";
+    const bool interrupted = scenario == "roundtrip-interrupted" || scenario == "roundtrip-wifi-unavailable";
     manualBoot();
     const auto original = hw::blobs;
     const auto writes = hw::writes;
@@ -580,6 +589,17 @@ void resume(const std::string& scenario) {
         CHECK(fresh.native.extension().taskServiceReady() && !hw::blobs.count("bl_v2_tasks"));
     } else if (scenario == "roundtrip-interrupted") {
         checkInterrupted();
+    } else if (scenario == "roundtrip-wifi-unavailable") {
+        // Already provisioned dual product. Only the AP disappears, before
+        // product startup. Keep both installed roots and the confirmed profile.
+        unsigned cloudDials = 0;
+        struct ResetOffline {
+            ~ResetOffline() { hw::onCloudConnect = nullptr; hw::wifiUnavailable = false; }
+        } resetOffline;
+        hw::wifiUnavailable = true;
+        hw::onCloudConnect = [&cloudDials] { ++cloudDials; };
+        checkInterrupted();
+        CHECK(!cloudDials);
     } else {
         CHECK(scenario == "ble" || scenario == "softap" || scenario == "softap-reconnect");
         checkRestored();
