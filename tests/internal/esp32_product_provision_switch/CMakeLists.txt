@@ -82,6 +82,7 @@ target_include_directories(network_maintenance_without_ble_tasks PRIVATE "../esp
 target_compile_definitions(network_maintenance_without_ble_tasks PRIVATE $<TARGET_PROPERTY:network_maintenance_direct,COMPILE_DEFINITIONS>)
 add_test(NAME actual_network_secure_task_damaged COMMAND network_maintenance_secure task-damaged)
 add_test(NAME actual_network_secure_task_health COMMAND network_maintenance_secure task-health)
+add_test(NAME actual_network_secure_task_empty_recovery COMMAND network_maintenance_secure task-empty-recovery)
 add_test(NAME actual_network_secure_task_occupied-collect COMMAND network_maintenance_secure task-occupied-collect)
 foreach(case cloud-start cloud-collect cloud-disconnect cloud-limit cloud-partial cloud-idle)
  add_test(NAME actual_network_secure_${case} COMMAND network_maintenance_secure ${case})

@@ -99,6 +99,50 @@ void check(const std::string& scenario) {
     const bool limited = scenario == "limited";
     if (limited) fixturePermissions = kControllerPermissionObserve | kControllerPermissionControl;
     seed();
+    const uint32_t taskFeatures = bbp2::FeatureTaskManagement | bbp2::FeatureAdminBleTaskDeviceProof |
+                                  bbp2::FeatureAdminBleTaskTypedGrant;
+#if BLINKER_ENABLE_ADMIN_BLE_TASK_MANAGEMENT
+    if (scenario == "task-empty-recovery") {
+        Fixture f(true); // Defer the first product poll until the fault is installed.
+        auto& service = f.native.extension();
+        const auto baseline = hw::blobs;
+        const auto writes = hw::writes, clears = hw::clears;
+        CHECK(!baseline.count("bl_v2_tasks"));
+        unsigned taskLoads = 0;
+        // Hide the synthetic access blob only for the management start read,
+        // after owner selection and the empty task store load have succeeded.
+        decltype(hw::blobs)::node_type hidden;
+        bool injected = false;
+        hw::onLoad = [&](const std::string& key) {
+            if (!hidden.empty()) hw::blobs.insert(std::move(hidden));
+            if (key == "bl_v2_tasks") ++taskLoads;
+            if (!injected && taskLoads && key == "bl_v2_access") {
+                hidden = hw::blobs.extract(key);
+                injected = true;
+            }
+        };
+        f.poll();
+        if (!hidden.empty()) hw::blobs.insert(std::move(hidden));
+        CHECK(injected && service.taskError() == ErrorCode::NotFound);
+        CHECK(!service.taskServiceReady());
+        f.poll(2);
+        CHECK(!service.taskServiceReady()); // No implicit retry.
+        CHECK(service.beginDeviceAccessChange());
+        service.endDeviceAccessChange(Result::success());
+        CHECK(!service.taskServiceReady());
+        f.poll(2);
+        hw::onLoad = nullptr;
+        CHECK(service.taskServiceReady());
+        CHECK(service.taskError() == ErrorCode::Ok);
+        f.connectDirect();
+        f.hello(features);
+        f.authenticate();
+        CHECK((f.hello(features | taskFeatures, true) & taskFeatures) == taskFeatures);
+        (void)f.initializePrepare(); // Verify the admin can open a new exchange without a write.
+        CHECK(taskLoads == 1 && baseline == hw::blobs && writes == hw::writes && clears == hw::clears);
+        return;
+    }
+#endif
     const bool taskOccupiesSlot = scenario == "task-occupied-collect";
     if (scenario == "preserve" || taskOccupiesSlot) seedOwnedTask();
     if (scenario == "foreign") seedPreservedTask();
@@ -119,8 +163,11 @@ void check(const std::string& scenario) {
     // belongs to that owner; the limited connection is still denied below.
     if (scenario == "task-damaged") {
         CHECK(!taskService.taskServiceReady());
+        CHECK(taskService.beginDeviceAccessChange());
+        taskService.endDeviceAccessChange(Result::success());
         f.poll(2);
         CHECK(!taskService.taskServiceReady());
+        CHECK(taskService.taskError() != ErrorCode::Ok);
         verify();
         return;
     }
@@ -152,8 +199,6 @@ void check(const std::string& scenario) {
     const auto request = requestBody(1, 1, 9);
     CHECK(direct(f, request).empty());
     const bool denied = limited || scenario == "foreign";
-    const uint32_t taskFeatures = bbp2::FeatureTaskManagement | bbp2::FeatureAdminBleTaskDeviceProof |
-                                  bbp2::FeatureAdminBleTaskTypedGrant;
     auto negotiated = f.hello(features | (taskOccupiesSlot ? taskFeatures : 0U), true);
     CHECK(bool(negotiated & bbp2::FeatureNetworkMaintenance) == !denied);
     if (taskOccupiesSlot) CHECK((negotiated & taskFeatures) == taskFeatures);

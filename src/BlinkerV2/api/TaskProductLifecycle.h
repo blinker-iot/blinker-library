@@ -119,6 +119,9 @@ private:
             managementStarted_ = true;
             const Result managed = management_->start();
             if (!managed) taskError_ = managed.code();
+            // Empty has no engine poll to retire a previous root-read error.
+            // Only a successful management restart can restore this state.
+            else if (tasks_.engine().state() == TaskEngineState::Empty) taskError_ = ErrorCode::Ok;
         }
         // Optional task failure must not brick ordinary control/recovery.
         // It is visible separately; no task feature is advertised by this seam.
