@@ -221,7 +221,13 @@ void WifiConnectionLifecycle::poll() {
         return;
     }
 
-    station_.poll();
+    // UNO can defer begin() to a later poll while its previous link drops.
+    // Do not launch that join after its deadline, just before rollback.
+    const bool expiredBeforePoll =
+        (state_ == WifiConnectionState::ConnectingCandidate ||
+         state_ == WifiConnectionState::ConnectingConfirmed) &&
+        connectionTimedOut(clock_.monotonicMillis());
+    if (!expiredBeforePoll) station_.poll();
     const WifiStationState stationState = station_.state();
     const uint32_t now = clock_.monotonicMillis();
 
@@ -251,7 +257,7 @@ void WifiConnectionLifecycle::poll() {
     // timeout before accepting its result, but never expire an established
     // link or a durable-confirmation retry that way.
     if (stationState == WifiStationState::Failed ||
-        connectionTimedOut(now)) {
+        expiredBeforePoll || connectionTimedOut(now)) {
         const ErrorCode error = stationState == WifiStationState::Failed
                                     ? station_.lastError()
                                     : ErrorCode::NotConnected;

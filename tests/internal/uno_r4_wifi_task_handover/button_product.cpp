@@ -161,9 +161,9 @@ int firstJoin() {
 
 // The RA4 can restart with a staged password while WiFiS3 still reports
 // the older, same-name link. Simulate the two power domains separately.
-enum class Rejoin { Accepted, Rejected, Stuck, InitialIdle, InitialQueriesFailed, Unresolved };
+enum class Rejoin { Accepted, Rejected, Stuck, InitialIdle, InitialQueriesFailed, Unresolved, DeferredStart };
 
-int sameNameReboot(Rejoin test) {
+int sameNameReboot(Rejoin test, uint32_t beginAtMs = 0U) {
     prefs::reset();
     resetDisconnectedRadio();
     {
@@ -188,6 +188,9 @@ int sameNameReboot(Rejoin test) {
     WiFi.reset();
     const bool missingName = test == Rejoin::InitialQueriesFailed || test == Rejoin::Unresolved;
     const bool stuck = test == Rejoin::Stuck || test == Rejoin::Unresolved;
+    const bool deferred = test == Rejoin::DeferredStart;
+    const bool expired = deferred && beginAtMs >= 30000U;
+    if (deferred) prefs::state().nowMillis = UINT32_MAX - 15000U;
     WiFi.associatedSsid = missingName ? "" : "TEST";
     // WiFiS3 can return idle for a failed initial status query even though the
     // radio still reports the previous association under the old password.
@@ -223,10 +226,19 @@ int sameNameReboot(Rejoin test) {
         }
         WiFi.statusResult = WL_DISCONNECTED;
         WiFi.associatedSsid = nullptr;
-        b.tick();
-        b.tick();
+        // A disconnect observation only queues begin(). The next poll may
+        // fall outside the original join window, even across millis() wrap.
+        b.tick(deferred ? 29748U : 0U);
+        CHECK(!WiFi.beginCalls && !b.lifecycle.status().networkReady);
+        b.tick(deferred ? beginAtMs - 29998U : 0U);
+        if (deferred && WiFi.beginCalls != 1U) {
+            fprintf(stderr, "Deferred join at %lu ms issued %u begins\n",
+                    static_cast<unsigned long>(beginAtMs), WiFi.beginCalls);
+        }
         CHECK(WiFi.beginCalls == 1 && !strcmp(WiFi.lastSsid, "TEST"));
-        CHECK(!strcmp(WiFi.lastPassword, stuck ? "password" : "fixture8"));
+        CHECK(!strcmp(WiFi.lastPassword, stuck || expired ? "password" : "fixture8"));
+        CHECK(!b.lifecycle.status().networkReady);
+        CHECK(prefs::state().putCalls == writes + (stuck || expired ? 1U : 0U));
         if (test == Rejoin::Rejected) {
             WiFi.statusResult = WL_CONNECT_FAILED;
             b.tick();
@@ -239,7 +251,7 @@ int sameNameReboot(Rejoin test) {
     Boot rebooted;
     CHECK(rebooted.start("OTHER", "password"));
     CHECK(!strcmp(WiFi.lastSsid, "TEST"));
-    CHECK(!strcmp(WiFi.lastPassword, stuck || test == Rejoin::Rejected
+    CHECK(!strcmp(WiFi.lastPassword, stuck || expired || test == Rejoin::Rejected
                                      ? "password" : "fixture8"));
     CHECK(rebooted.finishJoin() == 0 && prefs::state().putCalls == writes + 1);
     return 0;
@@ -559,6 +571,7 @@ int main() {
         CHECK(replaceNetwork(test) == 0);
     }
     for (uint32_t ms : {29999U, 30000U, 30001U}) {
+        CHECK(sameNameReboot(Rejoin::DeferredStart, ms) == 0);
         CHECK(replaceNetwork(Replacement::ColdRecheck, ms) == 0);
     }
     puts("Authorized replacement recovers only the previous confirmed network.");
