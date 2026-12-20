@@ -16,6 +16,20 @@ sketchbook，再按七目标矩阵编译安装目录的四个普通通信示例�
 `tools/install_r4_arduino_profile.py`及[安装说明](../../docs/DEVICE_V2_R4_ARDUINO_PROFILE_INSTALLATION.md)，
 侧装`blinker:renesas_uno:r4tasks`，不改原SDK／库；只安装库或在Sketch写宏不等于补齐接线。
 
+## 双路配网、定时与 OTA 联调入口
+
+先按芯片、当前分区和要验证的功能选示例。下面的工程用于专项联调，正式安装包仍按上面的发行矩阵验收。
+
+| 目标 | 工程 | 选择条件 |
+|---|---|---|
+| ESP32-S3 面板、热点与蓝牙切换、持久定时 | [S3DualTasksPilot](S3DualTasksPilot/README.md) | 默认八个字段。要用手机验证下拉菜单，构建时增加 `--display-mode`。重新读取能力，再绑定 `displayMode` 和 `displayLine`。 |
+| ESP32-S3 签名更新与分区核对 | [S3DualTasksOta](S3DualTasksOta/README.md) | 此工程按 16 MiB 参考分区检查两个 3 MiB 应用槽。先核对目标分区，再判断能否放入镜像。 |
+| ESP32-C3 普通启动与限时试运行 | [C3DualTasksOtaBoot](C3DualTasksOtaBoot/README.md) | 用 `--current` 对照当前设备库。两份离线应用只做链接检查，均不可安装。 |
+| 经典 ESP32 容量验证 | [ClassicEsp32DualOta](ClassicEsp32DualOta/README.md) | 分开核对 4 MiB 双槽和 2 MiB 单 factory。单 factory 即使能编入接收器，也没有第二个槽供 OTA 切换。 |
+| UNO R4 WiFi 按键配网与定时恢复 | [UnoR4ButtonTasksQuickStart](../internal/arduino/UnoR4ButtonTasksQuickStart/README.md) | 需要匹配的四槽构建和实际按键配置。示例中的 `power` 仅改变软件状态。 |
+
+S3 面板上的下拉菜单与签名更新可独立选用。启用更新时使用单独的更新公钥和递增序号。联调记录请分开写明镜像接收、启动槽选择、重启后的运行版本和试运行确认结果。到达其中一步只证明该步已完成。
+
 ## 三类门禁
 
 - `core`：无堆 Client/model/BBP2/runtime 在 ESP32、UNO R4、ESP8266、Wio Terminal/SAMD51、RP2040、
