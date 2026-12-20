@@ -62,7 +62,7 @@ struct TaskBoot {
     }
 };
 
-int checkSnapshot() {
+int checkSnapshot(TaskProgress first, TaskProgress second = TaskProgress::None) {
     RenesasUnoPreferencesBlobBank bank(RenesasUnoStorageConfig::product());
     CHECK(bank.begin());
     RenesasUnoTaskSnapshotBlobStore<4> blob(bank);
@@ -76,9 +76,9 @@ int checkSnapshot() {
     for (unsigned i = 0; i < 4; ++i) {
         const auto& r = records[i];
         CHECK(r.taskId == i + 1 && r.enabled && r.timing.utcMillis == due + uint64_t(i) * 86400000ULL);
-        const auto first = loseCompletion ? TaskProgress::Claimed : TaskProgress::Completed;
-        CHECK(r.progress == (i ? TaskProgress::None : first));
-        CHECK(r.consumedUtcMillis == (i ? 0 : due));
+        const auto expected = i == 0 ? first : (i == 1 ? second : TaskProgress::None);
+        CHECK(r.progress == expected);
+        CHECK(r.consumedUtcMillis == (expected == TaskProgress::None ? 0 : r.timing.utcMillis));
     }
     return 0;
 }
@@ -135,8 +135,7 @@ int reopenSetup(Boot& b, Bridge& bridge, Fixture& phone) {
     return 0;
 }
 
-int run(std::optional<TaskBoot>& board, bool cutBeforeJoin, prefs::PutMode fault,
-        RadioBoot radio = RadioBoot::Disconnected, bool reopen = false) {
+int provision(std::optional<TaskBoot>& board, bool cutBeforeJoin, prefs::PutMode fault, bool reopen) {
     prefs::reset();
     writes = 0;
     powerValue = false;
@@ -172,6 +171,12 @@ int run(std::optional<TaskBoot>& board, bool cutBeforeJoin, prefs::PutMode fault
         board.reset();
     }
 
+    return 0;
+}
+
+int run(std::optional<TaskBoot>& board, bool cutBeforeJoin, prefs::PutMode fault,
+        RadioBoot radio = RadioBoot::Disconnected, bool reopen = false) {
+    CHECK(provision(board, cutBeforeJoin, fault, reopen) == 0);
     const bool pending = cutBeforeJoin || fault == prefs::RejectNextPut || fault == prefs::CorruptNextPut;
     for (unsigned i = 0; i < 2; ++i) {
         prefs::reboot();
@@ -214,7 +219,49 @@ int run(std::optional<TaskBoot>& board, bool cutBeforeJoin, prefs::PutMode fault
         board.reset();
     }
     prefs::reboot();
-    return checkSnapshot();
+    return checkSnapshot(loseCompletion ? TaskProgress::Claimed : TaskProgress::Completed);
+}
+
+// A failed claim precedes the physical action. On reboot only a durable
+// claim consumes the occurrence, even if the modem never acknowledged it.
+int interruptedClaim(std::optional<TaskBoot>& board, prefs::PutMode fault) {
+    CHECK(provision(board, false, prefs::PutNormally, false) == 0);
+    const bool claimed = fault != prefs::RejectNextPut && fault != prefs::CorruptNextPut;
+    unsigned expectedCalls = 0;
+    for (unsigned boot = 0; boot < 4; ++boot) {
+        prefs::reboot();
+        resetDisconnectedRadio();
+        const auto before = prefs::state().putCalls;
+        CHECK(board.emplace().start() == 0);
+        auto& b = board->boot;
+        CHECK(WiFi.beginCalls == 1 && !strcmp(WiFi.lastSsid, "TEST"));
+        CHECK(b.finishJoin() == 0);
+        b.tick(60000);
+        // Repeat the first UTC interval, then repeat the next day's interval.
+        // A missing acknowledgement must not disable the other three rows.
+        const uint64_t occurrence = boot < 2 ? due : due + 86400000ULL;
+        CHECK(board->sync(occurrence - 60000) == 0);
+        b.tick();
+        b.tick(59999);
+        CHECK(writes == expectedCalls && prefs::state().putCalls == before);
+        CHECK(b.product.extension().taskError() == ErrorCode::Ok);
+        if (!boot) prefs::failNext(fault);
+        b.tick(1);
+        const bool execute = (boot == 1 && !claimed) || boot == 2;
+        if (execute) ++expectedCalls;
+        const auto after = before + (!boot ? 1U : execute ? 2U : 0U);
+        CHECK((b.product.extension().taskError() != ErrorCode::Ok) == (boot == 0));
+        CHECK(writes == expectedCalls && powerValue == (expectedCalls != 0));
+        CHECK(prefs::state().putCalls == after);
+        b.tick(60000);
+        CHECK(writes == expectedCalls && prefs::state().putCalls == after);
+        board.reset();
+        prefs::reboot();
+        const auto first = claimed ? TaskProgress::Claimed :
+            (boot ? TaskProgress::Completed : TaskProgress::None);
+        CHECK(checkSnapshot(first, boot >= 2 ? TaskProgress::Completed : TaskProgress::None) == 0);
+    }
+    return 0;
 }
 }
 
@@ -228,6 +275,7 @@ int main() {
     for (auto fault : {prefs::PutNormally, prefs::RejectNextPut, prefs::CorruptNextPut,
                        prefs::ApplyButReportFailure, prefs::ApplyButFailReadback, prefs::ApplyButFailMetadata}) {
         CHECK(run(board, false, fault) == 0);
+        if (fault != prefs::PutNormally) CHECK(interruptedClaim(board, fault) == 0);
     }
     // A persisted claim and an unacknowledged completion must never actuate
     // the property again, even when the same wall-clock interval repeats.
