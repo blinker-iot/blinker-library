@@ -293,15 +293,17 @@ private:
     Result emit(const EndpointHandle& endpoint, uint64_t value);
     Result emit(const EndpointHandle& endpoint, float value);
     Result emit(const EndpointHandle& endpoint, double value);
-    Result emitText(const EndpointHandle& endpoint, StringView value);
+    Result emitText(const EndpointHandle& endpoint, StringView value,
+                    const SendTarget& target = SendTarget());
     Result emitBytes(const EndpointHandle& endpoint, ByteView value);
     Result emitNull(const EndpointHandle& endpoint);
     Result beginStatePatch(PatchBuilder& builder) const;
     Result beginEventPatch(PatchBuilder& builder) const;
     Result completeStatePatch(PatchBuilder& builder, Result result);
-    Result completeEventPatch(PatchBuilder& builder, Result result);
+    Result completeEventPatch(PatchBuilder& builder, Result result,
+                              const SendTarget& target = SendTarget());
     Result finishStatePatch(PatchBuilder& builder);
-    Result finishEventPatch(PatchBuilder& builder);
+    Result finishEventPatch(PatchBuilder& builder, const SendTarget& target);
     Result commitState(ByteView values);
     Result flushPendingState(
         bool force,
@@ -342,6 +344,7 @@ private:
     Client& operator=(const Client&);
 
     friend class EndpointHandle;
+    friend class Product;
     friend class StateUpdate;
     friend class TaskPropertyTarget;
     friend class CloudLocationBinding;

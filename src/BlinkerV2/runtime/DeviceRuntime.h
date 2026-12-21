@@ -193,6 +193,9 @@ public:
 
     Result sendEvent(ByteView keyedBody, const SendTarget& target);
     Result sendEventById(ByteView idBody, const SendTarget& target);
+    // Select a synchronized, cloud-only observer for a directed event.
+    // The caller must not send the event if there is no such observer.
+    bool cloudEventTarget(SendTarget& target) const;
 
     uint32_t stateRevision() const { return stateRevision_; }
 

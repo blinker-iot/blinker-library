@@ -606,12 +606,13 @@ Result Client::emit(const EndpointHandle& endpoint, double value) {
 
 Result Client::emitText(
     const EndpointHandle& endpoint,
-    StringView value) {
+    StringView value,
+    const SendTarget& target) {
     PatchBuilder builder(
         registry_, patchBuffer_, cbor::Limits(), AccessEvent);
     Result result = beginEventPatch(builder);
     if (result) result = builder.writeText(endpoint, value);
-    return completeEventPatch(builder, result);
+    return completeEventPatch(builder, result, target);
 }
 
 Result Client::emitBytes(
@@ -658,14 +659,12 @@ Result Client::finishStatePatch(PatchBuilder& builder) {
     return result ? commitState(encoded) : result;
 }
 
-Result Client::finishEventPatch(PatchBuilder& builder) {
+Result Client::finishEventPatch(PatchBuilder& builder, const SendTarget& target) {
     ByteView encoded;
     Result result = builder.finish(encoded);
     if (result && clock_ != nullptr) {
         result = outbound_.admitEvent(clock_->monotonicMillis());
     }
-    SendTarget target;
-    target.kind = SendTargetKind::Broadcast;
     if (result) {
         result = runtime_.sendEvent(encoded, target);
         outbound_.recordEventDispatch(result);
@@ -689,12 +688,13 @@ Result Client::completeStatePatch(
 
 Result Client::completeEventPatch(
     PatchBuilder& builder,
-    Result result) {
+    Result result,
+    const SendTarget& target) {
     if (!result) {
         if (diagnostics_ != nullptr) diagnostics_->recordEvent(result);
         return result;
     }
-    return finishEventPatch(builder);
+    return finishEventPatch(builder, target);
 }
 
 Result Client::commitState(ByteView values) {

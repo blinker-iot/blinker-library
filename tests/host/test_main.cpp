@@ -11,6 +11,19 @@
 
 void runConnectivityLifecycleTests();
 
+// Compile the shipped sketch and exercise its actual edge detector with the
+// real facade below. Only its serial monitor is replaced for host execution.
+namespace alarmSketch {
+struct Console {
+    void begin(unsigned long) {}
+    void print(const char*) {}
+    void println(const char*) {}
+    int available() const { return 0; }
+    int read() const { return -1; }
+} Serial;
+#include "../../examples/WiFiAlarmQuickStart/WiFiAlarmQuickStart.ino"
+} // namespace alarmSketch
+
 namespace {
 
 int failures = 0;
@@ -442,8 +455,18 @@ public:
     uint32_t lastBudget;
 };
 
+FakeTransport facadeLocal;
 FakeTransport facadeTransport;
-FakeProductLifecycle facadeLifecycle(facadeTransport);
+class DualObserverLifecycle : public FakeProductLifecycle {
+public:
+    explicit DualObserverLifecycle(FakeTransport& cloud) : FakeProductLifecycle(cloud) {}
+    blinker::Result attach(blinker::Client& client) override {
+        // Register local first, so an accidental default transport is visible.
+        const blinker::Result result = client.addTransport(facadeLocal);
+        return result ? FakeProductLifecycle::attach(client) : result;
+    }
+};
+DualObserverLifecycle facadeLifecycle(facadeTransport);
 
 } // namespace
 
@@ -5266,11 +5289,137 @@ void testSemanticInteractions() {
     semanticPowerTarget = nullptr;
 }
 
+void testFacadeAlarmPush() {
+    {
+        // A pre-existing numeric alarm is not a text alarm declaration.
+        static const blinker::FieldSpec fields[] = {
+            blinker::FieldSpec("alarm", blinker::EndpointKind::Event,
+                blinker::ValueType::UnsignedInteger, blinker::AccessEvent)
+        };
+        blinker::Device device(fields);
+        FakeTransport transport;
+        FakeProductLifecycle lifecycle(transport);
+        blinker::Product product(device, lifecycle);
+        CHECK_TRUE(product.begin().ok());
+        CHECK_EQ(blinker::ErrorCode::NotConfigured, product.push("text").code());
+        CHECK_TRUE(device.endpoints().find("alarm").emitUnsigned(7U).ok());
+    }
+    // An online transport alone is not a cloud observer.
+    CHECK_TRUE(Blinker.status().cloudReady);
+    CHECK_TRUE(!Blinker.push("not negotiated"));
+    CHECK_EQ(blinker::ErrorCode::NotConnected, Blinker.lastError());
+    Blinker.run();
+    blinker::bbp2::FrameView out;
+    CHECK_TRUE(blinker::bbp2::parseFrame(
+        blinker::ByteView(facadeTransport.lastSent, facadeTransport.lastSentSize), out).ok());
+    blinker::bbp2::HelloBody deviceHello;
+    CHECK_TRUE(blinker::bbp2::decodeHelloBody(out.body, deviceHello).ok());
+    blinker::bbp2::HelloBody reply;
+    reply.role = blinker::bbp2::PeerRole::App;
+    reply.versions[0] = blinker::bbp2::kVersion;
+    reply.versionCount = 1U;
+    reply.features = blinker::bbp2::FeatureManifest | blinker::bbp2::FeatureEndpointIds |
+                     blinker::bbp2::FeatureStateRevision;
+    reply.maxFrameSize = 1024U;
+    reply.maxReassemblySize = 1024U;
+    reply.hasManifestRevision = reply.hasManifestFingerprint = true;
+    reply.manifestRevision = deviceHello.manifestRevision;
+    reply.manifestFingerprint = deviceHello.manifestFingerprint;
+    uint8_t bodyBytes[128] = {}, frameBytes[192] = {};
+    blinker::ByteView body, frame;
+    CHECK_TRUE(blinker::bbp2::encodeHelloBody(reply,
+        blinker::MutableByteSpan(bodyBytes, sizeof(bodyBytes)), body).ok());
+    CHECK_TRUE(buildTestFrame(blinker::bbp2::MessageKind::Hello,
+        blinker::bbp2::FlagIsResponse, 1U, body,
+        blinker::MutableByteSpan(frameBytes, sizeof(frameBytes)), frame).ok());
+    facadeLocal.inject(frame, 0U, true, 7U, true);
+    // The very same text event, when explicitly broadcast, reaches local.
+    const uint32_t localBefore = facadeLocal.sendCount;
+    CHECK_TRUE(alarmSketch::temperatureAlert.emit("local event").ok());
+    CHECK_EQ(localBefore + 1U, facadeLocal.sendCount);
+    CHECK_TRUE(!Blinker.push("local only"));
+    CHECK_EQ(blinker::ErrorCode::NotConnected, Blinker.lastError());
+    CHECK_EQ(localBefore + 1U, facadeLocal.sendCount);
+    facadeTransport.inject(frame, 1U, true, 0U);
+    const uint32_t cloudBefore = facadeTransport.sendCount;
+    CHECK_TRUE(alarmSketch::temperatureAlert.emit("broadcast event").ok());
+    CHECK_EQ(localBefore + 2U, facadeLocal.sendCount);
+    CHECK_EQ(cloudBefore + 1U, facadeTransport.sendCount);
+
+    const uint32_t sent = facadeTransport.sendCount;
+    const uint32_t revision = facadeLifecycle.client_->runtime().stateRevision();
+    CHECK_TRUE(!Blinker.push(""));
+    CHECK_EQ(blinker::ErrorCode::InvalidArgument, Blinker.lastError());
+    CHECK_TRUE(!Blinker.push(" \xC2\xA0\xE3\x80\x80"));
+    CHECK_TRUE(!Blinker.push("alert\n"));
+    CHECK_TRUE(!Blinker.push("a\tb"));
+    CHECK_TRUE(!Blinker.push("a\0b"));
+    CHECK_TRUE(!Blinker.push("a\x7F"));
+    CHECK_TRUE(!Blinker.push("\xED\xA0\x80"));
+    CHECK_EQ(blinker::ErrorCode::InvalidUtf8, Blinker.lastError());
+    char text[257];
+    std::memset(text, 'x', sizeof(text));
+    CHECK_TRUE(!Blinker.push(blinker::StringView(text, sizeof(text))));
+    CHECK_EQ(blinker::ErrorCode::ValueOutOfRange, Blinker.lastError());
+    CHECK_EQ(sent, facadeTransport.sendCount);
+
+    static const char message[] = "\xE6\xB8\xA9\xE5\xBA\xA6 > 30 C";
+    CHECK_TRUE(Blinker.push(message));
+    CHECK_EQ(sent + 1U, facadeTransport.sendCount);
+    CHECK_EQ(blinker::SendTargetKind::Transport, facadeTransport.lastTarget.kind);
+    CHECK_EQ(1U, facadeTransport.lastTarget.transportId);
+    CHECK_EQ(localBefore + 2U, facadeLocal.sendCount);
+    CHECK_TRUE(blinker::bbp2::parseFrame(
+        blinker::ByteView(facadeTransport.lastSent, facadeTransport.lastSentSize), out).ok());
+    CHECK_EQ(static_cast<uint8_t>(blinker::bbp2::MessageKind::Event), out.header.kind);
+    CHECK_EQ(blinker::bbp2::FlagNone, out.header.flags);
+    blinker::cbor::Reader reader(out.body);
+    size_t count = 0U;
+    blinker::StringView key, value;
+    CHECK_TRUE(reader.readMapSize(count).ok() && count == 1U);
+    CHECK_TRUE(reader.readText(key).ok() && key.size == 5U && !std::memcmp(key.data, "alarm", 5U));
+    CHECK_TRUE(reader.readText(value).ok() && value.size == sizeof(message) - 1U &&
+               !std::memcmp(value.data, message, value.size));
+    CHECK_EQ(0U, reader.remaining());
+    CHECK_TRUE(Blinker.push(blinker::StringView(text, 256U)));
+    const uint32_t beforeHigh = facadeTransport.sendCount;
+    alarmSketch::onTemperature(std::numeric_limits<float>::quiet_NaN());
+    CHECK_EQ(beforeHigh, facadeTransport.sendCount);
+    alarmSketch::onTemperature(30.0f);
+    alarmSketch::onTemperature(31.0f);
+    alarmSketch::onTemperature(29.0f);
+    alarmSketch::onTemperature(30.0f);
+    CHECK_EQ(beforeHigh + 1U, facadeTransport.sendCount);
+    alarmSketch::onTemperature(28.0f);
+    alarmSketch::onTemperature(30.0f);
+    CHECK_EQ(beforeHigh + 2U, facadeTransport.sendCount);
+    CHECK_EQ(revision, facadeLifecycle.client_->runtime().stateRevision());
+    facadeTransport.sendResult = blinker::Result::failure(blinker::ErrorCode::WouldBlock);
+    alarmSketch::onTemperature(25.0f);
+    alarmSketch::onTemperature(31.0f);
+    CHECK_EQ(blinker::ErrorCode::WouldBlock, Blinker.lastError());
+    facadeTransport.sendResult = blinker::Result::success();
+    alarmSketch::onTemperature(31.0f);
+    CHECK_EQ(beforeHigh + 3U, facadeTransport.sendCount);
+    facadeTransport.currentState = blinker::TransportState::Backoff;
+    CHECK_TRUE(!Blinker.push("no fallback"));
+    CHECK_EQ(blinker::ErrorCode::NotConnected, Blinker.lastError());
+    CHECK_EQ(localBefore + 2U, facadeLocal.sendCount);
+    facadeTransport.currentState = blinker::TransportState::Online;
+}
+
 void testCanonicalBlinkerFacade() {
     static const char deviceKey[] =
         "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
     facadePowerCalls = 0U;
     facadePowerRequested = false;
+    CHECK_TRUE(!Blinker.push("before begin"));
+    CHECK_EQ(blinker::ErrorCode::NotConfigured, Blinker.lastError());
+    facadeLocal.featureFlags |= blinker::TransportFeatureLocal |
+                                blinker::TransportFeatureAuthenticated |
+                                blinker::TransportFeaturePeerInitiatesHello;
+    facadeTransport.featureFlags |= blinker::TransportFeatureCloud |
+                                    blinker::TransportFeatureAuthenticated;
     CHECK_TRUE(facadePower.onWrite(&captureFacadePower).ok());
     CHECK_TRUE(Blinker.begin(
         deviceKey,
@@ -5279,9 +5428,11 @@ void testCanonicalBlinkerFacade() {
         facadePower,
         facadeTemperature,
         facadeRestart,
-        facadeAlarm));
+        facadeAlarm,
+        alarmSketch::temperatureAlert));
     CHECK_TRUE(Blinker.status().started);
     CHECK_TRUE(facadeLifecycle.client_ != nullptr);
+    testFacadeAlarmPush();
     const uint32_t resetStopCalls = facadeLifecycle.stopCalls;
     CHECK_TRUE(!Blinker.resetAccess());
     CHECK_EQ(blinker::ErrorCode::UnsupportedFeature, Blinker.lastError());
@@ -5319,6 +5470,8 @@ void testCanonicalBlinkerFacade() {
     CHECK_TRUE(facadeAlarm.emit(7U).ok());
     Blinker.end();
     CHECK_TRUE(!Blinker.status().started);
+    CHECK_TRUE(!Blinker.push("stopped"));
+    CHECK_EQ(blinker::ErrorCode::NotConnected, Blinker.lastError());
     const uint32_t offlineRevision =
         facadeLifecycle.client_->runtime().stateRevision();
     CHECK_TRUE(Blinker.report(
@@ -5338,10 +5491,12 @@ void testCanonicalBlinkerFacade() {
         blinker::readOnly());
     static const blinker::ActionSpec<void> otherRestartSpec("other-restart");
     static const blinker::EventSpec<uint32_t> otherAlarmSpec("other-alarm");
+    static const blinker::EventSpec<blinker::StringView> otherAlertSpec("alarm");
     blinker::Property<bool> otherPower(otherPowerSpec);
     blinker::Property<float> otherTemperature(otherTemperatureSpec);
     blinker::Action<void> otherRestart(otherRestartSpec);
     blinker::Event<uint32_t> otherAlarm(otherAlarmSpec);
+    blinker::Event<blinker::StringView> otherAlert(otherAlertSpec);
     CHECK_TRUE(!Blinker.begin(
         deviceKey,
         "test-network",
@@ -5349,7 +5504,8 @@ void testCanonicalBlinkerFacade() {
         otherPower,
         otherTemperature,
         otherRestart,
-        otherAlarm));
+        otherAlarm,
+        otherAlert));
     CHECK_EQ(blinker::ErrorCode::AlreadyExists, Blinker.lastError());
 
     CHECK_TRUE(Blinker.begin(
@@ -5359,7 +5515,8 @@ void testCanonicalBlinkerFacade() {
         facadePower,
         facadeTemperature,
         facadeRestart,
-        facadeAlarm));
+        facadeAlarm,
+        alarmSketch::temperatureAlert));
     Blinker.end();
 }
 

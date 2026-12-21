@@ -48,6 +48,37 @@ void loop() {
 }
 ```
 
+## WiFi alarms
+
+Open [WiFiAlarmQuickStart](examples/WiFiAlarmQuickStart/WiFiAlarmQuickStart.ino)
+and supply the same credentials as WiFi QuickStart. Once the cloud has synced,
+send `H` at 115200 baud for a simulated high reading. Another `H` stays quiet.
+Send `L` to rearm. Each new high transition can notify the owner.
+
+```cpp
+BLINKER_ALARM(temperatureAlert);  // Declare once, outside setup().
+// Add temperatureAlert to the existing Blinker.begin(...) argument list.
+// On the rising edge:
+if (!Blinker.push("Temperature reached 30 C")) Serial.println(Blinker.lastErrorText());
+```
+
+The declaration adds a single `alarm` text event. Use only one per device.
+Push sends to a synchronized cloud observer only. It never falls back to
+Bluetooth or LAN. Calling `temperatureAlert.emit(...)` directly uses normal
+event broadcast rules and can expose text to local observers. Use `push`
+for owner alarms. Success indicates local dispatch,
+not delivery to a phone. Owner notifications need gateway support. There is
+no offline queue or automatic retry. Do not send secrets in alarm text.
+
+Pass a literal or `blinker::StringView(buffer, byteCount)` for generated text.
+Use 1–256 UTF-8 bytes, with visible content and no ASCII controls (including
+newlines, tabs and DEL). Check `Blinker.lastError()` for `NotConfigured`
+(missing declaration or wrong type), `NotConnected` (cloud not ready),
+`InvalidArgument` (blank or control), `InvalidUtf8`, `ValueOutOfRange`
+(over 256 bytes) or `BufferTooSmall` (payload exceeds the negotiated frame
+or build budget). The default Small profile has a 192-byte patch buffer.
+Keep messages short. Oversized messages are never truncated.
+
 ## Signed WiFi OTA for ESP boards
 
 Open the separate [EspWiFiOtaQuickStart example](examples/EspWiFiOtaQuickStart/README.md)

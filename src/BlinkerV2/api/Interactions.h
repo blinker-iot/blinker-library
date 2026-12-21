@@ -932,6 +932,9 @@ static_assert(
     static const ::blinker::EventSpec<valueType> name##Spec(keyLiteral);      \
     ::blinker::Event<valueType> name(name##Spec)
 
+// Opt-in only. Pass the named interaction to Blinker.begin() as usual.
+#define BLINKER_ALARM(name) BLINKER_EVENT_KEY(name, "alarm", ::blinker::StringView)
+
 #define BLINKER_VOID_EVENT(name)                                              \
     static const ::blinker::EventSpec<void> name##Spec(#name);                \
     ::blinker::Event<void> name(name##Spec)

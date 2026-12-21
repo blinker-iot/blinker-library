@@ -274,6 +274,14 @@ public:
         return product_ != nullptr ? product_->status() : ProductStatus();
     }
 
+    // Requires BLINKER_ALARM and sends only to the cloud. Success is a local dispatch
+    // result, never a receipt from the gateway or the owner's phone.
+    bool push(StringView message) {
+        return remember(product_ != nullptr
+                            ? product_->push(message)
+                            : Result::failure(ErrorCode::NotConfigured));
+    }
+
     ErrorCode lastError() const { return lastError_; }
     const char* lastErrorText() const;
     const DiagnosticCounters& diagnosticCounters() const {

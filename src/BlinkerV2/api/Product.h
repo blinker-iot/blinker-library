@@ -85,6 +85,9 @@ public:
             &IProductLifecycle::resetNetwork);
     }
 
+    // Same keyed EVENT as Event<StringView>::emit, directed only to the cloud.
+    Result push(StringView message);
+
     Result switchProvisioning(ProvisioningTransport transport) {
         if (!validProvisioningTransport(transport)) {
             lastError_ = ErrorCode::InvalidArgument;

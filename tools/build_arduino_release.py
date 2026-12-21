@@ -24,6 +24,7 @@ ROOT_FILES = (
 )
 PUBLIC_EXAMPLES = (
     "WiFiQuickStart",
+    "WiFiAlarmQuickStart",
     "BleQuickStart",
     "WiFiBleQuickStart",
     "CloudSmokeTest",

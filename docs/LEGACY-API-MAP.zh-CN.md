@@ -195,7 +195,8 @@ BLINKER_PROPERTY(liveValue, float, blinker::realtime(1000U));
 | `Blinker.attachHeartbeat` | 初始化后上报快照，变化时 `report`，确有周期需求再加定时器 | 旧心跳回调时机没有一对一替代。无需在每次 `loop` 中重发所有值 |
 | `Blinker.attachSummary` | 把摘要作为文本属性，或把关键状态拆成可显示的属性 | 原首页摘要样式和触发时机需要面板支持 |
 | `Blinker.notify`、`Blinker.vibrate` | 设备可发事件。手机显示提示或振动需要 App 处理 | 没有直接替代手机振动、通知权限的设备函数 |
-| `Blinker.push`、`sms`、`wechat`、`eventWarn`、`eventError`、`eventMsg` | 用 `BLINKER_EVENT(name, T)` 加 `name.emit(value)` 表达发生的事情，无参数用 `BLINKER_VOID_EVENT(name)` 和 `name.emit()` | 短信、微信、推送、告警等级及收件人要另配服务。发出事件不保证送达手机 |
+| `Blinker.push("内容")` | 在 V2 程序全局声明 `BLINKER_ALARM(alert);`，将 `alert` 加入 `Blinker.begin(..., alert)`，在越过阈值时调用 `Blinker.push("温度过高")` | 只向已协商的云端发送 `alarm` 文本事件，网关需支持向所有者投递。直接调用 `alert.emit("内容")` 仍会广播给获授权的本地观察者。返回成功只代表本地发出。断网不补发，详见 [WiFi 报警示例](../examples/WiFiAlarmQuickStart/WiFiAlarmQuickStart.ino)。旧兼容层保持原有行为 |
+| `sms`、`wechat`、`eventWarn`、`eventError`、`eventMsg` | 用 `BLINKER_EVENT(name, T)` 加 `name.emit(value)` 表达发生的事情，无参数用 `BLINKER_VOID_EVENT(name)` 和 `name.emit()` | 短信、微信、告警等级及收件人要另配服务。发出事件不保证送达手机 |
 
 ## 时间、定时器和自动化
 

@@ -2428,6 +2428,27 @@ Result DeviceRuntime::sendCurrentReliablePatchById(
         idBody, true, true, false, target, &sequence);
 }
 
+bool DeviceRuntime::cloudEventTarget(SendTarget& target) const {
+    if (!started_) return false;
+    for (const PeerSession& session : peers_) {
+        if (!session.occupied || !session.helloComplete || !session.idReady ||
+            (session.negotiatedFeatures & bbp2::FeatureEndpointIds) == 0U ||
+            !cloudTransport(session.transportId) || localTransport(session.transportId) ||
+            !authorizedFor(session, kAuthorizationPermissionObserve)) {
+            continue;
+        }
+        if (transports_.at(session.transportId)->state() == TransportState::Online) {
+            target.kind = session.sessionId == 0U
+                              ? SendTargetKind::Transport
+                              : SendTargetKind::Session;
+            target.transportId = session.transportId;
+            target.sessionId = session.sessionId;
+            return true;
+        }
+    }
+    return false;
+}
+
 Result DeviceRuntime::sendEvent(
     ByteView keyedBody,
     const SendTarget& target) {

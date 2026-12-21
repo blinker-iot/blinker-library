@@ -1,10 +1,35 @@
 #include "BlinkerFacade.h"
+#include "../core/Utf8.h"
 
 namespace {
 
 blinker::Diagnostics facadeDiagnostics;
 uint16_t lastProductStatus = 0U;
 bool hasProductStatus = false;
+
+// Match the gateway's Unicode White_Space check without a locale or heap.
+// The input has already passed UTF-8 validation and the ASCII control check.
+bool alarmIsBlank(blinker::StringView text) {
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(text.data);
+    for (size_t i = 0; i < text.size;) {
+        const uint8_t first = bytes[i++];
+        if (first == 0x20U) continue;
+        if (first == 0xC2U) {
+            const uint8_t second = bytes[i++];
+            if (second == 0x85U || second == 0xA0U) continue;
+        } else if (first == 0xE1U || first == 0xE2U || first == 0xE3U) {
+            const uint8_t second = bytes[i++];
+            const uint8_t third = bytes[i++];
+            if ((first == 0xE1U && second == 0x9AU && third == 0x80U) ||
+                (first == 0xE2U && second == 0x80U &&
+                 (third <= 0x8AU || third == 0xA8U || third == 0xA9U || third == 0xAFU)) ||
+                (first == 0xE2U && second == 0x81U && third == 0x9FU) ||
+                (first == 0xE3U && second == 0x80U && third == 0x80U)) continue;
+        }
+        return false;
+    }
+    return true;
+}
 
 uint16_t packStatus(const blinker::ProductStatus& status) {
     uint16_t packed = static_cast<uint16_t>(status.state) & 0x07U;
@@ -51,6 +76,26 @@ const char* errorText(blinker::ErrorCode error) {
 }
 
 } // namespace
+
+blinker::Result blinker::Product::push(StringView message) {
+    if (!started_) return Result::failure(ErrorCode::NotConnected);
+    const EndpointDescriptor* alarm = device_.endpointRegistry().find("alarm");
+    if (alarm == nullptr || alarm->kind != EndpointKind::Event || alarm->type != ValueType::Text) {
+        return Result::failure(ErrorCode::NotConfigured);
+    }
+    if (!message.data || message.empty()) return Result::failure(ErrorCode::InvalidArgument);
+    if (message.size > 256U) return Result::failure(ErrorCode::ValueOutOfRange);
+    if (!isValidUtf8(message)) return Result::failure(ErrorCode::InvalidUtf8);
+    for (size_t i = 0; i < message.size; ++i) {
+        const uint8_t byte = static_cast<uint8_t>(message.data[i]);
+        if (byte < 0x20U || byte == 0x7FU) return Result::failure(ErrorCode::InvalidArgument);
+    }
+    if (alarmIsBlank(message)) return Result::failure(ErrorCode::InvalidArgument);
+    SendTarget target;
+    Client& client = device_.client();
+    if (!client.runtime().cloudEventTarget(target)) return Result::failure(ErrorCode::NotConnected);
+    return client.emitText(device_.endpoints().find("alarm"), message, target);
+}
 
 blinker::Diagnostics& blinker::facade_detail::diagnostics() {
     return facadeDiagnostics;
