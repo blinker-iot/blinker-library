@@ -83,7 +83,7 @@ int checkSnapshot(TaskProgress first, TaskProgress second = TaskProgress::None) 
     return 0;
 }
 
-enum class RadioBoot { Disconnected, Retained, RetainedUnknownName };
+enum class RadioBoot { Disconnected, Retained, RetainedUnknownName, Reattached };
 
 int submitNetwork(Boot& b, Bridge& bridge, Fixture& phone, UnoWifiPurpose purpose) {
     CHECK(b.send(bridge, Fixture::message(1,1), Kind::InitiatorHandshake));
@@ -199,6 +199,15 @@ int run(std::optional<TaskBoot>& board, bool cutBeforeJoin, prefs::PutMode fault
             WiFi.statusResult = WL_DISCONNECTED;
             b.tick();
             CHECK(!WiFi.beginCalls);
+            if (radio == RadioBoot::Reattached) {
+                WiFi.statusResult = WL_CONNECTED;
+                for (unsigned j = 0; j < 5; ++j) b.tick(100);
+                CHECK(!b.lifecycle.status().networkReady && !WiFi.beginCalls);
+                CHECK(!writes && prefs::state().putCalls == bootWrites);
+                WiFi.statusResult = WL_DISCONNECTED;
+                b.tick();
+                CHECK(!WiFi.beginCalls);
+            }
             b.tick();
         }
         CHECK(WiFi.beginCalls == 1 && !strcmp(WiFi.lastSsid, "TEST"));
@@ -271,6 +280,7 @@ int main() {
     CHECK(run(board, true, prefs::PutNormally) == 0);
     CHECK(run(board, true, prefs::PutNormally, RadioBoot::Retained) == 0);
     CHECK(run(board, true, prefs::PutNormally, RadioBoot::RetainedUnknownName) == 0);
+    CHECK(run(board, true, prefs::PutNormally, RadioBoot::Reattached) == 0);
     CHECK(run(board, false, prefs::PutNormally, RadioBoot::Disconnected, true) == 0);
     for (auto fault : {prefs::PutNormally, prefs::RejectNextPut, prefs::CorruptNextPut,
                        prefs::ApplyButReportFailure, prefs::ApplyButFailReadback, prefs::ApplyButFailMetadata}) {

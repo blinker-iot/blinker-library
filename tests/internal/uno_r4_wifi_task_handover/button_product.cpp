@@ -127,6 +127,22 @@ int cancelledRejoin() {
     station.poll();
     CHECK(WiFi.beginCalls == 1 && WiFi.openBegin && !strcmp(WiFi.lastSsid, "AP"));
     station.stop();
+
+    // Model the station's final status read completing at the deadline.
+    // No late candidate may be submitted, even across millis() rollover.
+    const uint32_t saved = prefs::state().nowMillis;
+    prefs::state().nowMillis = UINT32_MAX - 1000U;
+    WiFi.statusResult = WL_CONNECTED;
+    CHECK(station.start(phone.network()));
+    WiFi.statusResult = WL_DISCONNECTED;
+    prefs::state().nowMillis += 29999U;
+    station.poll();
+    ++prefs::state().nowMillis;
+    const auto before = WiFi.statusCalls;
+    station.poll();
+    CHECK(WiFi.statusCalls == before + 1 && WiFi.beginCalls == 1);
+    station.stop();
+    prefs::state().nowMillis = saved;
     return 0;
 }
 
@@ -161,7 +177,8 @@ int firstJoin() {
 
 // The RA4 can restart with a staged password while WiFiS3 still reports
 // the older, same-name link. Simulate the two power domains separately.
-enum class Rejoin { Accepted, Rejected, Stuck, InitialIdle, InitialQueriesFailed, Unresolved, DeferredStart };
+enum class Rejoin { Accepted, Rejected, Stuck, InitialIdle, InitialQueriesFailed, Unresolved, DeferredStart,
+                    Reattached, RecheckUnavailable, ReattachedTimeout };
 
 int sameNameReboot(Rejoin test, uint32_t beginAtMs = 0U) {
     prefs::reset();
@@ -187,7 +204,7 @@ int sameNameReboot(Rejoin test, uint32_t beginAtMs = 0U) {
     prefs::reboot();
     WiFi.reset();
     const bool missingName = test == Rejoin::InitialQueriesFailed || test == Rejoin::Unresolved;
-    const bool stuck = test == Rejoin::Stuck || test == Rejoin::Unresolved;
+    const bool stuck = test == Rejoin::Stuck || test == Rejoin::Unresolved || test == Rejoin::ReattachedTimeout;
     const bool deferred = test == Rejoin::DeferredStart;
     const bool expired = deferred && beginAtMs >= 30000U;
     if (deferred) prefs::state().nowMillis = UINT32_MAX - 15000U;
@@ -196,7 +213,7 @@ int sameNameReboot(Rejoin test, uint32_t beginAtMs = 0U) {
     // radio still reports the previous association under the old password.
     const bool idle = test == Rejoin::InitialIdle || missingName;
     WiFi.statusResult = idle ? WL_IDLE_STATUS : WL_CONNECTED;
-    if (stuck) WiFi.disconnectResult = 0;
+    if (stuck && test != Rejoin::ReattachedTimeout) WiFi.disconnectResult = 0;
     const unsigned writes = prefs::state().putCalls;
     {
         Boot b;
@@ -218,6 +235,13 @@ int sameNameReboot(Rejoin test, uint32_t beginAtMs = 0U) {
         CHECK(WiFi.beginCalls == 0 && prefs::state().putCalls == writes);
         if (stuck) {
             if (test == Rejoin::Stuck) WiFi.statusResult = WL_CONNECTED;
+            if (test == Rejoin::ReattachedTimeout) {
+                WiFi.statusResult = WL_DISCONNECTED;
+                b.tick();
+                WiFi.statusResult = WL_CONNECTED;
+                b.tick();
+                CHECK(!WiFi.beginCalls && prefs::state().putCalls == writes);
+            }
             b.tick(29749);
             CHECK(WiFi.beginCalls == 0 && prefs::state().putCalls == writes);
             b.tick(1); // Still attached at the deadline. Roll back without trying the candidate.
@@ -230,6 +254,21 @@ int sameNameReboot(Rejoin test, uint32_t beginAtMs = 0U) {
         // fall outside the original join window, even across millis() wrap.
         b.tick(deferred ? 29748U : 0U);
         CHECK(!WiFi.beginCalls && !b.lifecycle.status().networkReady);
+        if (test == Rejoin::Reattached || test == Rejoin::RecheckUnavailable) {
+            // The radio can reconnect on its own between the disconnect
+            // observation and the queued begin. A failed status read is
+            // equally inconclusive. Neither can validate the new password.
+            WiFi.associatedSsid = "TEST";
+            WiFi.statusResult = test == Rejoin::Reattached ? WL_CONNECTED : WL_IDLE_STATUS;
+            b.tick();
+            WiFi.statusResult = WL_CONNECTED;
+            for (unsigned i = 0; i < 4; ++i) b.tick(50);
+            CHECK(!b.lifecycle.status().networkReady && prefs::state().putCalls == writes);
+            CHECK(!WiFi.beginCalls);
+            WiFi.statusResult = WL_DISCONNECTED;
+            b.tick();
+            CHECK(!WiFi.beginCalls);
+        }
         b.tick(deferred ? beginAtMs - 29998U : 0U);
         if (deferred && WiFi.beginCalls != 1U) {
             fprintf(stderr, "Deferred join at %lu ms issued %u begins\n",
@@ -562,7 +601,8 @@ int main() {
 #if defined(BLINKER_INTERNAL_R4_UNO_SECURE_CARRIER)
     CHECK(cancelledRejoin() == 0);
     for (Rejoin test : {Rejoin::Accepted, Rejoin::Rejected, Rejoin::Stuck,
-                        Rejoin::InitialIdle, Rejoin::InitialQueriesFailed, Rejoin::Unresolved}) {
+                        Rejoin::InitialIdle, Rejoin::InitialQueriesFailed, Rejoin::Unresolved,
+                        Rejoin::Reattached, Rejoin::RecheckUnavailable, Rejoin::ReattachedTimeout}) {
         CHECK(sameNameReboot(test) == 0);
     }
     CHECK(firstJoin() == 0);

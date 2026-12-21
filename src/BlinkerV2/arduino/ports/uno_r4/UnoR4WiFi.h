@@ -35,6 +35,7 @@ private:
 #if defined(BLINKER_UNO_R4_CHECK_ASSOCIATION)
     enum class Check : uint8_t { Disconnecting, StartPending, Status, Ssid, Recheck };
     Check check_ = Check::Status;
+    uint32_t deferredAt_ = 0U;
     char pendingSsid_[kWifiSsidMaxSize + 1U] = {};
     char pendingCredential_[kWifiCredentialMaxSize + 1U] = {};
     void clearAssociation();

@@ -1,5 +1,9 @@
 #include <BlinkerV2/core/SecureMemory.h>
 #include <BlinkerV2/provisioning/UnoWifiProfileStartup.h>
+#if defined(BLINKER_UNO_R4_CHECK_ASSOCIATION)
+#include <BlinkerV2/runtime/WifiConnectionLifecycle.h>
+#include <Arduino.h>
+#endif
 #include <WiFiS3.h>
 #include "UnoR4ModemOwner.h"
 
@@ -58,6 +62,7 @@ inline Result RenesasUnoWifiStation::start(const WifiNetworkConfig& config) {
         state_ = WifiStationState::Connecting;
         lastError_ = ErrorCode::Ok;
         check_ = Check::Disconnecting;
+        deferredAt_ = static_cast<uint32_t>(millis());
         return Result::success();
     }
 #endif
@@ -91,6 +96,7 @@ inline Result RenesasUnoWifiStation::start(const WifiNetworkConfig& config) {
 #if defined(BLINKER_UNO_R4_CHECK_ASSOCIATION)
 inline void RenesasUnoWifiStation::clearAssociation() {
     check_ = Check::Status;
+    deferredAt_ = 0U;
     secureZero(MutableByteSpan(reinterpret_cast<uint8_t*>(pendingSsid_), sizeof(pendingSsid_)));
     secureZero(MutableByteSpan(reinterpret_cast<uint8_t*>(pendingCredential_), sizeof(pendingCredential_)));
 }
@@ -106,15 +112,6 @@ inline void RenesasUnoWifiStation::poll() {
         return;
     }
 #if defined(BLINKER_UNO_R4_CHECK_ASSOCIATION)
-    if (check_ == Check::StartPending) {
-        WiFi.setTimeout(0U);
-        if (pendingCredential_[0]) (void)WiFi.begin(pendingSsid_, pendingCredential_);
-        else (void)WiFi.begin(pendingSsid_);
-        secureZero(MutableByteSpan(reinterpret_cast<uint8_t*>(pendingCredential_), sizeof(pendingCredential_)));
-        check_ = Check::Status;
-        if (renesasUnoModemOwner().quarantined()) fail(ErrorCode::StateConflict);
-        return;
-    }
     // Zero-wait begin can leave an old association visible. Sample the
     // SSID between connected observations, one SDK query per poll, without
     // extending the lifecycle's join deadline or confirming a stale link.
@@ -133,15 +130,34 @@ inline void RenesasUnoWifiStation::poll() {
         fail(ErrorCode::StateConflict);
         return;
     }
-    if (check_ == Check::Disconnecting) {
+    if (check_ == Check::Disconnecting || check_ == Check::StartPending) {
         // WiFiS3 status() also returns WL_IDLE_STATUS on a failed RPC.
-        // An ambiguous status cannot prove disconnection. The original
-        // lifecycle deadline covers both this phase and the new join.
-        if (nativeState == WL_NO_MODULE) fail(ErrorCode::NotConfigured);
-        else if (nativeState == WL_DISCONNECTED || nativeState == WL_CONNECTION_LOST ||
-                 nativeState == WL_CONNECT_FAILED || nativeState == WL_NO_SSID_AVAIL) {
-            check_ = Check::StartPending;
+        // The module may have rejoined the old SSID between polls. Recheck
+        // before begin(), without restarting the original join window.
+        if (nativeState == WL_NO_MODULE) {
+            fail(ErrorCode::NotConfigured);
+            return;
         }
+        if (nativeState != WL_DISCONNECTED && nativeState != WL_CONNECTION_LOST &&
+            nativeState != WL_CONNECT_FAILED && nativeState != WL_NO_SSID_AVAIL) {
+            check_ = Check::Disconnecting;
+            return;
+        }
+        if (check_ == Check::Disconnecting) {
+            check_ = Check::StartPending;
+            return;
+        }
+        // The status RPC itself can cross the UNO product's join deadline.
+        // Leave timeout and rollback to the outer lifecycle in this poll.
+        if (!renesasUnoModemOwner().networkAllowed() ||
+            static_cast<uint32_t>(millis() - deferredAt_) >= WifiConnectionLifecycleConfig().connectionTimeoutMs)
+            return;
+        WiFi.setTimeout(0U);
+        if (pendingCredential_[0]) (void)WiFi.begin(pendingSsid_, pendingCredential_);
+        else (void)WiFi.begin(pendingSsid_);
+        secureZero(MutableByteSpan(reinterpret_cast<uint8_t*>(pendingCredential_), sizeof(pendingCredential_)));
+        check_ = Check::Status;
+        if (renesasUnoModemOwner().quarantined()) fail(ErrorCode::StateConflict);
         return;
     }
     if (nativeState != WL_CONNECTED) check_ = Check::Status;
