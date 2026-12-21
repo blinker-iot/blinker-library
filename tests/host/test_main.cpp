@@ -2,6 +2,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <string>
 #include <type_traits>
 
 #include "BlinkerWiFi.h"
@@ -15,11 +16,16 @@ void runConnectivityLifecycleTests();
 // real facade below. Only its serial monitor is replaced for host execution.
 namespace alarmSketch {
 struct Console {
+    int command = -1;
     void begin(unsigned long) {}
     void print(const char*) {}
     void println(const char*) {}
-    int available() const { return 0; }
-    int read() const { return -1; }
+    int available() const { return command >= 0; }
+    int read() {
+        const int value = command;
+        command = -1;
+        return value;
+    }
 } Serial;
 #include "../../examples/WiFiAlarmQuickStart/WiFiAlarmQuickStart.ino"
 } // namespace alarmSketch
@@ -5287,6 +5293,56 @@ void testSemanticInteractions() {
 
     device.end();
     semanticPowerTarget = nullptr;
+}
+
+// Opt-in peer for the Rust Broker's cold-start alarm interoperability test.
+// Only the transport and serial port are simulated. One input line supplies a
+// Broker frame or a serial keystroke; one output line returns a frame or "-".
+int alarmWirePeer() {
+    facadeLocal.featureFlags |= blinker::TransportFeatureLocal |
+                                blinker::TransportFeaturePeerInitiatesHello;
+    facadeTransport.featureFlags |= blinker::TransportFeatureCloud |
+                                    blinker::TransportFeatureAuthenticated;
+    // Same synthetic bytes as testCanonicalBlinkerFacade, no provisioned key.
+    if (!Blinker.begin("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+                       "test-network", "test-password", alarmSketch::temperatureAlert)) {
+        return EXIT_FAILURE;
+    }
+    const char digits[] = "0123456789abcdef";
+    std::string input;
+    uint32_t sent = 0U;
+    Blinker.run();
+    for (;;) {
+        if (facadeLocal.sendCount != 0U || facadeTransport.sendCount > sent + 1U)
+            return EXIT_FAILURE;
+        if (sent == facadeTransport.sendCount) {
+            std::cout << '-';
+        } else {
+            ++sent;
+            for (size_t i = 0; i < facadeTransport.lastSentSize; ++i) {
+                const uint8_t byte = facadeTransport.lastSent[i];
+                std::cout << digits[byte >> 4U] << digits[byte & 15U];
+            }
+        }
+        std::cout << std::endl;
+        if (!std::getline(std::cin, input)) break;
+        if (input == "H" || input == "L") {
+            alarmSketch::Serial.command = input[0];
+            alarmSketch::loop();
+        } else {
+            uint8_t bytes[512] = {};
+            if (input.empty() || input.size() > 2U * sizeof(bytes) || input.size() % 2U != 0U)
+                return EXIT_FAILURE;
+            for (size_t i = 0; i < input.size(); ++i) {
+                const char* nibble = std::strchr(digits, input[i]);
+                if (!nibble || !*nibble) return EXIT_FAILURE;
+                bytes[i / 2U] = static_cast<uint8_t>((bytes[i / 2U] << 4U) | (nibble - digits));
+            }
+            facadeTransport.inject(blinker::ByteView(bytes, input.size() / 2U), 1U, true, 0U);
+        }
+    }
+    Blinker.end();
+    return std::cin.eof() && sent != 0U ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 void testFacadeAlarmPush() {
@@ -10815,7 +10871,8 @@ void testStringViewLiteralLength() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--alarm-wire") == 0) return alarmWirePeer();
     testDiagnostics();
     testStringViewLiteralLength();
     testSha256();
