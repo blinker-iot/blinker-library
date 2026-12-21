@@ -17,9 +17,10 @@ void runConnectivityLifecycleTests();
 namespace alarmSketch {
 struct Console {
     int command = -1;
+    std::string output;
     void begin(unsigned long) {}
-    void print(const char*) {}
-    void println(const char*) {}
+    void print(const char* value) { output += value; }
+    void println(const char* value) { output += value; output += '\n'; }
     int available() const { return command >= 0; }
     int read() {
         const int value = command;
@@ -5303,11 +5304,9 @@ int alarmWirePeer() {
                                 blinker::TransportFeaturePeerInitiatesHello;
     facadeTransport.featureFlags |= blinker::TransportFeatureCloud |
                                     blinker::TransportFeatureAuthenticated;
-    // Same synthetic bytes as testCanonicalBlinkerFacade, no provisioned key.
-    if (!Blinker.begin("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-                       "test-network", "test-password", alarmSketch::temperatureAlert)) {
-        return EXIT_FAILURE;
-    }
+    // The host WiFi lifecycle above supplies a simulated cloud transport.
+    alarmSketch::setup();
+    if (!alarmSketch::alarmStarted) return EXIT_FAILURE;
     const char digits[] = "0123456789abcdef";
     std::string input;
     uint32_t sent = 0U;
@@ -5357,14 +5356,33 @@ void testFacadeAlarmPush() {
         FakeProductLifecycle lifecycle(transport);
         blinker::Product product(device, lifecycle);
         CHECK_TRUE(product.begin().ok());
+        CHECK_TRUE(!product.pushReady());
         CHECK_EQ(blinker::ErrorCode::NotConfigured, product.push("text").code());
         CHECK_TRUE(device.endpoints().find("alarm").emitUnsigned(7U).ok());
     }
     // An online transport alone is not a cloud observer.
     CHECK_TRUE(Blinker.status().cloudReady);
     CHECK_TRUE(!Blinker.push("not negotiated"));
+    CHECK_TRUE(!Blinker.pushReady());
     CHECK_EQ(blinker::ErrorCode::NotConnected, Blinker.lastError());
-    Blinker.run();
+    // The combined facade is already running, so starting the example as
+    // another product fails. In that case its loop must leave both untouched.
+    auto& serial = alarmSketch::Serial;
+    const uint32_t pollsBefore = facadeLifecycle.pollCalls;
+    alarmSketch::setup();
+    CHECK_TRUE(!alarmSketch::alarmStarted);
+    serial.command = 'H';
+    alarmSketch::loop();
+    CHECK_EQ(pollsBefore, facadeLifecycle.pollCalls);
+    CHECK_EQ('H', serial.command);
+    // The combined product has registered the example's temperatureAlert.
+    alarmSketch::alarmStarted = true;
+    serial.output.clear();
+    serial.command = '?';
+    alarmSketch::loop();
+    CHECK_TRUE(serial.output.find("Waiting for cloud sync") != std::string::npos);
+    CHECK_TRUE(serial.output.find("Alarm ready") == std::string::npos);
+    serial.output.clear();
     blinker::bbp2::FrameView out;
     CHECK_TRUE(blinker::bbp2::parseFrame(
         blinker::ByteView(facadeTransport.lastSent, facadeTransport.lastSentSize), out).ok());
@@ -5394,10 +5412,19 @@ void testFacadeAlarmPush() {
     CHECK_TRUE(alarmSketch::temperatureAlert.emit("local event").ok());
     CHECK_EQ(localBefore + 1U, facadeLocal.sendCount);
     CHECK_TRUE(!Blinker.push("local only"));
+    CHECK_TRUE(!Blinker.pushReady());
     CHECK_EQ(blinker::ErrorCode::NotConnected, Blinker.lastError());
     CHECK_EQ(localBefore + 1U, facadeLocal.sendCount);
     facadeTransport.inject(frame, 1U, true, 0U);
     const uint32_t cloudBefore = facadeTransport.sendCount;
+    CHECK_TRUE(Blinker.pushReady());
+    CHECK_EQ(blinker::ErrorCode::NotConnected, Blinker.lastError());
+    alarmSketch::loop();
+    CHECK_TRUE(serial.output.find("Alarm ready") != std::string::npos);
+    serial.output.clear();
+    alarmSketch::loop();
+    CHECK_TRUE(serial.output.empty());
+    CHECK_EQ(cloudBefore, facadeTransport.sendCount);
     CHECK_TRUE(alarmSketch::temperatureAlert.emit("broadcast event").ok());
     CHECK_EQ(localBefore + 2U, facadeLocal.sendCount);
     CHECK_EQ(cloudBefore + 1U, facadeTransport.sendCount);
@@ -5453,15 +5480,59 @@ void testFacadeAlarmPush() {
     facadeTransport.sendResult = blinker::Result::failure(blinker::ErrorCode::WouldBlock);
     alarmSketch::onTemperature(25.0f);
     alarmSketch::onTemperature(31.0f);
+    CHECK_TRUE(serial.output.find("No automatic retry. Send L") != std::string::npos);
+    CHECK_TRUE(Blinker.pushReady());
     CHECK_EQ(blinker::ErrorCode::WouldBlock, Blinker.lastError());
     facadeTransport.sendResult = blinker::Result::success();
     alarmSketch::onTemperature(31.0f);
     CHECK_EQ(beforeHigh + 3U, facadeTransport.sendCount);
     facadeTransport.currentState = blinker::TransportState::Backoff;
+    CHECK_TRUE(!Blinker.pushReady());
+    serial.output.clear();
+    alarmSketch::loop();
+    CHECK_TRUE(serial.output.find("Waiting for cloud sync") != std::string::npos);
+    const uint32_t beforeOfflineEdge = facadeTransport.sendCount;
+    serial.command = 'L';
+    alarmSketch::loop();
+    serial.output.clear();
+    serial.command = 'H';
+    alarmSketch::loop();
+    CHECK_TRUE(serial.output.find("No automatic retry. Send L") != std::string::npos);
+    CHECK_EQ(beforeOfflineEdge, facadeTransport.sendCount);
     CHECK_TRUE(!Blinker.push("no fallback"));
     CHECK_EQ(blinker::ErrorCode::NotConnected, Blinker.lastError());
     CHECK_EQ(localBefore + 2U, facadeLocal.sendCount);
     facadeTransport.currentState = blinker::TransportState::Online;
+    const uint32_t beforeReturn = facadeTransport.sendCount;
+    serial.output.clear();
+    serial.command = 'H';
+    alarmSketch::loop();
+    // Coming online sends a fresh Hello, not the previous alarm. Readiness
+    // must wait for this new session's reply and retain the failed edge.
+    CHECK_EQ(beforeReturn + 1U, facadeTransport.sendCount);
+    CHECK_TRUE(blinker::bbp2::parseFrame(
+        blinker::ByteView(facadeTransport.lastSent, facadeTransport.lastSentSize), out).ok());
+    CHECK_EQ(static_cast<uint8_t>(blinker::bbp2::MessageKind::Hello), out.header.kind);
+    CHECK_TRUE(!Blinker.pushReady());
+    CHECK_TRUE(serial.output.empty());
+    CHECK_TRUE(buildTestFrame(blinker::bbp2::MessageKind::Hello,
+        blinker::bbp2::FlagIsResponse, out.header.sequence, body,
+        blinker::MutableByteSpan(frameBytes, sizeof(frameBytes)), frame).ok());
+    facadeTransport.inject(frame, 1U, true, 0U);
+    CHECK_TRUE(Blinker.pushReady());
+    alarmSketch::loop();
+    CHECK_TRUE(serial.output.find("Send L") != std::string::npos);
+    CHECK_TRUE(serial.output.find("Alarm ready") == std::string::npos);
+    CHECK_EQ(beforeReturn + 1U, facadeTransport.sendCount);
+    serial.command = 'L';
+    alarmSketch::loop();
+    CHECK_TRUE(serial.output.find("Alarm ready") != std::string::npos);
+    serial.command = 'H';
+    alarmSketch::loop();
+    CHECK_EQ(beforeReturn + 2U, facadeTransport.sendCount);
+    CHECK_TRUE(blinker::bbp2::parseFrame(
+        blinker::ByteView(facadeTransport.lastSent, facadeTransport.lastSentSize), out).ok());
+    CHECK_EQ(static_cast<uint8_t>(blinker::bbp2::MessageKind::Event), out.header.kind);
 }
 
 void testCanonicalBlinkerFacade() {
@@ -5470,6 +5541,7 @@ void testCanonicalBlinkerFacade() {
     facadePowerCalls = 0U;
     facadePowerRequested = false;
     CHECK_TRUE(!Blinker.push("before begin"));
+    CHECK_TRUE(!Blinker.pushReady());
     CHECK_EQ(blinker::ErrorCode::NotConfigured, Blinker.lastError());
     facadeLocal.featureFlags |= blinker::TransportFeatureLocal |
                                 blinker::TransportFeatureAuthenticated |
@@ -5527,6 +5599,7 @@ void testCanonicalBlinkerFacade() {
     Blinker.end();
     CHECK_TRUE(!Blinker.status().started);
     CHECK_TRUE(!Blinker.push("stopped"));
+    CHECK_TRUE(!Blinker.pushReady());
     CHECK_EQ(blinker::ErrorCode::NotConnected, Blinker.lastError());
     const uint32_t offlineRevision =
         facadeLifecycle.client_->runtime().stateRevision();

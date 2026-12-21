@@ -86,6 +86,7 @@ public:
     }
 
     // Same keyed EVENT as Event<StringView>::emit, directed only to the cloud.
+    bool pushReady() const;
     Result push(StringView message);
 
     Result switchProvisioning(ProvisioningTransport transport) {
@@ -134,6 +135,8 @@ public:
     }
 
 private:
+    Result resolvePushTarget(SendTarget& target, const StringView* message) const;
+
     typedef Result (IProductLifecycle::*ResetOperation)();
 
     Result reset(

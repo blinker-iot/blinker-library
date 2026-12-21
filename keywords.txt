@@ -25,6 +25,7 @@ run	KEYWORD2
 report	KEYWORD2
 emit	KEYWORD2
 push	KEYWORD2
+pushReady	KEYWORD2
 onWrite	KEYWORD2
 onWriteChecked	KEYWORD2
 onInvoke	KEYWORD2

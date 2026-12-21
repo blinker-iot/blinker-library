@@ -51,9 +51,15 @@ void loop() {
 ## WiFi alarms
 
 Open [WiFiAlarmQuickStart](examples/WiFiAlarmQuickStart/WiFiAlarmQuickStart.ino)
-and supply the same credentials as WiFi QuickStart. Once the cloud has synced,
-send `H` at 115200 baud for a simulated high reading. Another `H` stays quiet.
-Send `L` to rearm. Each new high transition can notify the owner.
+and supply the same credentials as WiFi QuickStart. Open the serial monitor
+at 115200 baud and wait for **Alarm ready**.
+Send `?` to check the status, `H` to simulate 31 °C and `L` to rearm at 27 °C.
+Repeated highs stay quiet. If a send fails, including while offline, it will
+not be retried on reconnect. Send `L`, wait for **Alarm ready**, then send `H`.
+
+`Blinker.pushReady()` checks for a declared alarm and a synchronized cloud
+observer without sending anything or changing the last error. It cannot
+guarantee delivery. Always check the return value from `Blinker.push()`.
 
 ```cpp
 BLINKER_ALARM(temperatureAlert);  // Declare once, outside setup().

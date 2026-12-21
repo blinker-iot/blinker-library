@@ -77,23 +77,36 @@ const char* errorText(blinker::ErrorCode error) {
 
 } // namespace
 
-blinker::Result blinker::Product::push(StringView message) {
+blinker::Result blinker::Product::resolvePushTarget(SendTarget& target, const StringView* message) const {
     if (!started_) return Result::failure(ErrorCode::NotConnected);
     const EndpointDescriptor* alarm = device_.endpointRegistry().find("alarm");
     if (alarm == nullptr || alarm->kind != EndpointKind::Event || alarm->type != ValueType::Text) {
         return Result::failure(ErrorCode::NotConfigured);
     }
-    if (!message.data || message.empty()) return Result::failure(ErrorCode::InvalidArgument);
-    if (message.size > 256U) return Result::failure(ErrorCode::ValueOutOfRange);
-    if (!isValidUtf8(message)) return Result::failure(ErrorCode::InvalidUtf8);
-    for (size_t i = 0; i < message.size; ++i) {
-        const uint8_t byte = static_cast<uint8_t>(message.data[i]);
-        if (byte < 0x20U || byte == 0x7FU) return Result::failure(ErrorCode::InvalidArgument);
+    if (message != nullptr) {
+        if (!message->data || message->empty()) return Result::failure(ErrorCode::InvalidArgument);
+        if (message->size > 256U) return Result::failure(ErrorCode::ValueOutOfRange);
+        if (!isValidUtf8(*message)) return Result::failure(ErrorCode::InvalidUtf8);
+        for (size_t i = 0; i < message->size; ++i) {
+            const uint8_t byte = static_cast<uint8_t>(message->data[i]);
+            if (byte < 0x20U || byte == 0x7FU) return Result::failure(ErrorCode::InvalidArgument);
+        }
+        if (alarmIsBlank(*message)) return Result::failure(ErrorCode::InvalidArgument);
     }
-    if (alarmIsBlank(message)) return Result::failure(ErrorCode::InvalidArgument);
+    return device_.client().runtime().cloudEventTarget(target)
+        ? Result::success() : Result::failure(ErrorCode::NotConnected);
+}
+
+bool blinker::Product::pushReady() const {
     SendTarget target;
+    return resolvePushTarget(target, nullptr).ok();
+}
+
+blinker::Result blinker::Product::push(StringView message) {
+    SendTarget target;
+    const Result result = resolvePushTarget(target, &message);
+    if (!result) return result;
     Client& client = device_.client();
-    if (!client.runtime().cloudEventTarget(target)) return Result::failure(ErrorCode::NotConnected);
     return client.emitText(device_.endpoints().find("alarm"), message, target);
 }
 

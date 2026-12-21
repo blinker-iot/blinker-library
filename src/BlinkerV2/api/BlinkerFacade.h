@@ -274,6 +274,12 @@ public:
         return product_ != nullptr ? product_->status() : ProductStatus();
     }
 
+    // Checks the declared alarm and negotiated cloud observer without sending
+    // anything or changing lastError(). The transport can still reject a write.
+    bool pushReady() const {
+        return product_ != nullptr && product_->pushReady();
+    }
+
     // Requires BLINKER_ALARM and sends only to the cloud. Success is a local dispatch
     // result, never a receipt from the gateway or the owner's phone.
     bool push(StringView message) {
