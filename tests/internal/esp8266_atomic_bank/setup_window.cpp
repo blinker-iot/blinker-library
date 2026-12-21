@@ -132,6 +132,8 @@ struct Radio {
     IPAddress localIP() {
         if (hw::mode == "no-ip") return IPAddress(0,0,0,0);
         if (hw::mode == "bad-ip") return IPAddress(255,255,255,255);
+        // Keep the last address visible as the station loses its link.
+        if (hw::mode == "drop-at-ip") hw::dropDuringRead = true;
         return IPAddress(192,0,2,6);
     }
     void disconnect(bool powerOff) {

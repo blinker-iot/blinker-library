@@ -122,7 +122,7 @@ void boot(const WifiCredentialProfile& expected, bool confirmed) {
 }
 
 bool join(const WifiCredentialProfile& expected, const char* scenario, bool confirmed,
-          const char* lostAddress = nullptr) {
+          const char* stationLoss = nullptr) {
     hw::mode = scenario;
     boot(expected, confirmed);
     WifiCredentialStoreConfig config;
@@ -158,16 +158,17 @@ bool join(const WifiCredentialProfile& expected, const char* scenario, bool conf
     } else {
         assert(lifecycle.state() == WifiConnectionState::ConfirmingCandidate);
     }
-    if (lostAddress) {
-        // Keep WL_CONNECTED while DHCP loses the address. This can coincide
-        // with the first persistence retry after an interrupted confirmation.
+    if (stationLoss) {
+        // The first status still looks connected when the link, address or
+        // mode changes. Exercise the interrupted confirmation retry too.
         const unsigned trials = hw::trials, reads = hw::configReads;
-        hw::mode = lostAddress;
+        hw::mode = stationLoss;
+        if (hw::mode == "ap-active") WiFi.state = WIFI_AP_STA;
         hw::now = 1000;
         assert(WiFi.status() == WL_CONNECTED);
         lifecycle.poll();
         if (lifecycle.state() != WifiConnectionState::RetryBackoff) {
-            std::cerr << "ESP8266 " << scenario << " after " << lostAddress
+            std::cerr << "ESP8266 " << scenario << " after " << stationLoss
                       << " stayed in state " << unsigned(lifecycle.state()) << '\n';
             return false;
         }
@@ -176,6 +177,7 @@ bool join(const WifiCredentialProfile& expected, const char* scenario, bool conf
         assert(hw::writes == writes + expectedWrites && hw::configReads == reads);
         if (ok) {
             hw::mode = "normal";
+            hw::dropDuringRead = false;
             hw::now += 4999;
             lifecycle.poll();
             assert(!lifecycle.online() && hw::trials == trials);
@@ -235,7 +237,7 @@ int run(const Esp8266TaskReferenceLayout& slots, const WifiCredentialProfile& ex
     }
     for (const char* scenario : {"normal", "torn", "lost-ack"}) {
         hw::flash = seeded;
-        for (const char* loss : {"no-ip", "bad-ip"}) {
+        for (const char* loss : {"no-ip", "bad-ip", "drop-at-ip", "ap-active"}) {
             good &= join(expected, scenario, false, loss);
             assert(!memcmp(seeded.data() + slots.slot0, hw::flash.data() + slots.slot0,
                            seeded.size() - slots.slot0));
