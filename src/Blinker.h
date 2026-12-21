@@ -5,8 +5,4 @@
 // WiFi+BLE sketches select BlinkerBLE.h and BlinkerWiFiBLE.h explicitly.
 #include "BlinkerWiFi.h"
 
-#if defined(BLINKER_WIFI) && defined(BLINKER_LEGACY_FIELDS)
-#include "BlinkerLegacy.h"
-#endif
-
 #endif

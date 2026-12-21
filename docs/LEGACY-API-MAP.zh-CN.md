@@ -42,7 +42,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32s3 --library . --build-property "com
 
 未声明的键、类型不兼容、整数越界、非有限浮点数会被拒绝。检查调用返回值和 `Blinker.lastError()`。显式指定类型只决定字段类型，不把任意字符串强转成数字。旧程序中多个 `print` 按调用顺序上报，需要一次提交的关联值请用原生 `Blinker.report`。
 
-**拆除方法**　移除编译选项或草图中的字段头引用，改用下面的原生写法。正常 V2 草图无需开启兼容层。库维护者移除 `src/Blinker.h` 里的条件包含和 `src/BlinkerLegacy.h` 即可，协议栈和平台实现没有兼容分支。
+**拆除方法**　移除编译选项或草图中的字段头引用，改用下面的原生写法。正常 V2 草图无需开启兼容层。库维护者可以移除 `src/BlinkerWiFi.h` 末尾的旧版条件包含、`src/BlinkerLegacy.h` 和 `src/BlinkerV2/arduino/internal/LegacyWiFiAdapter.h`。协议栈和各板卡实现无需改动。
 
 ### 已验证的范围
 

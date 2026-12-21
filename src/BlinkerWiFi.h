@@ -25,3 +25,10 @@ struct EntryProfile<First, Rest...> : WifiEntryProfile {};
 #endif
 
 #endif
+
+// Only legacy sketches using the aggregate entry opt in. Check after the
+// selector guard so a prior WiFi-only include cannot suppress the adapter.
+#if defined(BLINKER_H) && defined(BLINKER_WIFI) && \
+    defined(BLINKER_LEGACY_FIELDS) && !defined(BLINKER_LEGACY_H)
+#include "BlinkerLegacy.h"
+#endif
