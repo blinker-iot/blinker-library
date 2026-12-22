@@ -85,6 +85,26 @@ newlines, tabs and DEL). Check `Blinker.lastError()` for `NotConfigured`
 or build budget). The default Small profile has a 192-byte patch buffer.
 Keep messages short. Oversized messages are never truncated.
 
+### Connect a temperature sensor
+
+In WiFiAlarmQuickStart, replace the serial simulation at the end of `loop()`
+with a call to `onTemperature(sensorReading)` for each sample in °C. Keep
+`Blinker.run()` in the loop. The example latches the alarm **before** it
+calls `push`, even if the call fails. A reading of 28 °C or less rearms it.
+This gap prevents repeated alerts when readings fluctuate near 30 °C.
+
+| Sample sequence after cloud sync | Expected send attempts |
+| --- | --- |
+| 29 → 30 → 31 → 29 → 30 | One, at the first 30 °C |
+| 31 → 28 → 31, starting armed | Two, one at each 31 °C |
+| 31 → NaN → 31, starting armed | One. An invalid sample does not rearm the alarm. |
+
+For a bench check, send `H H L H` after **Alarm ready**. Expect two send
+attempts. For each **Event dispatched**, check the device owner's message
+center for the device name and alarm text, then check the phone notification.
+If the inbox stays empty, check cloud sync, the owner account and the
+server's alarm rate limit before changing phone settings.
+
 ## Signed WiFi OTA for ESP boards
 
 Open the separate [EspWiFiOtaQuickStart example](examples/EspWiFiOtaQuickStart/README.md)
